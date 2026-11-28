@@ -5,6 +5,10 @@ as a ready-to-serve page: drop a `.swf`, it is recompiled to C in the browser, t
 compiled to WebAssembly by clang running in the browser, and the movie runs on a WebGPU
 runtime. Nothing to install.
 
+**Live page:** <https://peerinfinity.github.io/swfrecomp-browser/recompiler/> (this release).
+SWFRecomp-CC serves its own copy at <https://peerinfinity.github.io/SWFRecomp-CC/recompiler/>,
+built from its `master` at deploy time, so it can be newer than this release.
+
 Open **`recompiler/index.html`** from any static web server (GitHub Pages, `python3 -m
 http.server`). `file://` does not work.
 
@@ -131,10 +135,15 @@ deliberately and never as part of a routine release.
 **MIT.** `LICENSE` is SWFRecomp-CC's root licence as of commit
 [`7819368b1`](https://github.com/PeerInfinity/SWFRecomp-CC/commit/7819368b16aacddc4895aa8dcfa2018439f309ef):
 SWFRecomp and SWFModernRuntime (Copyright (c) 2024 LittleCube) and the SWFRecomp-CC fork's
-additions (Copyright (c) 2025-2026 PeerInfinity). `LICENSE` and `THIRD_PARTY_NOTICES.md` are
-byte-identical at the build commit `344c85a16`, and no third-party piece was added to what is built: the
-JPEG-XR decoder's jxrlib is behind `SWF_HAVE_LIBJXR`, which no shipped build defines. Its `THIRD_PARTY_NOTICES.md` is the
-source of the table below.
+additions (Copyright (c) 2025-2026 PeerInfinity). `LICENSE` is byte-identical at the build
+commit `344c85a16`. Its `THIRD_PARTY_NOTICES.md` at that commit, the source of the table below,
+missed one piece: code **ported from Ruffle** and two ruffle-rs crates (h263-rs, rust-flash-lso),
+which the build commit already contains. SWFRecomp-CC credited it later, on `master`, in
+[`THIRD_PARTY_NOTICES.md`](https://github.com/PeerInfinity/SWFRecomp-CC/blob/master/THIRD_PARTY_NOTICES.md)
+and a per-function attribution table,
+[`SWFModernRuntime/third_party/ruffle/README.md`](https://github.com/PeerInfinity/SWFRecomp-CC/blob/master/SWFModernRuntime/third_party/ruffle/README.md);
+its three rows are added below. The JPEG-XR decoder's jxrlib is behind `SWF_HAVE_LIBJXR`, which
+no shipped build defines.
 
 Third-party pieces compiled into the `.wasm` files or shipped as source in
 `recompiler/bundle/` and `recompiler/host/`, each with its licence text in `licenses/`:
@@ -155,6 +164,9 @@ Third-party pieces compiled into the `.wasm` files or shipped as source in
 | coi-serviceworker 0.1.7 | `recompiler/coi-serviceworker.js` (plus a `Document-Isolation-Policy` line) | MIT |
 | `@wasmer/sdk` 0.8.0-beta.1 | `recompiler/vendor/wasmer-sdk/` | MIT (Wasmer, Inc.) |
 | fflate 0.8.2 | `recompiler/vendor/fflate/` | MIT (Arjun Barrett) |
+| Ruffle (ported functions, tables and shaders; each names its Ruffle source file in a comment) | `SWFRecomp.wasm`, hosts, `bundle/` | MIT (Ruffle is MIT OR Apache-2.0, used under MIT) |
+| h263-rs (Spark deblock filter, BT.601 conversion, picture header layout, in `video_codec.c`) | hosts, `bundle/` | MIT (MIT OR Apache-2.0, used under MIT) |
+| rust-flash-lso (the AMF0/AMF3 wire format in `avm2_amf.c`) | AVM2 host, `bundle/` | MIT |
 
 Fetched at run time, not redistributed here: the wasmer registry package `clang/clang`
 (LLVM/clang and lld, Apache-2.0 WITH LLVM-exception, plus a WASIX libc sysroot; the registry
