@@ -1,5 +1,7 @@
 # swfrecomp-browser
 
+> A release copy of [SWFRecomp-CC](https://github.com/PeerInfinity/SWFRecomp-CC)'s in-browser recompiler page, pinned for Archipelago-CC; the code and its issues live in SWFRecomp-CC.
+
 The **in-browser SWF recompiler** of [SWFRecomp-CC](https://github.com/PeerInfinity/SWFRecomp-CC),
 as a ready-to-serve page: drop a `.swf`, it is recompiled to C in the browser, the C is
 compiled to WebAssembly by clang running in the browser, and the movie runs on a WebGPU
