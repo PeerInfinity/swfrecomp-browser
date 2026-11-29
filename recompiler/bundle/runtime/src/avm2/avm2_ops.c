@@ -15,6 +15,7 @@
 #include <avm2/avm2_e4x.h>
 #include <avm2/avm2_error.h>
 #include <avm2/avm2_globals.h>
+#include <avm2/avm2_gc.h>
 #include <avm2/avm2_main.h>
 #include <avm2/avm2_object.h>
 #include <memory/heap.h>
@@ -251,6 +252,11 @@ static int dict_object_key(Avm2Value recv, Avm2Value name_val,
 		return 0;
 	}
 	if (!avm2_is_dictionary(recv.u.obj)) return 0;
+	// A QName lazy name is a multiname (uri, local), not an object key:
+	// `dict[new QName(ns, "name")]` reads/writes the `ns::name` property
+	// (Ruffle avm2/dictionary_qname_keys). `in` is the one exception and keeps
+	// the identity lookup itself (avm2_op_in).
+	if (avm2_qname_ext_of(name_val) != NULL) return 0;
 	*out_dict = recv.u.obj;
 	*out_key = name_val.u.obj;
 	return 1;
@@ -511,10 +517,64 @@ static int resolve_mn(Avm2Activation* act, Avm2Value recv, uint32_t mn_idx, Reso
 	return 0;
 }
 
+// Primitive-receiver bound-method cache (s24 w2-avm2-small-natives).
+// avmplus caches a method's bound closure per receiver ATOM: an int-valued
+// Number (not -0) is an int atom, so (0.0).f === (0).f; any other double is a
+// freshly boxed atom per read (-0.0 and NaN never share); a String atom is its
+// pointer (interned literals share, a concat result does not; this is also
+// Ruffle's ValueKey, see avm2 RUFFLE_COMPAT_TWEAKS.md); booleans by value.
+// Direct-mapped: a collision only evicts, it never aliases (the full key is
+// compared). Each cached closure holds its receiver in fn_receiver, so a
+// String key can never be reused by a recycled address while it is cached.
+// GC root: avm2_gc_mark_roots_bound_cache.
+#define PBM_SLOTS 1024
+typedef struct { const void* entry; uint32_t kind; int64_t key; Avm2Object* fn; } PrimBound;
+static PrimBound g_pbm[PBM_SLOTS];
+void avm2_gc_mark_roots_bound_cache(void)
+{
+	for (int i = 0; i < PBM_SLOTS; i++)
+		if (g_pbm[i].fn != NULL) avm2_gc_mark_object(g_pbm[i].fn);
+}
+static int pbm_key(Avm2Value v, uint32_t* kind, int64_t* key)
+{
+	switch (v.kind)
+	{
+	case AVM2_VALUE_BOOL: *kind = 2; *key = v.u.b ? 1 : 0; return 1;
+	case AVM2_VALUE_INTEGER: *kind = 3; *key = v.u.i; return 1;
+	case AVM2_VALUE_NUMBER:
+	{
+		double d = v.u.d;
+		if (d != d || (d == 0.0 && signbit(d))) return 0;
+		if (d < -4503599627370496.0 || d > 4503599627370495.0) return 0;
+		if ((double) (int64_t) d != d) return 0;
+		*kind = 3; *key = (int64_t) d; return 1;
+	}
+	case AVM2_VALUE_STRING: *kind = 5; *key = (int64_t) (intptr_t) v.u.str; return 1;
+	default: return 0;
+	}
+}
+
 // Bind a method trait into a bound-method closure, cached per receiver so
-// obj.method === obj.method holds (Ruffle get_bound_method).
+// obj.method === obj.method holds (Ruffle get_bound_method). Objects cache on
+// the holder; primitives go through the atom-keyed side cache above.
 static Avm2Value bind_method_entry(Avm2Context* ctx, const Avm2PropEntry* e, Avm2Value recv)
 {
+	{
+		uint32_t kind; int64_t key;
+		if (recv.kind != AVM2_VALUE_OBJECT && pbm_key(recv, &kind, &key))
+		{
+			uint64_t h = ((uint64_t) (uintptr_t) e * 0x9E3779B97F4A7C15ull)
+			           ^ ((uint64_t) key * 0xC2B2AE3D27D4EB4Full) ^ kind;
+			PrimBound* slot = &g_pbm[(h >> 32) & (PBM_SLOTS - 1)];
+			if (slot->fn != NULL && slot->entry == e && slot->kind == kind
+			    && slot->key == key)
+				return avm2_object_value(slot->fn);
+			Avm2Object* f = avm2_function_new(ctx, &e->method, e->defining_class,
+			                                  e->method_scope, recv, true);
+			slot->entry = e; slot->kind = kind; slot->key = key; slot->fn = f;
+			return avm2_object_value(f);
+		}
+	}
 	Avm2Object* holder = (recv.kind == AVM2_VALUE_OBJECT) ? recv.u.obj : NULL;
 	if (holder != NULL)
 	{
@@ -710,6 +770,10 @@ static Avm2Value getproperty_common(Avm2Activation* act, Avm2Value recv,
 	//   form, no public ns => #1081.
 	//   catch_class's site is `http://adobe.com/AS3/2006/builtin::hasOwnProperty`
 	//   and AccStatPropViaSubClass's is `ns1::date` -- both QNames => #1069.
+	// The same rule holds on a DYNAMIC receiver: a single-namespace miss
+	// (static QName, runtime QName, RTQName[L]) is #1069 there too, since
+	// script_object.rs get_dynamic_property tests only has_multiple_ns()
+	// (avm2/dictionary_qname_keys reads `dict[ns::name]` off a Dictionary).
 	int dynamic = recv.kind == AVM2_VALUE_OBJECT && object_is_dynamic(recv.u.obj);
 	if (dynamic && mn_public)
 	{
@@ -717,7 +781,7 @@ static Avm2Value getproperty_common(Avm2Activation* act, Avm2Value recv,
 	}
 	char cn[160];
 	class_name_of(ctx, recv, cn, sizeof(cn));
-	int ns_read = dynamic || mn_attr || (mn_nsset && !mn_public);
+	int ns_read = mn_attr || (mn_nsset && !mn_public);
 	avm2_throw_error(ctx, ctx->builtins.reference_error_class,
 	                 "Error #%s: Property %.*s not found on %s and there is "
 	                 "no default value.", ns_read ? "1081" : "1069",
@@ -1799,6 +1863,27 @@ static int resolve_generic_key(Avm2Context* ctx, Avm2Value recv, const Avm2PropK
 	return 0;
 }
 
+// `uri::local` spelling for a runtime-name miss message (avmplus/Ruffle
+// qualify a single non-empty namespace, as mn_display_name does for static
+// sites). Returns the plain name when the uri is empty or the buffer is short.
+static const char* qualified_miss_name(const char* uri, uint32_t uri_len,
+                                       const char* name, uint32_t name_len,
+                                       char* buf, size_t size, uint32_t* out_len)
+{
+	if (uri != NULL && uri_len > 0)
+	{
+		int n = snprintf(buf, size, "%.*s::%.*s", (int) uri_len, uri,
+		                 (int) name_len, name);
+		if (n > 0 && (size_t) n < size)
+		{
+			*out_len = (uint32_t) n;
+			return buf;
+		}
+	}
+	*out_len = name_len;
+	return name;
+}
+
 static Avm2Value getproperty_qname(Avm2Activation* act, Avm2Value recv,
                                    const Avm2QNameExt* q)
 {
@@ -1819,6 +1904,14 @@ static Avm2Value getproperty_qname(Avm2Activation* act, Avm2Value recv,
 	Resolved r;
 	int ok = resolve_generic_key(ctx, recv, &key, pub, any_ns, &r);
 	// A runtime QName is a QName: Ruffle sets IS_QNAME, never HAS_MULTIPLE_NS.
+	if (!ok && q->uri != NULL)
+	{
+		char qb[512];
+		uint32_t qn_len;
+		const char* qn = qualified_miss_name(q->uri->utf8, q->uri->len, key.name,
+		                                     key.name_len, qb, sizeof(qb), &qn_len);
+		return getproperty_common(act, recv, qn, qn_len, ok, &r, pub, 0, 0);
+	}
 	return getproperty_common(act, recv, key.name, key.name_len, ok, &r, pub, 0, 0);
 }
 
@@ -1856,7 +1949,13 @@ static void setproperty_qname(Avm2Activation* act, Avm2Value recv,
 	}
 	if (!pub && recv.kind == AVM2_VALUE_OBJECT)
 	{
-		setproperty_nonpublic_miss(ctx, recv, key.name, key.name_len);
+		char qb[512];
+		uint32_t qn_len;
+		const char* qn = qualified_miss_name(q->uri != NULL ? q->uri->utf8 : NULL,
+		                                     q->uri != NULL ? q->uri->len : 0,
+		                                     key.name, key.name_len,
+		                                     qb, sizeof(qb), &qn_len);
+		setproperty_nonpublic_miss(ctx, recv, qn, qn_len);
 	}
 	setproperty_miss(ctx, recv, key.name, key.name_len, value);
 }
@@ -1961,6 +2060,14 @@ Avm2Value avm2_op_getproperty_rtns_l(Avm2Activation* act, Avm2Value recv, uint32
 	int pub = key_from_ns_value(act->ctx, ns_val, s->utf8, s->len, &key);
 	Resolved r;
 	int ok = resolve_key(ctx, recv, &key, pub, &r);
+	if (!ok)
+	{
+		char qb[512];
+		uint32_t qn_len;
+		const char* qn = qualified_miss_name(key.ns_uri, key.ns_len, s->utf8, s->len,
+		                                     qb, sizeof(qb), &qn_len);
+		return getproperty_common(act, recv, qn, qn_len, ok, &r, pub, 0, 0);
+	}
 	return getproperty_common(act, recv, s->utf8, s->len, ok, &r, pub, 0, 0);
 }
 
@@ -4079,6 +4186,15 @@ Avm2Value avm2_op_in(Avm2Activation* act, Avm2Value name, Avm2Value obj)
 		if (dict_object_key(obj, name, &dict, &key))
 		{
 			return avm2_bool(avm2_object_find_dynamic_obj(dict, key) != NULL);
+		}
+		// `in` keeps identity-key semantics for a QName key on a Dictionary
+		// even though dict_object_key() routes QNames to name space:
+		// dictionary_qname_keys has `q in dict` false after dict[q] wrote
+		// the `name` property.
+		if (obj.kind == AVM2_VALUE_OBJECT && name.kind == AVM2_VALUE_OBJECT
+		    && avm2_is_dictionary(obj.u.obj) && avm2_qname_ext_of(name) != NULL)
+		{
+			return avm2_bool(avm2_object_find_dynamic_obj(obj.u.obj, name.u.obj) != NULL);
 		}
 	}
 	if (obj.kind == AVM2_VALUE_OBJECT && avm2_is_proxy(obj.u.obj))

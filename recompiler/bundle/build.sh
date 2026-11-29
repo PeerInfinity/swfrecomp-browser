@@ -61,6 +61,7 @@ cp -p "${RT}/src/actionmodern/unicode_case_tables.h" "${SRC}/"
 cp -p "${RT}/lib/c-hashmap/map.c" "${RT}/lib/c-hashmap/map.h" "${SRC}/"
 cp -p "${RT}/lib/o1heap/o1heap.c" "${RT}/lib/o1heap/o1heap.h" "${SRC}/"
 cp -p "${RT}/lib/stb/stb_image.h" "${SRC}/"
+cp -p "${RT}/lib/stb/stb_image_write.h" "${SRC}/"
 cp -p "${RT}/third_party/libtess2"/*.c "${RT}/third_party/libtess2"/*.h "${SRC}/"
 mkdir -p "${SRC}/memory"; cp -p "${RT}/include/memory/heap.h" "${SRC}/memory/"
 
@@ -79,7 +80,7 @@ if [ "${IS_AVM2}" = true ]; then
     EXTRA_DEFINES=(-DSWF_AVM2 "-DMOCK_DATE_TIME=${MOCK_DATE_TIME}LL"
         "-DSWF_FILE_SIZE=${SWF_FILE_SIZE}" "-DSWF_ONDISK_SIZE=${SWF_ONDISK_SIZE}"
         "-DSWF_URL=\"${SWF_URL}\"")
-    EXPORTED_FUNCS='["_main","_runSWF","_audio_fill_buffer","_avm2_ei_dispatch","_malloc","_free"]'
+    EXPORTED_FUNCS='["_main","_runSWF","_audio_fill_buffer","_avm2_ei_dispatch","_avm2_so_flush_all","_avm2_so_reload","_malloc","_free"]'
 else
     # Display-list JSON bridge + framebuffer capture exports (debug tooling),
     # same as build_test.sh's graphics wasm builds.

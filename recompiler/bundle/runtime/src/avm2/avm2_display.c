@@ -1370,7 +1370,21 @@ static void full_remove_child(Avm2Context* ctx, Avm2DisplayObjectExt* pext,
 	Avm2DisplayObjectExt* cext = avm2_display_ext_of(ctx, child);
 	// Removing the focused object clears stage.focus (textfield_unload).
 	if (child == g_stage_focus) g_stage_focus = NULL;
+	Avm2Object* parent_before = cext != NULL ? cext->parent : NULL;
 	dispatch_removed_event(ctx, child);
+	// Listeners may have moved the child to another container (it is then
+	// removed from THAT one) or removed it already (nothing left to do):
+	// Ruffle container.rs remove_child_directly, upstream 863fa77bd
+	// (avm2/displayobjectcontainer_remove_reparent). Only a parent change
+	// made during the dispatch redirects; an untouched child keeps the
+	// caller's container exactly as before.
+	if (cext != NULL && cext->parent != parent_before)
+	{
+		if (cext->parent == NULL) return;
+		Avm2DisplayObjectExt* cur = avm2_display_ext_of(ctx, cext->parent);
+		if (cur == NULL) return;
+		pext = cur;
+	}
 	remove_child_from_depth_list(pext, child);
 	int removed = render_list_remove(pext, child);
 	if (removed && cext != NULL)
@@ -4141,6 +4155,20 @@ static Mat display_l2g_matrix(Avm2Context* ctx, Avm2Object* obj)
 	return m;
 }
 
+// Ruffle DisplayObject::world_bounds: bounds_with_transform through
+// local_to_global_matrix_WITHOUT_OWN_scroll_rect. A committed scrollRect makes
+// bounds_with_transform return the rect's size at the object's origin, so the
+// object's own scroll translate must not be applied on top (it would shift the
+// box by -scrollRect.topLeft; hit_test_scroll_rect). Identical to
+// display_l2g_matrix for every object without a committed rect of its own.
+static Mat ht_world_bounds_matrix(Avm2Context* ctx, Avm2Object* obj)
+{
+	Avm2DisplayObjectExt* ext = avm2_display_ext_of(ctx, obj);
+	if (ext != NULL && ext->sr_committed && !ext->is_stage)
+		return display_l2g_matrix_no_own_sr(ctx, obj);
+	return display_l2g_matrix(ctx, obj);
+}
+
 // The mouse mapping's version of the same rule. Ruffle's MouseEvent
 // stageX/stageY (globals/flash/events/mouse_event.rs:41 `local_to_stage_x`)
 // and `local_mouse_position` both go through local_to_global /
@@ -4399,7 +4427,7 @@ static Avm2Value do_hit_test_point(Avm2Activation* act)
 		return avm2_bool(hit_test_shape_obj(ctx, self, tx, ty,
 		                                    HT_AVM_HIT_TEST) != 0);
 	}
-	Mat m = display_l2g_matrix(ctx, self);
+	Mat m = ht_world_bounds_matrix(ctx, self);
 	Rect r = { 0, 0, 0, 0, 0 };
 	bounds_with_transform(ctx, self, &m, &r);
 	int hit = r.valid && tx >= r.xmin && tx <= r.xmax && ty >= r.ymin
@@ -4438,8 +4466,8 @@ static Avm2Value do_hit_test_object(Avm2Activation* act)
 	// world_bounds applies pending autosize bounds on TextFields.
 	avm2_text_apply_pending_bounds(ctx, self);
 	avm2_text_apply_pending_bounds(ctx, other);
-	Mat ma = display_l2g_matrix(ctx, self);
-	Mat mb = display_l2g_matrix(ctx, other);
+	Mat ma = ht_world_bounds_matrix(ctx, self);
+	Mat mb = ht_world_bounds_matrix(ctx, other);
 	Rect ra = { 0, 0, 0, 0, 0 }, rb = { 0, 0, 0, 0, 0 };
 	bounds_with_transform(ctx, self, &ma, &ra);
 	bounds_with_transform(ctx, other, &mb, &rb);
@@ -4777,10 +4805,50 @@ static Avm2Value do_set_metadata(Avm2Activation* act)
 	return avm2_undefined();
 }
 
+// ShaderFilter output cache for Bitmap nodes (avm2_render_bitmap). One entry
+// per display object that has drawn a ShaderFilter; keyed on everything the
+// CPU PixelBender run reads, so a static Bitmap runs its shader once instead
+// of every frame:
+//   - the source BitmapData (ext pointer, pixel pointer, size, content
+//     version: avm2_bitmapdata_touch on every write path);
+//   - avm2_pixelbender_filter_stamp of each ShaderFilter in the list (the
+//     shader-parameter generation + versions of the other image inputs);
+//   - each filter's extensions.
+// clear_filters drops the owner's entry, so a `filters` reassignment and the
+// swept-object free path both invalidate it (no stale pointer reuse).
+typedef struct Avm2SfCache
+{
+	const Avm2DisplayObjectExt* owner;
+	const Avm2BitmapDataExt* src;
+	const uint32_t* src_px;
+	uint32_t src_w, src_h;
+	uint64_t src_ver, stamp;
+	int valid;                 // 0: last run failed (draw unfiltered)
+	uint32_t out_w, out_h;
+	int32_t out_x, out_y;      // output origin in source pixels (-left, -top)
+	uint32_t* out;
+	struct Avm2SfCache* next;
+} Avm2SfCache;
+static Avm2SfCache* g_sf_cache = NULL;
+
+static void sf_cache_drop(const Avm2DisplayObjectExt* owner)
+{
+	for (Avm2SfCache** pp = &g_sf_cache; *pp != NULL; pp = &(*pp)->next)
+	{
+		if ((*pp)->owner != owner) continue;
+		Avm2SfCache* e = *pp;
+		*pp = e->next;
+		free(e->out);
+		free(e);
+		return;
+	}
+}
+
 // Drop a display object's stored filter list (also the free path for a swept
 // object: each entry may own an out-of-line convolution matrix).
 static void clear_filters(Avm2Context* ctx, Avm2DisplayObjectExt* ext)
 {
+	sf_cache_drop(ext);
 	if (ext->filters == NULL) { ext->filter_count = 0; return; }
 	for (uint32_t i = 0; i < ext->filter_count; i++)
 		avm2_filter_release(ctx, &ext->filters[i]);
@@ -5431,6 +5499,19 @@ static Avm2Value li_get_loader(Avm2Activation* act)
 	return avm2_object_value(ext->loader);
 }
 
+// The root movie's final `progress` (bytesLoaded == bytesTotal == the SWF's
+// on-disk length), which Flash fires between `init` and `complete` even when
+// the movie was fully loaded before frame 1 ran (Ruffle
+// loaderinfo_object.rs fire_init_and_complete_events, `loader.is_none()` arm;
+// loaderinfo_root_progress). Child loaders report theirs from the fetch path.
+static void loaderinfo_root_final_progress(Avm2Context* ctx, Avm2Object* li)
+{
+	double total = (double) root_swf_size();
+	Avm2Object* ev = avm2_progress_event_new(
+		ctx, avm2_string_from_literal(ctx, "progress"), total, total);
+	if (ev != NULL) avm2_dispatch_event(ctx, li, ev);
+}
+
 // Ruffle fire_init_and_complete_events: idempotent, called at the end of every
 // frame for the root movie and for every in-flight loader. `init` precedes
 // `complete`, and both land AFTER the frame's exitFrame broadcast
@@ -5463,7 +5544,10 @@ static void loaderinfo_fire_init_and_complete(Avm2Context* ctx, Avm2Object* li)
 	}
 	if (!ext->complete_fired && ext->loaded)
 	{
+		// Set first: a goto in a progress/complete handler runs a nested
+		// frame that re-enters here (loaderinfo_root_progress_goto).
 		ext->complete_fired = 1;
+		if (ext->kind == LI_KIND_ROOT) loaderinfo_root_final_progress(ctx, li);
 		dispatch_simple_event(ctx, li, "complete", 0);
 	}
 }
@@ -7481,6 +7565,35 @@ static Avm2Value doc_add_child_at(Avm2Activation* act)
 	return avm2_object_value(child);
 }
 
+static void throw_2094(Avm2Context* ctx)
+{
+	avm2_throw_error(ctx, ctx->builtins.error_class,
+	                 "Error #2094: Event dispatch recursion overflow.");
+}
+
+// remove_child_from_displaylist (Ruffle display_object_container.rs, upstream
+// 7bc23b837): the script-removal path shared by removeChild, removeChildAt
+// and removeChildren. A child whose removal events are still being
+// dispatched by one of these throws #2094 (avm2/displayobjectcontainer_
+// remove_reentrant); a child that no longer has a parent is skipped. The
+// child is removed from its CURRENT parent, which a listener may have
+// changed since the caller looked it up.
+static void doc_script_remove_child(Avm2Context* ctx, Avm2Object* child)
+{
+	Avm2DisplayObjectExt* cext = avm2_display_ext_of(ctx, child);
+	if (cext == NULL) return;
+	if (cext->being_removed_by_avm2) throw_2094(ctx);
+	if (cext->parent == NULL) return;
+	Avm2DisplayObjectExt* pext = avm2_display_ext_of(ctx, cext->parent);
+	if (pext == NULL) return;
+	cext->placed_by_avm2_script = 1;
+	// Listener errors are caught inside the dispatch, so nothing longjmps
+	// past the reset below.
+	cext->being_removed_by_avm2 = 1;
+	full_remove_child(ctx, pext, child);
+	cext->being_removed_by_avm2 = 0;
+}
+
 static Avm2Value doc_remove_child(Avm2Activation* act)
 {
 	Avm2Context* ctx = act->ctx;
@@ -7490,9 +7603,7 @@ static Avm2Value doc_remove_child(Avm2Activation* act)
 	{
 		throw_2025(ctx);
 	}
-	Avm2DisplayObjectExt* cext = avm2_display_ext_of(ctx, child);
-	if (cext != NULL) cext->placed_by_avm2_script = 1;
-	full_remove_child(ctx, pext, child);
+	doc_script_remove_child(ctx, child);
 	return avm2_object_value(child);
 }
 
@@ -7506,9 +7617,7 @@ static Avm2Value doc_remove_child_at(Avm2Activation* act)
 		throw_2006(ctx);
 	}
 	Avm2Object* child = pext->render_list[i];
-	Avm2DisplayObjectExt* cext = avm2_display_ext_of(ctx, child);
-	if (cext != NULL) cext->placed_by_avm2_script = 1;
-	full_remove_child(ctx, pext, child);
+	doc_script_remove_child(ctx, child);
 	return avm2_object_value(child);
 }
 
@@ -7526,26 +7635,24 @@ static Avm2Value doc_remove_children(Avm2Activation* act)
 	int64_t endi = (int64_t) to + 1;
 	if (endi > n) endi = n;
 	if (from >= endi) return avm2_undefined();
+	// Children are removed one at a time, each with its events dispatched
+	// before the next one goes (Ruffle upstream 80df42072,
+	// avm2/displayobjectcontainer_removechildren_events). The set is decided
+	// up front; each is removed from its current parent.
 	uint32_t count = (uint32_t) (endi - from);
-	Avm2Object** snapshot = avm2_alloc(ctx, count * sizeof(Avm2Object*));
-	memcpy(snapshot, &pext->render_list[from], count * sizeof(Avm2Object*));
+	// Held in a GC Array, not a heap_free'd buffer: a #2094 from a later
+	// child longjmps out of the loop (GC only runs between ticks).
+	Avm2Value* vals = avm2_alloc(ctx, count * sizeof(Avm2Value));
 	for (uint32_t i = 0; i < count; i++)
 	{
-		dispatch_removed_event(ctx, snapshot[i]);
+		vals[i] = avm2_object_value(pext->render_list[from + i]);
 	}
+	Avm2Object* keep = avm2_array_from_values(ctx, vals, count);
+	heap_free(ctx->app, vals);
 	for (uint32_t i = 0; i < count; i++)
 	{
-		Avm2DisplayObjectExt* cext = avm2_display_ext_of(ctx, snapshot[i]);
-		if (cext != NULL) cext->placed_by_avm2_script = 1;
-		remove_child_from_depth_list(pext, snapshot[i]);
-		render_list_remove(pext, snapshot[i]);
-		if (cext != NULL)
-		{
-			cext->parent = NULL;
-			orphan_add(ctx, snapshot[i]);
-		}
+		doc_script_remove_child(ctx, avm2_array_get(keep, i).u.obj);
 	}
-	heap_free(ctx->app, snapshot);
 	return avm2_undefined();
 }
 
@@ -12552,6 +12659,14 @@ static Avm2Value pp_set_center(Avm2Activation* act)
 	Avm2Object* self = this_obj(act);
 	Avm2Value p = act->argc > 0 ? act->args[0] : avm2_undefined();
 	if (self == NULL) return avm2_undefined();
+	// FP: a null point is #2007 and leaves the center untouched
+	// (avm2/perspective_projection_center, upstream 8dc906c9b).
+	if (p.kind == AVM2_VALUE_NULL || p.kind == AVM2_VALUE_UNDEFINED
+	    || (p.kind == AVM2_VALUE_OBJECT && p.u.obj == NULL))
+	{
+		avm2_throw_error(ctx, ctx->builtins.type_error_class,
+		                 "Error #2007: Parameter point must be non-null.");
+	}
 	double x = avm2_coerce_to_number(ctx,
 		avm2_get_public_property(ctx, p, "x", 1, NULL));
 	double y = avm2_coerce_to_number(ctx,
@@ -14939,6 +15054,21 @@ static int point_in_self(Avm2Context* ctx, Avm2Object* obj, double px, double py
 #define HT_SKIP_CHILDREN  4
 #define HT_MOUSE_PICK     (HT_SKIP_MASK | HT_SKIP_INVISIBLE)
 
+// A leaf's Ruffle hit_test_shape (graphic.rs / bitmap.rs default) gates on
+// `world_bounds(Engine).contains(point)` before the local shape test. Only a
+// COMMITTED scrollRect makes that box differ from the self-bounds reject that
+// point_in_self already applies, so everything else skips the cost.
+static int ht_leaf_in_scroll_rect_bounds(Avm2Context* ctx, Avm2Object* obj,
+                                         Avm2DisplayObjectExt* ext,
+                                         double px, double py)
+{
+	if (!ext->sr_committed) return 1;
+	Mat m = ht_world_bounds_matrix(ctx, obj);
+	Rect b = { 0, 0, 0, 0, 0 };
+	bounds_with_transform(ctx, obj, &m, &b);
+	return b.valid && px >= b.xmin && px <= b.xmax && py >= b.ymin && py <= b.ymax;
+}
+
 // Ruffle DisplayObject::hit_test_shape. The container flavour (movie_clip.rs)
 // honors the masker/maskee pair and the timeline clip layers and recurses into
 // the render list; Graphic/Bitmap/EditText use the leaf flavour, which is just
@@ -14952,6 +15082,7 @@ static int hit_test_shape_obj(Avm2Context* ctx, Avm2Object* obj,
 	                   && class_is_a(obj->cls, ctx->builtins.sprite_class);
 	if (!is_container)
 		return ((options & HT_SKIP_INVISIBLE) == 0 || ext->visible)
+		       && ht_leaf_in_scroll_rect_bounds(ctx, obj, ext, px, py)
 		       && point_in_self(ctx, obj, px, py);
 
 	// A maskee stays hit-testable while invisible: `visible = false` is how a
@@ -14966,7 +15097,7 @@ static int hit_test_shape_obj(Avm2Context* ctx, Avm2Object* obj,
 	// `hitTestPoint(..., true)` read false outside a scrolled clip.
 	if (ext->sr_committed)
 	{
-		Mat sw = display_l2g_matrix(ctx, obj);
+		Mat sw = ht_world_bounds_matrix(ctx, obj);
 		Rect sb = { 0, 0, 0, 0, 0 };
 		bounds_with_transform(ctx, obj, &sw, &sb);
 		if (!sb.valid || px < sb.xmin || px > sb.xmax
@@ -16111,12 +16242,48 @@ static int is_focusable_by_mouse(Avm2Context* ctx, Avm2Object* obj)
 	return obj_tab_enabled(ctx, obj);
 }
 
+// Cross-VM focus seams (action.c, header-free). The focus slot is shared with
+// AVM1: under an AVM2 root with an AVM1 child, AVM1's `g_focused_mc` is the
+// "focus holds an AVM1 object" half of Ruffle's single FocusTracker slot, and
+// at most one of the two halves is set. Every call is gated on
+// g_avm1_child_levels, so pure-AVM2 content never reaches them.
+extern void* actionAvm1UnderAvm2Focus(void);
+extern int actionAvm1UnderAvm2FocusableByMouse(void* mc);
+extern void* actionAvm1UnderAvm2FocusCandidate(SWFAppContext* app, float x, float y,
+                                               int* focusable);
+extern void actionAvm1UnderAvm2FocusChange(SWFAppContext* app, void* new_mc,
+                                           int by_mouse);
+extern int actionAvm1UnderAvm2TabCollect(SWFAppContext* app, void** out, float* xy,
+                                         int* tab_index, int max);
+
+static void* avm1_focus_half(Avm2Context* ctx)
+{
+	if (g_avm1_child_levels == 0 || ctx == NULL || ctx->app == NULL) return NULL;
+	return actionAvm1UnderAvm2Focus();
+}
+
+static void set_focus_x(Avm2Context* ctx, Avm2Object* new_focus, void* new_avm1,
+                        int by_mouse);
+
 // Set focus to new_focus (may be NULL), firing FocusEvent focusOut/focusIn.
 // related = the "other" object in the transition; when key-driven, key_code=9.
 static void set_focus(Avm2Context* ctx, Avm2Object* new_focus)
 {
+	set_focus_x(ctx, new_focus, NULL, 0);
+}
+
+// Ruffle FocusTracker::set_internal over the shared slot: `new_focus` is the
+// AVM2 half, `new_avm1` the AVM1 half (at most one is non-NULL). The AVM1
+// handlers and the AVM1 Selection broadcast run first, then the AVM2
+// focusOut/focusIn ("AVM2's focus events shouldn't fire yet, as that only
+// happens after all of AVM1's focus handlers have been fired"). An AVM1 object
+// crosses into a FocusEvent's relatedObject as null (it has no object2).
+static void set_focus_x(Avm2Context* ctx, Avm2Object* new_focus, void* new_avm1,
+                        int by_mouse)
+{
 	Avm2Object* old = g_stage_focus;
-	if (old == new_focus) return;
+	void* old_avm1 = avm1_focus_half(ctx);
+	if (old == new_focus && old_avm1 == new_avm1) return;
 	if (new_focus != NULL)
 		avm2_text_apply_pending_bounds(ctx, new_focus);
 	g_stage_focus = new_focus;
@@ -16125,6 +16292,10 @@ static void set_focus(Avm2Context* ctx, Avm2Object* new_focus)
 	// commits any open IME composition — so the preedit becomes real text and
 	// fires its textInput before anything observes the focus change.
 	if (old != NULL) avm2_text_ime_commit_pending(ctx, old);
+	// AVM1 half: onKillFocus/onSetFocus + Selection.onSetFocus.
+	if (g_avm1_child_levels != 0 && ctx->app != NULL)
+		actionAvm1UnderAvm2FocusChange(ctx->app, new_avm1, by_mouse);
+	if (old == new_focus) { avm2_update_highlight(ctx); return; }
 	// focusOut on the old target (bubbles, related = new).
 	if (old != NULL)
 	{
@@ -16159,41 +16330,59 @@ static void update_focus_on_press(Avm2Context* ctx, Avm2Object* pressed)
 {
 	// The stage is "no object" for focus purposes.
 	if (pressed == ctx->stage) pressed = NULL;
-	// So is AVM1 content: Ruffle's should_focus is
-	// `is_action_script_3() || is_focusable_by_mouse()`, and an AVM1 clip is
-	// neither an AS3 object nor focusable by mouse unless it is a text field —
-	// which is the cross-VM focus arc (leg F), not this one. Falling through
-	// with the sentinel would put it in a FocusEvent's relatedObject.
-	if (PICK_IS_AVM1(pressed)) pressed = NULL;
+	// AVM1 content: the pressed object is the AVM1 object under the point
+	// (an AVM1 object is never "AS3", so should_focus reduces to its own
+	// is_focusable_by_mouse — a selectable/editable AVM1 text field).
+	void* pressed_avm1 = NULL;
+	int avm1_focusable = 0;
+	if (PICK_IS_AVM1(pressed))
+	{
+		pressed = NULL;
+		if (g_avm1_child_levels != 0 && ctx->app != NULL)
+			pressed_avm1 = actionAvm1UnderAvm2FocusCandidate(ctx->app,
+				(float) g_mouse_x, (float) g_mouse_y, &avm1_focusable);
+	}
 	Avm2Object* old = g_stage_focus;
-	Avm2Object* target;
+	void* old_avm1 = avm1_focus_half(ctx);
+	Avm2Object* target = NULL;
+	void* target_avm1 = NULL;
 	if (pressed != NULL)
 	{
 		target = pressed;  // should_focus: always true for AS3 content
 	}
-	else if (old != NULL && is_focusable_by_mouse(ctx, old))
+	else if (pressed_avm1 != NULL && avm1_focusable)
 	{
-		target = NULL;  // clicking away clears a mouse-acquired focus
+		target_avm1 = pressed_avm1;
+	}
+	else if ((old != NULL && is_focusable_by_mouse(ctx, old))
+	         || (old_avm1 != NULL && actionAvm1UnderAvm2FocusableByMouse(old_avm1)))
+	{
+		// clicking away clears a mouse-acquired focus
 	}
 	else
 	{
 		return;  // nothing was focusable either side; no event
 	}
 	// set_by_mouse: unchanged object dispatches nothing (unlike keyFocusChange).
-	if (old == target) return;
-	// dispatch_focus_change_event: the OLD focus is the target, falling back to
-	// the stage when there is none.
-	Avm2Object* dispatch_on = old != NULL ? old : ctx->stage;
-	Avm2Object* ev = avm2_focus_event_new(ctx,
-		avm2_string_from_literal(ctx, "mouseFocusChange"), 1, 1, target, 0,
-		0, "none");
-	avm2_dispatch_event(ctx, dispatch_on, ev);
-	Avm2EventExt* eext = (Avm2EventExt*) ev->native_ext;
-	if (eext != NULL && eext->cancelled) return;
+	if (old == target && old_avm1 == target_avm1) return;
+	// dispatch_focus_change_event: the OLD focus is the target. An AVM1 old
+	// focus has no AVM2 object, so nothing is dispatched; with no focus at all
+	// the stage stands in, but only when the new object is AVM2 (or nothing).
+	Avm2Object* dispatch_on = old != NULL ? old
+		: (old_avm1 == NULL && target_avm1 == NULL) ? ctx->stage : NULL;
+	if (dispatch_on != NULL)
+	{
+		Avm2Object* ev = avm2_focus_event_new(ctx,
+			avm2_string_from_literal(ctx, "mouseFocusChange"), 1, 1, target, 0,
+			0, "none");
+		avm2_dispatch_event(ctx, dispatch_on, ev);
+		Avm2EventExt* eext = (Avm2EventExt*) ev->native_ext;
+		if (eext != NULL && eext->cancelled) return;
+	}
 	// `new.filter(is_focusable_by_mouse)` — the event fires for anything, the
 	// focus only lands on something that can hold it.
 	if (target != NULL && !is_focusable_by_mouse(ctx, target)) target = NULL;
-	set_focus(ctx, target);
+	set_focus_x(ctx, target, target_avm1, 1);
 }
 
 // tab_enabled (Ruffle InteractiveObject::tab_enabled): explicit value or the
@@ -16347,11 +16536,47 @@ static void avm2_update_highlight(Avm2Context* ctx)
 }
 
 typedef struct { Avm2Object* obj; int32_t tab_index; int has_index;
-                 double key; uint32_t fill_ord; } TabEnt;
+                 double key; uint32_t fill_ord;
+                 // AVM1 entry (obj == NULL): the AVM1 object and its automatic
+                 // order key, computed at collection time.
+                 void* avm1; double avm1_key; } TabEnt;
+
+// The AVM1 half of fill_tab_order: an AVM1Movie's AVM1 root is, in Ruffle, the
+// same display object, so the walk descends into it (avm2/
+// focus_events_mixed_avm_edittext tabs from an AS3 field into an AVM1 one and
+// on to the next AVM1 one). Keys use the AVM1Movie's world translation plus
+// each object's AVM1 global top-left, in twips.
+static void fill_tab_order_avm1(Avm2Context* ctx, Avm2Object* movie, TabEnt* list,
+                                uint32_t* n, uint32_t cap, int* any_index)
+{
+	if (g_avm1_child_levels == 0 || ctx->app == NULL || *n >= cap) return;
+	enum { AVM1_TAB_MAX = 128 };
+	void* objs[AVM1_TAB_MAX];
+	float xy[2 * AVM1_TAB_MAX];
+	int idx[AVM1_TAB_MAX];
+	uint32_t room = cap - *n;
+	int m = actionAvm1UnderAvm2TabCollect(ctx->app, objs, xy, idx,
+		room < AVM1_TAB_MAX ? (int) room : AVM1_TAB_MAX);
+	Mat w = display_world_matrix(ctx, movie);
+	for (int i = 0; i < m && *n < cap; i++)
+	{
+		TabEnt* t = &list[(*n)];
+		memset(t, 0, sizeof(*t));
+		t->avm1 = objs[i];
+		t->has_index = idx[i] != INT_MIN && idx[i] >= 0;
+		t->tab_index = t->has_index ? idx[i] : -1;
+		t->fill_ord = *n;
+		double x = nearbyint(w.tx + xy[2 * i] * 20.0);
+		double y = nearbyint(w.ty + xy[2 * i + 1] * 20.0);
+		t->avm1_key = 6.0 * y + x;
+		if (t->has_index) *any_index = 1;
+		(*n)++;
+	}
+}
 
 // Ruffle container::fill_tab_order (DFS render order, tabChildren gate).
 static void fill_tab_order(Avm2Context* ctx, Avm2Object* obj, TabEnt* list,
-                           uint32_t* n, uint32_t cap, int* any_index)
+                           uint32_t* n, uint32_t cap, int* any_index, int with_avm1)
 {
 	Avm2DisplayObjectExt* e = avm2_display_ext_of(ctx, obj);
 	if (e == NULL) return;
@@ -16364,6 +16589,7 @@ static void fill_tab_order(Avm2Context* ctx, Avm2Object* obj, TabEnt* list,
 		if (is_interactive(ctx, child) && obj_is_tabbable(ctx, child) && *n < cap)
 		{
 			TabEnt* t = &list[(*n)];
+			memset(t, 0, sizeof(*t));
 			t->obj = child;
 			t->has_index = ce->tab_index >= 0;
 			t->tab_index = ce->tab_index;
@@ -16371,7 +16597,10 @@ static void fill_tab_order(Avm2Context* ctx, Avm2Object* obj, TabEnt* list,
 			if (t->has_index) *any_index = 1;
 			(*n)++;
 		}
-		fill_tab_order(ctx, child, list, n, cap, any_index);
+		if (with_avm1 && g_avm1_child_levels != 0 && g_avm1movie_class != NULL
+		    && child->cls != NULL && class_is_a(child->cls, g_avm1movie_class))
+			fill_tab_order_avm1(ctx, child, list, n, cap, any_index);
+		fill_tab_order(ctx, child, list, n, cap, any_index, with_avm1);
 	}
 }
 
@@ -16393,11 +16622,11 @@ static int tab_cmp_auto(const void* a, const void* b)
 // navigation too, not just tabbing. Unsorted; `*any_index` reports which
 // ordering the caller should apply.
 static uint32_t collect_tab_order(Avm2Context* ctx, TabEnt* list, uint32_t cap,
-                                  int* any_index)
+                                  int* any_index, int with_avm1)
 {
 	uint32_t n = 0;
 	*any_index = 0;
-	fill_tab_order(ctx, ctx->stage, list, &n, cap, any_index);
+	fill_tab_order(ctx, ctx->stage, list, &n, cap, any_index, with_avm1);
 	if (*any_index)
 	{
 		uint32_t m = 0;
@@ -16409,11 +16638,12 @@ static uint32_t collect_tab_order(Avm2Context* ctx, TabEnt* list, uint32_t cap,
 }
 
 // Build the sorted tab order into `out` (Ruffle TabOrder::sort). Returns count.
-static uint32_t build_tab_order(Avm2Context* ctx, Avm2Object** out, uint32_t cap)
+static uint32_t build_tab_order(Avm2Context* ctx, Avm2Object** out, void** out_avm1,
+                                uint32_t cap)
 {
 	TabEnt list[256];
 	int any_index = 0;
-	uint32_t n = collect_tab_order(ctx, list, 256, &any_index);
+	uint32_t n = collect_tab_order(ctx, list, 256, &any_index, out_avm1 != NULL);
 	if (any_index)
 	{
 		qsort(list, n, sizeof(TabEnt), tab_cmp_custom);
@@ -16422,6 +16652,7 @@ static uint32_t build_tab_order(Avm2Context* ctx, Avm2Object** out, uint32_t cap
 	{
 		for (uint32_t i = 0; i < n; i++)
 		{
+			if (list[i].obj == NULL) { list[i].key = list[i].avm1_key; continue; }
 			double x, y;
 			obj_world_topleft(ctx, list[i].obj, &x, &y);
 			list[i].key = 6.0 * y + x;
@@ -16437,51 +16668,82 @@ static uint32_t build_tab_order(Avm2Context* ctx, Avm2Object** out, uint32_t cap
 		n = m;
 	}
 	uint32_t k = n < cap ? n : cap;
-	for (uint32_t i = 0; i < k; i++) out[i] = list[i].obj;
+	for (uint32_t i = 0; i < k; i++)
+	{
+		out[i] = list[i].obj;
+		if (out_avm1 != NULL) out_avm1[i] = list[i].avm1;
+	}
 	return k;
 }
 
 // Ruffle FocusTracker::set_by_key: a cancelable, bubbling `keyFocusChange` on
 // the current focus (or the Stage) with `relatedObject` = the candidate, then
 // the move — unless a listener called preventDefault().
+//
+// `next_avm1` is the AVM1 half of the candidate (shared focus slot). Same
+// dispatch_focus_change_event target rule as the mouse path: an AVM1 current
+// focus dispatches nothing, and the Stage stands in for "no focus" only when
+// the candidate is AVM2 (or nothing).
+static void focus_change_by_key_x(Avm2Context* ctx, Avm2Object* next,
+                                  void* next_avm1, int32_t key_code, int shift)
+{
+	Avm2Object* cur = g_stage_focus;
+	void* cur_avm1 = avm1_focus_half(ctx);
+	Avm2Object* dispatch_on = cur != NULL ? cur
+		: (cur_avm1 == NULL && next_avm1 == NULL) ? ctx->stage : NULL;
+	if (dispatch_on != NULL)
+	{
+		Avm2Object* ev = avm2_focus_event_new(ctx,
+			avm2_string_from_literal(ctx, "keyFocusChange"), 1, 1, next, shift,
+			key_code, "none");
+		avm2_dispatch_event(ctx, dispatch_on, ev);
+		Avm2EventExt* eext = (Avm2EventExt*) ev->native_ext;
+		if (eext != NULL && eext->cancelled) return;
+	}
+	set_focus_x(ctx, next, next_avm1, 0);
+}
+
 static void focus_change_by_key(Avm2Context* ctx, Avm2Object* next,
                                 int32_t key_code, int shift)
 {
-	Avm2Object* cur = g_stage_focus;
-	Avm2Object* dispatch_on = cur != NULL ? cur : ctx->stage;
-	Avm2Object* ev = avm2_focus_event_new(ctx,
-		avm2_string_from_literal(ctx, "keyFocusChange"), 1, 1, next, shift,
-		key_code, "none");
-	avm2_dispatch_event(ctx, dispatch_on, ev);
-	Avm2EventExt* eext = (Avm2EventExt*) ev->native_ext;
-	if (eext == NULL || !eext->cancelled)
-		set_focus(ctx, next);
+	focus_change_by_key_x(ctx, next, NULL, key_code, shift);
 }
 
 static void input_handle_tab(Avm2Context* ctx, int shift)
 {
 	Avm2Object* order[256];
-	uint32_t n = build_tab_order(ctx, order, 256);
+	void* order_avm1[256];
+	uint32_t n = build_tab_order(ctx, order, order_avm1, 256);
 
+	// The shared focus slot: an entry matches on whichever half it carries.
 	Avm2Object* cur = g_stage_focus;
+	void* cur_avm1 = avm1_focus_half(ctx);
 	Avm2Object* next = NULL;
+	void* next_avm1 = NULL;
 	if (n > 0)
 	{
 		int cur_idx = -1;
-		for (uint32_t i = 0; i < n; i++) if (order[i] == cur) { cur_idx = (int) i; break; }
+		for (uint32_t i = 0; i < n; i++)
+		{
+			if (order[i] != NULL ? order[i] == cur
+			    : (cur_avm1 != NULL && order_avm1[i] == cur_avm1))
+			{ cur_idx = (int) i; break; }
+		}
+		int ni;
 		if (cur_idx < 0)
 		{
-			next = shift ? order[n - 1] : order[0];
+			ni = shift ? (int) n - 1 : 0;
 		}
 		else
 		{
-			int ni = cur_idx + (shift ? -1 : 1);
+			ni = cur_idx + (shift ? -1 : 1);
 			if (ni < 0) ni = (int) n - 1;
 			if (ni >= (int) n) ni = 0;
-			next = order[ni];
 		}
+		next = order[ni];
+		next_avm1 = order[ni] == NULL ? order_avm1[ni] : NULL;
 	}
-	focus_change_by_key(ctx, next, 9, shift);
+	focus_change_by_key_x(ctx, next, next_avm1, 9, shift);
 	// FocusTracker::cycle updates the highlight AGAIN after set_by_key, and
 	// unconditionally: Tab onto the object that already holds focus (a one-entry
 	// tab order, or a mouse press that reset the highlight without moving the
@@ -16570,7 +16832,7 @@ static void input_handle_navigate(Avm2Context* ctx, int32_t key_code)
 	// and unlike the automatic order there is no equal-key dedup.
 	TabEnt list[256];
 	int any_index = 0;
-	uint32_t n = collect_tab_order(ctx, list, 256, &any_index);
+	uint32_t n = collect_tab_order(ctx, list, 256, &any_index, 0);
 
 	Avm2Object* best = NULL;
 	int best_cat = 0;
@@ -18456,6 +18718,110 @@ static uint32_t avm2_alloc_cx_slot(void)
 	return cxid;
 }
 
+// The ShaderFilter output for a Bitmap node (Ruffle ShaderMode::Filter: input
+// 0 = the source, out-of-range texels transparent black). Several
+// ShaderFilters chain in list order. Each filter's left/right/top/bottom
+// extensions grow its target, with the source kept at (left, top) inside it
+// (Ruffle ignores the extensions and renders a source-sized target; no corpus
+// row sets them). Non-ShaderFilter entries are left to the normal filter
+// pipeline, and a ShaderFilter on any NON-Bitmap display object still renders
+// unfiltered (avm2_filter_renderable drops it): that would need the GPU
+// filter layer's readback, and no corpus row has one.
+// Returns the cache entry (NULL = no ShaderFilter in the list, or no memory).
+static const Avm2SfCache* sf_bitmap_output(Avm2Context* ctx,
+                                           const Avm2DisplayObjectExt* ext,
+                                           const Avm2BitmapDataExt* bd)
+{
+	uint64_t stamp = 1469598103934665603ull;
+	int any = 0, cacheable = 1;
+	for (uint32_t i = 0; i < ext->filter_count; i++)
+	{
+		const Avm2FilterVal* f = &ext->filters[i];
+		if (f->kind != AVM2_FILTER_SHADER) continue;
+		any = 1;
+		uint64_t st = avm2_pixelbender_filter_stamp(ctx, f->shader);
+		if (st == 0) cacheable = 0;
+		uint64_t parts[5] = { st, (uint32_t) f->ext_left, (uint32_t) f->ext_right,
+		                      (uint32_t) f->ext_top, (uint32_t) f->ext_bottom };
+		for (int k = 0; k < 5; k++) { stamp ^= parts[k]; stamp *= 1099511628211ull; }
+	}
+	if (!any) return NULL;
+
+	Avm2SfCache* e = g_sf_cache;
+	while (e != NULL && e->owner != ext) e = e->next;
+	if (e != NULL && cacheable && e->src == bd && e->src_px == bd->pixels
+	    && e->src_w == bd->width && e->src_h == bd->height
+	    && e->src_ver == bd->version && e->stamp == stamp)
+		return e;
+	if (e == NULL)
+	{
+		e = (Avm2SfCache*) calloc(1, sizeof(Avm2SfCache));
+		if (e == NULL) return NULL;
+		e->owner = ext;
+		e->next = g_sf_cache;
+		g_sf_cache = e;
+	}
+	e->src = bd;
+	e->src_px = bd->pixels;
+	e->src_w = bd->width;
+	e->src_h = bd->height;
+	e->src_ver = bd->version;
+	e->stamp = stamp;
+	e->valid = 0;
+
+	// Run the chain. `cur` is the current input (initially the BitmapData).
+	Avm2BitmapDataExt cur = *bd;
+	uint32_t* owned = NULL;
+	int32_t ox = 0, oy = 0;
+	int ok = 1;
+	for (uint32_t i = 0; i < ext->filter_count && ok; i++)
+	{
+		const Avm2FilterVal* f = &ext->filters[i];
+		if (f->kind != AVM2_FILTER_SHADER) continue;
+		int32_t l = f->ext_left > 0 ? f->ext_left : 0;
+		int32_t r = f->ext_right > 0 ? f->ext_right : 0;
+		int32_t t = f->ext_top > 0 ? f->ext_top : 0;
+		int32_t b = f->ext_bottom > 0 ? f->ext_bottom : 0;
+		uint64_t w64 = (uint64_t) cur.width + (uint64_t) l + (uint64_t) r;
+		uint64_t h64 = (uint64_t) cur.height + (uint64_t) t + (uint64_t) b;
+		if (w64 == 0 || h64 == 0 || w64 > 8191 || h64 > 8191) { ok = 0; break; }
+		Avm2BitmapDataExt dst = cur;
+		dst.width = (uint32_t) w64;
+		dst.height = (uint32_t) h64;
+		dst.transparency = 1;
+		dst.pixels = (uint32_t*) calloc((size_t) w64 * h64, sizeof(uint32_t));
+		if (dst.pixels == NULL) { ok = 0; break; }
+		if (!avm2_pixelbender_run_filter(ctx, f->shader, &cur, &dst, -l, -t))
+		{
+			free(dst.pixels);
+			ok = 0;
+			break;
+		}
+		free(owned);
+		owned = dst.pixels;
+		cur = dst;
+		ox -= l;
+		oy -= t;
+	}
+	free(e->out);
+	e->out = NULL;
+	if (ok && owned != NULL)
+	{
+		e->out = owned;
+		e->out_w = cur.width;
+		e->out_h = cur.height;
+		e->out_x = ox;
+		e->out_y = oy;
+		e->valid = 1;
+	}
+	else
+		free(owned);
+	// An uncacheable chain (a ByteArray/Vector image input) reruns next
+	// frame: force a miss by clearing the stored source.
+	if (!cacheable) e->src = NULL;
+	return e;
+}
+
 // Blit one Bitmap node: its BitmapData's premultiplied-ARGB pixels as a
 // textured quad under the node's world matrix + concatenated alpha. The
 // renderer uses a premultiplied-alpha blend, and the pixel store is already
@@ -18490,9 +18856,25 @@ static void avm2_render_bitmap(Avm2Context* ctx, Avm2Object* obj,
 	(void) alpha;
 	uint32_t cxid = avm2_alloc_cx_slot();
 
-	renderer_draw_bitmap_quad_scaled(context, bd->pixels,
-		bd->width, bd->height, bd->width, bd->height,
-		0.0f, 0.0f, xid, cxid);
+	// A Bitmap whose filter list holds a ShaderFilter draws the (cached)
+	// shader output instead of its pixels; a failed run draws unfiltered.
+	const uint32_t* px = bd->pixels;
+	uint32_t pw = bd->width, ph = bd->height;
+	float px_x = 0.0f, px_y = 0.0f;
+	const Avm2SfCache* sf = (ext->filter_count != 0)
+		? sf_bitmap_output(ctx, ext, bd) : NULL;
+	if (sf != NULL && sf->valid && sf->out != NULL
+	    && renderer_fit_dynamic_bitmap(context, sf->out_w, sf->out_h))
+	{
+		px = sf->out;
+		pw = sf->out_w;
+		ph = sf->out_h;
+		px_x = (float) sf->out_x * 20.0f;
+		px_y = (float) sf->out_y * 20.0f;
+	}
+
+	renderer_draw_bitmap_quad_scaled(context, px, pw, ph, pw, ph,
+		px_x, px_y, xid, cxid);
 }
 
 // Blit a NetStream-attached Video: the stream's last decoded frame, stretched
@@ -19720,6 +20102,57 @@ static void avm2_filter_draw_offset_px(const Avm2FilterVal* const* list,
 	*oy = floor((double) y_min / 20.0);
 }
 
+// How far (device px) a filter list can carry content across the object's
+// own bounds, for the padded-layer gate and pad size in avm2_render_filtered:
+// the draw-offset growth (blur windows, shadow/bevel offsets), plus every
+// shadow/bevel distance again (the draw offset only grows the top-left), the
+// gradient filters' blur and distance, a convolution's half kernel and a
+// displacement's maximum sample reach (|scale| / 2), + 2 px of AA margin.
+// Over-estimating only pads more; it never changes an on-stage pixel's inputs.
+// with_displacement = 0 for the GATE: a displacement samples only inside the
+// object's own rect (outside it the source is transparent either way), so it
+// needs off-stage pixels only when the rect itself crosses the edge; its reach
+// sizes the pad (with_displacement = 1) but does not trigger it.
+static double avm2_filter_reach_px(const Avm2FilterVal* const* list,
+                                   uint32_t n, double vs, int with_displacement)
+{
+	double ox = 0.0, oy = 0.0;
+	avm2_filter_draw_offset_px(list, n, vs, &ox, &oy);
+	double g = -(ox < oy ? ox : oy);
+	for (uint32_t i = 0; i < n; i++)
+	{
+		const Avm2FilterVal* f = list[i];
+		switch (f->kind)
+		{
+		case AVM2_FILTER_DROP_SHADOW:
+		case AVM2_FILTER_BEVEL:
+			g += fabs(avm2_filter_fixed16(f->distance)) * vs;
+			break;
+		case AVM2_FILTER_GRADIENT_GLOW:
+		case AVM2_FILTER_GRADIENT_BEVEL:
+		{
+			double bx = avm2_filter_fixed16(f->blur_x), by = avm2_filter_fixed16(f->blur_y);
+			double q = f->quality < 1 ? 1.0 : (double) f->quality;
+			g += ((bx > by ? bx : by) * q + 2.0 * fabs(avm2_filter_fixed16(f->distance))) * vs;
+			break;
+		}
+		case AVM2_FILTER_CONVOLUTION:
+			g += (double) ((f->conv_cols > f->conv_rows ? f->conv_cols : f->conv_rows) / 2 + 1) * vs;
+			break;
+		case AVM2_FILTER_DISPLACEMENT_MAP:
+			if (!with_displacement) break;
+		{
+			double sx = fabs((double) f->scale_x), sy = fabs((double) f->scale_y);
+			g += 0.5 * (sx > sy ? sx : sy) * vs;
+			break;
+		}
+		default:
+			break;
+		}
+	}
+	return g + 2.0;
+}
+
 // Run ONE filter IN PLACE on the layer already in filter_tex_a, leaving the
 // filtered result there (no framebuffer composite). A composed filter (glow /
 // drop shadow / bevel) snapshots its input as its composite source, blurs,
@@ -19883,6 +20316,29 @@ static void avm2_render_filtered(Avm2Context* ctx, Avm2Object* obj,
 	int legacy = !(is_shadow || is_glow || is_bevel);
 
 	renderer_suspend_pass(context);
+	// s23 padded filter layer (render_webgpu.h "PADDED filter layer"): when the
+	// last filter's input can cross the stage edge, capture into a layer
+	// padded by the filter's reach so the off-stage part of the object feeds
+	// the blur / shadow / displacement, as Ruffle's object-sized cache does.
+	// GATED: an on-stage filtered object keeps the exact stage-sized layer
+	// (md5-identical to the unpadded path). Unknown bounds pad.
+	{
+		double vs = (context->stage_scale > 0.0f) ? (double) context->stage_scale : 1.0;
+		// Gate margin: the reach of the filters BEFORE the last one (what
+		// the last filter's input can grow to, incl. 2 px AA); a single filter over
+		// an on-stage object has no off-stage source (same rule as tag.c
+		// filter_capture_needs_pad). The pad itself covers the whole chain.
+		double g = (n > 1) ? avm2_filter_reach_px(list, n - 1, vs, 0) : 2.0;
+		int pad = 1;
+		Mat own = ext_matrix(ext);
+		Mat w = mat_mul(parent_world, &own);
+		float r[4];
+		if (avm2_filter_screen_rect(ctx, obj, &w, r))
+			pad = (r[0] - g < 0.0) || (r[1] - g < 0.0)
+			   || (r[0] + r[2] + g > (double) context->width)
+			   || (r[1] + r[3] + g > (double) context->height);
+		if (pad) renderer_set_filter_pad(context, avm2_filter_reach_px(list, n, vs, 1));
+	}
 	renderer_begin_offscreen_pass(context);
 	avm2_render_node(ctx, obj, parent_world, parent_alpha, parent_cx);
 	renderer_end_offscreen_pass(context);

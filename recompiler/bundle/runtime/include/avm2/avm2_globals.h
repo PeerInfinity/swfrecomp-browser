@@ -224,6 +224,11 @@ unsigned char* avm2_amf3_write_value_tagged(Avm2Context* ctx, Avm2Value v,
 Avm2Value avm2_amf0_read_value(Avm2Context* ctx, const unsigned char* p, size_t n);
 void avm2_register_date(Avm2Context* ctx); // Date (ECMA-262 §15.9 + AS3)
 void avm2_register_external(Avm2Context* ctx);  // flash.external.ExternalInterface
+// flash.system.Worker (avm2_globals.c): drain the pending-worker queue once
+// per tick (Ruffle Avm2::update_pending_workers): New -> Running for started
+// workers, one `workerState` event per announced state change. Workers queued
+// by those handlers wait for the next tick. No-op on an empty queue.
+void avm2_worker_poll(Avm2Context* ctx);
 
 // Date instance state (avm2_date.c). `millis` is the ECMA time value: ms
 // since the epoch in UTC, or NaN for an invalid Date.
@@ -374,6 +379,12 @@ int avm2_vector_name_access(Avm2Context* ctx, Avm2Object* obj, const char* name,
 typedef struct Avm2SortItem { uint32_t idx; Avm2Value v; } Avm2SortItem;
 typedef int (*Avm2SortCmp)(void* ud, const Avm2SortItem* a, const Avm2SortItem* b);
 void avm2_avmplus_qsort(void* ud, Avm2SortCmp cmp, Avm2SortItem* s, uint32_t n);
+// Flash's generic_sort argument decode + NUMERIC pre-check + #1034 value
+// spelling, shared by Array.sort and Vector.sort (avm2_array.c).
+void avm2_sort_decode_args(Avm2Context* ctx, const Avm2Value* args, uint32_t argc,
+                           Avm2Value* compare_fn, uint32_t* options);
+void avm2_sort_numeric_check(Avm2Context* ctx, Avm2Value v);
+void avm2_sort_arg_error_str(Avm2Context* ctx, Avm2Value v, char* buf, int size);
 
 // EventDispatcher instance state (Avm2Object.native_ext). ed_target is the
 // EventDispatcher(target) constructor arg (the IEventDispatcher aggregation
@@ -698,6 +709,13 @@ typedef struct Avm2DisplayObjectExt
 	// AS blendMode / blendShader setters; read only by avm2_render_node's blend
 	// arm. "shader" has no SWF id and no backend, so it caches 0.
 	uint8_t blend_mode_id;
+
+	// Set while removeChild / removeChildAt / removeChildren dispatch this
+	// object's removal events (Ruffle DisplayObjectFlags::BEING_REMOVED_BY_AVM2,
+	// upstream 7bc23b837): a re-entrant removal of the same object by one of
+	// those three methods throws Error #2094 instead of recursing. The
+	// implicit removal inside addChild/addChildAt neither sets nor checks it.
+	uint8_t being_removed_by_avm2;
 } Avm2DisplayObjectExt;
 
 // Compatibility alias: MovieClip state is the shared display ext.
@@ -857,6 +875,18 @@ void avm2_net_deliver_netstream_meta(Avm2Context* ctx);
 // to draw. Returns 0 when `ns` has decoded nothing (or is not a NetStream).
 int avm2_net_netstream_video_frame(const Avm2Object* ns, const uint32_t** out_argb,
                                    int* out_w, int* out_h);
+// NetStream audio tap (avm2_net.c): the mixer's sample history as Ruffle's
+// AudioMixer::get_sample_history sees it (the first `frames` of the last
+// complete 1024-frame block of the 44.1 kHz mixer clock), summed over every
+// NetStream's decoded FLV audio, written interleaved (L,R) into `out`
+// (zero-filled first; a stream past its last decoded sample contributes
+// silence). Returns 1 when at least one stream has audio. Feeds
+// SoundMixer.computeSpectrum.
+int avm2_net_netstream_audio_window(float* out, int frames);
+#if defined(SWF_HARNESS_WITH_AUDIO) && !defined(NO_GRAPHICS)
+void avm2_media_harness_mix(int64_t clock, int frames);
+void avm2_media_harness_window(float* out, int64_t blk, int frames);
+#endif
 // The movie's LocalConnection domain (avm2_globals.c owns the URL parsing).
 const char* avm2_local_connection_domain(void);
 
@@ -937,7 +967,24 @@ typedef struct Avm2BitmapDataExt
 	uint8_t transparency;
 	uint8_t disposed;
 	uint32_t* pixels;  // width*height entries; NULL when 0-size / disposed
+	// Content version: a stamp from one global monotonic clock, refreshed by
+	// avm2_bitmapdata_touch on every write path (each mutating BitmapData
+	// method, ShaderJob targets, Stage3D drawToBitmapData). Caches derived
+	// from the pixels (the Bitmap ShaderFilter output, avm2_display.c) key on
+	// it; because the clock is global, a (ext, version) pair never repeats.
+	uint64_t version;
 } Avm2BitmapDataExt;
+// Mark `bd`'s pixels as changed (NULL-safe). Any code that writes
+// bd->pixels outside the BitmapData methods must call this.
+void avm2_bitmapdata_touch(Avm2BitmapDataExt* bd);
+// ShaderFilter support (avm2_pixelbender.c). run_filter: input 0 := src,
+// output over all of dst, output pixel (x, y) at source coord (x+off_x,
+// y+off_y); never throws, returns 0 if the shader is unusable. filter_stamp:
+// cache key for everything the run reads besides input 0 (0 = uncacheable).
+int avm2_pixelbender_run_filter(Avm2Context* ctx, Avm2Value shader,
+                                const Avm2BitmapDataExt* src, Avm2BitmapDataExt* dst,
+                                int32_t off_x, int32_t off_y);
+uint64_t avm2_pixelbender_filter_stamp(Avm2Context* ctx, Avm2Value shader);
 // NULL when the value is not a BitmapData (subclasses included).
 Avm2BitmapDataExt* avm2_bitmapdata_ext_of(Avm2Context* ctx, Avm2Value v);
 // Bitmap self-bounds hook for avm2_display.c: 1 + w/h (pixels) if obj is a

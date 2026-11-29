@@ -819,6 +819,10 @@ struct Avm2EditTextExt
 	// the ext, so it always outlives it) used only to read the concatenated
 	// matrix for device_font_scale_x.
 	Avm2Object* owner;
+	// Ruffle EditTextFlag::FORCE_NEXT_TEXT_UPDATE: set by the
+	// defaultTextFormat setter so the next text/htmlText assignment applies
+	// (re-formatting with the default) even when the text is unchanged.
+	uint8_t force_next_text_update;
 };
 typedef struct Avm2EditTextExt Avm2EditTextExt;
 
@@ -2617,12 +2621,6 @@ static const Avm2FontData noto_device_font = {
 	0, "Noto Sans", 0, 0, 1, 20480, 21931, 5973, 3413,
 	sizeof(noto_codes) / sizeof(noto_codes[0]), noto_codes, noto_advances,
 };
-// D1-2: the same face with Noto Sans's own hhea ascent/descent (see the
-// with_default_font arm at the end of resolve_font).
-static const Avm2FontData noto_default_font_metrics = {
-	0, "Noto Sans", 0, 0, 1, 20480, 21893, 6000, 3413,
-	sizeof(noto_codes) / sizeof(noto_codes[0]), noto_codes, noto_advances,
-};
 
 // Resolved font for measurement.
 typedef struct LFont
@@ -2701,38 +2699,31 @@ static const Avm2FontData* find_device_font(const char* name, uint32_t len,
 // `get_or_sort_device_fonts` on each — the two-pass "exact over all names, then
 // ladder over all names" form is `get_or_load_default_font`, which serves the
 // `_sans`/`_serif` DefaultFont aliases, not a named family list.
+// The ladder itself is shared with the AVM1 device-font registry:
+// ng_shared.c ng_device_font_ladder (header-free seam; ng_shared.c is linked
+// into every build). `find_device_font` above is the per-probe query.
+int ng_device_font_ladder(const char* name, uint32_t len, int bold, int italic,
+    int (*probe)(void* ctx, const char* name, uint32_t len, int bold, int italic),
+    void* ctx);
+int ng_device_font_list(const char* name, uint32_t len, int bold, int italic,
+    int (*probe)(void* ctx, const char* name, uint32_t len, int bold, int italic),
+    void* ctx);
+
+static int avm2_device_font_probe(void* ctx, const char* name, uint32_t len,
+                                  int bold, int italic)
+{
+	(void) ctx;
+	const Avm2FontData* fd = find_device_font(name, len, bold, italic);
+	return fd != NULL ? (int) (fd - &avm2_generated_device_fonts[0]) : -1;
+}
+
 static const Avm2FontData* find_device_font_ladder(const char* name,
                                                     uint32_t len,
                                                     int bold, int italic)
 {
-	const Avm2FontData* fd = find_device_font(name, len, bold, italic);
-	if (fd != NULL) return fd;
-	if (bold ^ italic)
-	{
-		// One of the two set: bold-italic, then regular, then the other one.
-		fd = find_device_font(name, len, 1, 1);
-		if (fd == NULL) fd = find_device_font(name, len, 0, 0);
-		if (fd == NULL) fd = find_device_font(name, len, !bold, !italic);
-	}
-	else
-	{
-		// Asked for regular or bold-italic: (bold-italic only) regular, then
-		// bold, then italic, then (regular only) bold-italic.
-		if (bold && italic) fd = find_device_font(name, len, 0, 0);
-		if (fd == NULL) fd = find_device_font(name, len, 1, 0);
-		if (fd == NULL) fd = find_device_font(name, len, 0, 1);
-		if (fd == NULL && !bold && !italic)
-			fd = find_device_font(name, len, 1, 1);
-	}
-	return fd;
-}
-
-// Rust `str::trim` — strips Unicode whitespace; ASCII whitespace is all the
-// corpus needs and all the layout code can see here.
-static int is_ws(char c)
-{
-	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'
-	       || c == '\v';
+	int r = ng_device_font_ladder(name, len, bold, italic,
+	                              avm2_device_font_probe, NULL);
+	return r >= 0 ? &avm2_generated_device_fonts[r] : NULL;
 }
 
 // The outline-only default-font row (NULL name, see resolve_font's final
@@ -2748,31 +2739,17 @@ static const Avm2FontData* default_font_outline(void)
 }
 
 // Ruffle html/layout.rs:562-598: split the format's font name on ',', trim
-// each entry, return the first registered device face. NULL when the whole
+// each entry (Rust `str::trim`, only when the name IS a list — upstream
+// b8793d8a6), return the first registered device face
+// (ng_shared.c ng_device_font_list). NULL when the whole
 // list misses (Ruffle then goes to a DefaultFont; we keep the baked-in Noto).
 static const Avm2FontData* find_device_font_list(const Avm2String* name,
                                                  int bold, int italic)
 {
 	if (name == NULL || avm2_generated_device_font_count == 0) return NULL;
-	uint32_t i = 0;
-	while (i <= name->len)
-	{
-		uint32_t start = i;
-		while (i < name->len && name->utf8[i] != ',') i++;
-		uint32_t end = i;
-		while (start < end && is_ws(name->utf8[start])) start++;
-		while (end > start && is_ws(name->utf8[end - 1])) end--;
-		if (end > start)
-		{
-			const Avm2FontData* fd = find_device_font_ladder(name->utf8 + start,
-			                                                 end - start,
-			                                                 bold, italic);
-			if (fd != NULL) return fd;
-		}
-		if (i >= name->len) break;
-		i++;  // past the comma
-	}
-	return NULL;
+	int r = ng_device_font_list(name->utf8, name->len, bold, italic,
+	                            avm2_device_font_probe, NULL);
+	return r >= 0 ? &avm2_generated_device_fonts[r] : NULL;
 }
 
 // Ruffle layout.rs:604-625: the DefaultFont a device font list falls back to
@@ -2910,18 +2887,29 @@ static LFont resolve_font(const Avm2EditTextExt* et, const Avm2TextFormatFields*
 	}
 	f.data = &noto_device_font;
 	f.is_device = 1;
-	// D1-2: when the test really has Ruffle's default font (the recompiler
-	// emitted its outlines), a DEVICE field uses that face's true vertical
-	// metrics — Noto Sans hhea 1069/293 per 1000 em, i.e. 21893/6000 on the
-	// baked 20480 em (the same numbers swf.cpp's AVM1 zero-glyph synthesis
-	// emits). The baked 21931/5973 came from a Flash DefineFont3 embedding.
-	// Advances and leading stay baked.
-	if (et->device_font && default_font_outline() != NULL)
-		f.data = &noto_default_font_metrics;
+	// D1-2 / s23 w2-stage3d-text: when the test really has Ruffle's default
+	// font (the recompiler emitted it as the NULL-named row, see D1 below), a
+	// DEVICE field lays out with THAT face: Ruffle registers the bundled
+	// notosans.subset.ttf (player.rs:3139, byte-identical to
+	// SWFRecomp/assets/NotoSans.ttf) as a FontFace, whose numbers are the
+	// TTF's own — em 1000, hhea 1069/293, line gap 0, hmtx advances, no `kern`
+	// table so no kerning (font_face.rs). The baked table above came from a
+	// Flash DefineFont3 embedding and its advances are quantised to 10/20480
+	// em, which is enough to round a glyph to the other whole pixel under
+	// FontType::Device: ':' is 268/1000 em (9 px bold: 48 tw -> 2 px) but
+	// 6030/20480 baked (52 tw -> 3 px), shifting every later glyph of
+	// avm2/stage3d_bitmap's "FPS: 0" and stage3d_texture's labels 1 px right.
+	// The row carries exactly the baked face's codepoints
+	// (abc_devicefont.cpp DEFAULT_FONT_CODES), so coverage is unchanged.
+	if (et->device_font)
+	{
+		const Avm2FontData* dfo = default_font_outline();
+		if (dfo != NULL && dfo->advances != NULL && dfo->em_square != 0)
+			f.data = dfo;
+	}
 	// D1: under `with_default_font` the recompiler appends the real Noto
 	// Sans outlines as a NULL-named device row (abc_devicefont.cpp
-	// appendDefaultFontOutlines). Borrow its SHAPES only — every layout
-	// number still comes from the baked face, as in the A1b borrow above.
+	// appendDefaultFontOutlines); draw its SHAPES.
 	// Device fields only: an embedFonts field whose name matched nothing
 	// lands here too, and Flash draws NOTHING for it — Ruffle's fallback
 	// is a known_failure (fonts/embed_matching/no_font_found, whose Flash
@@ -4470,7 +4458,9 @@ static Avm2Value txt_set_text(Avm2Activation* act)
 		throw_2007(act->ctx, "text");
 	}
 	const Avm2String* s = avm2_coerce_to_string(act->ctx, v);
-	if (str_eq(et->text, s)) return avm2_undefined();
+	uint8_t force_update = et->force_next_text_update;
+	et->force_next_text_update = 0;
+	if (str_eq(et->text, s) && !force_update) return avm2_undefined();
 	if (et->style_sheet != NULL)
 	{
 		spans_from_html(act->ctx, et, s, et->multiline, et->condense_white);
@@ -4518,7 +4508,11 @@ static Avm2Value txt_set_html_text(Avm2Activation* act)
 	// (Ruffle set_html_text glue: set_is_html(true) first).
 	et->is_html = 1;
 	// set_html_text no-op check against the CURRENT html text (observable:
-	// formats are not reset when equal).
+	// formats are not reset when equal), unless the defaultTextFormat
+	// setter forced the next update (Ruffle take_force_next_text_update).
+	uint8_t force_update = et->force_next_text_update;
+	et->force_next_text_update = 0;
+	if (!force_update)
 	{
 		const Avm2String* cur = et->original_html != NULL
 			? et->original_html : spans_to_html(act->ctx, et);
@@ -4702,7 +4696,9 @@ static Avm2Value txt_set_text_color(Avm2Activation* act)
 	if (et == NULL) return avm2_undefined();
 	uint32_t rgb = avm2_coerce_to_u32(act->ctx, arg_or_undef(act, 0)) & 0xFFFFFF;
 	Avm2TextFormatFields desired = format_default();
-	desired.color = (rgb << 8) | 0xFF;  // from_rgb(rgb, 0xFF)
+	// from_rgb(rgb, 0): text format colors carry no alpha (Ruffle
+	// 37173f2b8; TextFormat.color then reads 0xFF0000, not -65536).
+	desired.color = rgb << 8;
 	desired.present |= TFP_COLOR;
 	spans_set_format(act->ctx, et, 0, u16_length(et->text), &desired);
 	spans_set_default_format(act->ctx, et, &desired);
@@ -4999,15 +4995,53 @@ static Avm2Value txt_set_default_text_format(Avm2Activation* act)
 	Avm2EditTextExt* et = this_et(act);
 	if (et == NULL) return avm2_undefined();
 	Avm2Value v = arg_or_undef(act, 0);
+	// FP: a null format is #2007 (avm2/textfield_default_text_format_null).
+	if (v.kind == AVM2_VALUE_NULL || v.kind == AVM2_VALUE_UNDEFINED
+	    || (v.kind == AVM2_VALUE_OBJECT && v.u.obj == NULL))
+	{
+		avm2_throw_error(act->ctx, act->ctx->builtins.type_error_class,
+		                 "Error #2007: Parameter format must be non-null.");
+	}
 	if (v.kind == AVM2_VALUE_OBJECT && v.u.obj != NULL)
 	{
 		Avm2TextFormatFields* f = tf_fields_of(v.u.obj);
 		if (f != NULL)
 		{
 			spans_set_default_format(act->ctx, et, f);
+			// Ruffle set_default_text_format: the next text or HTML text
+			// assignment applies even when the text doesn't change.
+			et->force_next_text_update = 1;
 		}
 	}
 	return avm2_undefined();
+}
+
+// getTextFormat/setTextFormat index validation (Ruffle
+// avm2/globals/flash/text/text_field.rs get_text_format/set_text_format):
+// (-1, -1) is the whole text even when empty; otherwise begin -1 -> 0,
+// begin must be in [0, len), end -1 -> begin + 1, end must be in (0, len];
+// anything else is RangeError #2006. begin >= end afterwards is an empty
+// range (getTextFormat returns an all-null format, setTextFormat no-ops).
+static void txt_resolve_format_range(Avm2Activation* act, Avm2EditTextExt* et,
+                                     int32_t* begin_io, int32_t* end_io)
+{
+	int32_t begin = *begin_io;
+	int32_t end = *end_io;
+	int32_t len = (int32_t) u16_length(et->text);
+	if (begin == -1 && end == -1)
+	{
+		begin = 0;
+		end = len;
+	}
+	else
+	{
+		if (begin == -1) begin = 0;
+		if (begin < 0 || begin >= len) throw_2006(act->ctx);
+		if (end == -1) end = begin + 1;
+		if (end <= 0 || end > len) throw_2006(act->ctx);
+	}
+	*begin_io = begin;
+	*end_io = end;
 }
 
 static Avm2Value txt_get_text_format(Avm2Activation* act)
@@ -5016,12 +5050,13 @@ static Avm2Value txt_get_text_format(Avm2Activation* act)
 	if (et == NULL) return avm2_undefined();
 	int32_t begin = act->argc > 0 ? avm2_coerce_to_i32(act->ctx, act->args[0]) : -1;
 	int32_t end = act->argc > 1 ? avm2_coerce_to_i32(act->ctx, act->args[1]) : -1;
-	if (end >= 0 && (begin >= end || begin < 0))
+	txt_resolve_format_range(act, et, &begin, &end);
+	if (begin >= end)
 	{
-		throw_2006(act->ctx);
+		// FP/Ruffle: an empty range has no format (every field null).
+		Avm2TextFormatFields none = format_default();
+		return avm2_object_value(textformat_object_from_fields(act->ctx, &none));
 	}
-	if (begin < 0) begin = 0;
-	if (end < 0) end = (int32_t) u16_length(et->text);
 	Avm2TextFormatFields f = spans_get_format(et, (uint32_t) begin, (uint32_t) end);
 	return avm2_object_value(textformat_object_from_fields(act->ctx, &f));
 }
@@ -5031,19 +5066,21 @@ static Avm2Value txt_set_text_format(Avm2Activation* act)
 	Avm2EditTextExt* et = this_et(act);
 	if (et == NULL) return avm2_undefined();
 	Avm2Value fmt = arg_or_undef(act, 0);
-	if (fmt.kind != AVM2_VALUE_OBJECT || fmt.u.obj == NULL)
+	// FP: a null format is #2007 before any index check
+	// (avm2/textfield_set_text_format_args).
+	if (fmt.kind == AVM2_VALUE_NULL || fmt.kind == AVM2_VALUE_UNDEFINED
+	    || (fmt.kind == AVM2_VALUE_OBJECT && fmt.u.obj == NULL))
 	{
-		return avm2_undefined();
+		throw_2007(act->ctx, "format");
 	}
+	if (fmt.kind != AVM2_VALUE_OBJECT) return avm2_undefined();
 	Avm2TextFormatFields* f = tf_fields_of(fmt.u.obj);
 	if (f == NULL) return avm2_undefined();
 	int32_t begin = act->argc > 1 ? avm2_coerce_to_i32(act->ctx, act->args[1]) : -1;
 	int32_t end = act->argc > 2 ? avm2_coerce_to_i32(act->ctx, act->args[2]) : -1;
-	int32_t len = (int32_t) u16_length(et->text);
-	if (begin < 0) begin = 0;
-	if (begin > len) throw_2006(act->ctx);
-	if (end < 0) end = len;
-	if (end > len) throw_2006(act->ctx);
+	txt_resolve_format_range(act, et, &begin, &end);
+	// FormatSpans::set_text_format: a degenerate range is a no-op.
+	if (begin >= end) return avm2_undefined();
 	spans_set_format(act->ctx, et, (uint32_t) begin, (uint32_t) end, f);
 	et_relayout(act->ctx, et);
 	return avm2_undefined();
@@ -7410,6 +7447,60 @@ static Avm2Value tl_set_user_data(Avm2Activation* act)
 // line in the arc reads a real metric — the layout core never measures.
 static Avm2Value tl_const_12(Avm2Activation* act) { (void) act; return avm2_number(12.0); }
 static Avm2Value tl_const_3(Avm2Activation* act) { (void) act; return avm2_number(3.0); }
+// TextLine ascent/descent from a DefineFont4 (EMBEDDED_CFF) face's OS/2 typo
+// metrics: size * typo / unitsPerEm, rounded to twips (Ruffle
+// Twips::to_pixels). Applies when the line's block content has an
+// ElementFormat whose FontDescription says fontLookup "embeddedCFF" and names
+// a face in avm2_generated_cff4_fonts (avm2_abc.h; the browser host fills the
+// same table through setAvm2Cff4Fonts). A face matching fontWeight/fontPosture
+// wins; otherwise the first face with that name. Anything else keeps the
+// 12 / 3 stubs above (s24 w2-avm2-small-natives).
+static int tl_str_eq(const Avm2String* s, const char* lit)
+{
+	size_t n = strlen(lit);
+	return s != NULL && s->len == n && memcmp(s->utf8, lit, n) == 0;
+}
+static int tl_metric(Avm2Activation* act, int want_desc, double* out)
+{
+	if (avm2_generated_cff4_font_count == 0) return 0;   // DYNAMIC_HOST: NULL until set
+	Avm2TextLineExt* tl = this_tl(act);
+	if (tl == NULL || tl->text_block == NULL) return 0;
+	Avm2Context* ctx = act->ctx;
+	Avm2Value c = avm2_get_public_property(ctx, avm2_object_value(tl->text_block), "content", 7, NULL);
+	if (c.kind != AVM2_VALUE_OBJECT) return 0;
+	Avm2Value ef = avm2_get_public_property(ctx, c, "elementFormat", 13, NULL);
+	if (ef.kind != AVM2_VALUE_OBJECT) return 0;
+	double size = avm2_coerce_to_number(ctx, avm2_get_public_property(ctx, ef, "fontSize", 8, NULL));
+	Avm2Value fd = avm2_get_public_property(ctx, ef, "fontDescription", 15, NULL);
+	if (fd.kind != AVM2_VALUE_OBJECT) return 0;
+	const Avm2String* lookup = avm2_coerce_to_string(ctx, avm2_get_public_property(ctx, fd, "fontLookup", 10, NULL));
+	if (!tl_str_eq(lookup, "embeddedCFF")) return 0;
+	const Avm2String* name = avm2_coerce_to_string(ctx, avm2_get_public_property(ctx, fd, "fontName", 8, NULL));
+	int bold = tl_str_eq(avm2_coerce_to_string(ctx, avm2_get_public_property(ctx, fd, "fontWeight", 10, NULL)), "bold");
+	int italic = tl_str_eq(avm2_coerce_to_string(ctx, avm2_get_public_property(ctx, fd, "fontPosture", 11, NULL)), "italic");
+	const Avm2Cff4FontData* hit = NULL;
+	for (uint32_t i = 0; i < avm2_generated_cff4_font_count; i++)
+	{
+		const Avm2Cff4FontData* f = &avm2_generated_cff4_fonts[i];
+		if (f->name == NULL || f->units_per_em == 0 || name == NULL
+		    || strlen(f->name) != name->len
+		    || memcmp(f->name, name->utf8, name->len) != 0) continue;
+		if ((f->bold != 0) == bold && (f->italic != 0) == italic) { hit = f; break; }
+		if (hit == NULL) hit = f;
+	}
+	if (hit == NULL) return 0;
+	double em = (double) (want_desc ? -hit->typo_descender : hit->typo_ascender) / hit->units_per_em;
+	*out = round(size * em * 20.0) / 20.0;
+	return 1;
+}
+static Avm2Value tl_get_ascent(Avm2Activation* act)
+{
+	double v; return avm2_number(tl_metric(act, 0, &v) ? v : 12.0);
+}
+static Avm2Value tl_get_descent(Avm2Activation* act)
+{
+	double v; return avm2_number(tl_metric(act, 1, &v) ? v : 3.0);
+}
 static Avm2Value tl_const_0(Avm2Activation* act) { (void) act; return avm2_number(0.0); }
 static Avm2Value tl_const_1(Avm2Activation* act) { (void) act; return avm2_number(1.0); }
 static Avm2Value tl_const_false(Avm2Activation* act) { (void) act; return avm2_bool(false); }
@@ -8129,10 +8220,10 @@ void avm2_text_init_textline_class(Avm2Context* ctx, Avm2Class* textline)
 	avm2_builtin_add_getter(ctx, textline, "nextLine", tl_get_next_line);
 	avm2_builtin_add_getset(ctx, textline, "validity", tl_get_validity,
 	                        tl_set_validity);
-	avm2_builtin_add_getter(ctx, textline, "ascent", tl_const_12);
-	avm2_builtin_add_getter(ctx, textline, "totalAscent", tl_const_12);
-	avm2_builtin_add_getter(ctx, textline, "descent", tl_const_3);
-	avm2_builtin_add_getter(ctx, textline, "totalDescent", tl_const_3);
+	avm2_builtin_add_getter(ctx, textline, "ascent", tl_get_ascent);
+	avm2_builtin_add_getter(ctx, textline, "totalAscent", tl_get_ascent);
+	avm2_builtin_add_getter(ctx, textline, "descent", tl_get_descent);
+	avm2_builtin_add_getter(ctx, textline, "totalDescent", tl_get_descent);
 	avm2_builtin_add_getter(ctx, textline, "unjustifiedTextWidth",
 	                        tl_get_specified_width);
 	avm2_builtin_add_getter(ctx, textline, "textWidth", tl_const_0);
@@ -10706,7 +10797,14 @@ static void et_open_url(Avm2Context* ctx, Avm2Object* obj, const Avm2String* url
 	static const char PREFIX[] = "event:";
 	const uint32_t plen = (uint32_t) (sizeof(PREFIX) - 1);
 	if (url == NULL || url->len < plen || url->utf8 == NULL) return;
-	if (memcmp(url->utf8, PREFIX, plen) != 0) return;
+	// The scheme matches caselessly ("EvEnT:greetings" fires LINK in FP;
+	// avm2/edittext_event_link_case_insensitive, upstream).
+	for (uint32_t k = 0; k < plen; k++)
+	{
+		char c = url->utf8[k];
+		if (c >= 'A' && c <= 'Z') c = (char) (c - 'A' + 'a');
+		if (c != PREFIX[k]) return;
+	}
 	const Avm2String* text = avm2_string_new(ctx, url->utf8 + plen,
 	                                         url->len - plen);
 	Avm2Object* ev = avm2_text_event_new(ctx,

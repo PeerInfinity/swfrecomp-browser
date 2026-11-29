@@ -120,7 +120,9 @@ Both kinds are written by SWFRecomp-CC's `tools/browser-release/make_release.py`
 refuses a page-only release whose built files or build inputs moved. The recipe for the
 built files is in `release.json` (`source.recipe`). In short:
 1. Export the commit's `SWFRecomp`, `SWFModernRuntime` and `docs/recompiler` trees.
-2. Run `SWFRecomp/scripts/deploy_wasm_demo.sh --build` with emsdk 5.0.0.
+2. Run `SWFRecomp/scripts/deploy_wasm_demo.sh --build` with emsdk 5.0.0. From release 4 on, with
+   `EMCC_CFLAGS='-ffile-prefix-map=$HOME=~'`, so the `__FILE__` strings in the `.wasm` files hold no
+   absolute build path.
 3. Pass the result as `--rebuild --built-dir`.
 
 ## History
@@ -138,7 +140,7 @@ deliberately and never as part of a routine release.
 [`7819368b1`](https://github.com/PeerInfinity/SWFRecomp-CC/commit/7819368b16aacddc4895aa8dcfa2018439f309ef):
 SWFRecomp and SWFModernRuntime (Copyright (c) 2024 LittleCube) and the SWFRecomp-CC fork's
 additions (Copyright (c) 2025-2026 PeerInfinity). `LICENSE` is byte-identical at the build
-commit `344c85a16`. Its `THIRD_PARTY_NOTICES.md` at that commit, the source of the table below,
+commit `746c39489`. Its `THIRD_PARTY_NOTICES.md` at that commit, the source of the table below,
 missed one piece: code **ported from Ruffle** and two ruffle-rs crates (h263-rs, rust-flash-lso),
 which the build commit already contains. SWFRecomp-CC credited it later, on `master`, in
 [`THIRD_PARTY_NOTICES.md`](https://github.com/PeerInfinity/SWFRecomp-CC/blob/master/THIRD_PARTY_NOTICES.md)
@@ -155,7 +157,7 @@ Third-party pieces compiled into the `.wasm` files or shipped as source in
 | zlib | `SWFRecomp.wasm`; the AVM2 host (Emscripten port) | zlib |
 | toml++ | `SWFRecomp.wasm` | MIT |
 | earcut.hpp | `SWFRecomp.wasm` | ISC |
-| stb_image | `SWFRecomp.wasm`, hosts, `bundle/` | MIT or public domain |
+| stb_image, stb_image_write | `SWFRecomp.wasm`, hosts, `bundle/` (stb_image_write: hosts and `bundle/` only) | MIT or public domain |
 | Noto Sans (`NotoSans.ttf`, embedded device-font fallback) | `SWFRecomp.wasm` | SIL OFL 1.1 |
 | libtess2 | hosts, `bundle/` | SGI Free Software License B 2.0 |
 | c-hashmap | hosts, `bundle/` | BSD-3-Clause |

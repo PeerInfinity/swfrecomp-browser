@@ -256,6 +256,7 @@ typedef struct Avm2Stage3DExt
 // edges (program, bound vertex buffers) because the collector's ext scan is
 // conservative over the blob and cannot follow into a side allocation.
 typedef struct S3dBackend S3dBackend;
+static void s3d_rtt_end(Avm2Context* ctx, S3dBackend* be, int resolve);
 
 #define S3D_ATTRS 8
 
@@ -272,6 +273,9 @@ typedef struct Avm2Context3DExt
 	S3dBackend* be;                     // not an object; freed by the ext hook
 	uint8_t profile;
 	uint8_t enable_error_checking;
+	// setRenderToTexture's target, as a GC-visible edge: S3dBackend.rtt_tex
+	// points into this object's ext, so it must outlive the RTT pass.
+	Avm2Object* rtt_obj;
 } Avm2Context3DExt;
 
 // TextureBase and its three concrete subclasses share one ext (the display-ext
@@ -321,6 +325,10 @@ typedef struct Avm2Program3DExt
 	uint8_t fs_have[8];
 	uint8_t fs_wrap[8];
 	uint8_t fs_filter[8];
+	// Bit i = the VERTEX program reads va<i> (directly or as an indirect index
+	// register): naga_agal builder.rs get_vertex_input, whose
+	// MissingVertexAttributeData makes drawTriangles skip the draw.
+	uint8_t va_read_mask;
 } Avm2Program3DExt;
 
 static Avm2Class* g_stage3d_class;
@@ -542,6 +550,24 @@ struct S3dBackend
 	// BOTH setSamplerStateAt and setProgram (see s3d_apply_program_samplers).
 	uint8_t samp_wrap[S3D_ATTRS];
 	uint8_t samp_filter[S3D_ATTRS];
+
+	// ---- render-to-texture (context_3d mod.rs SetRenderToTexture) --------
+	// While rtt_tex != NULL the draw target fields above (w/h/samples/color/
+	// depth/stencil) point at an RTT surface; the back buffer's are parked
+	// in bb_*. setRenderToBackBuffer / present / configureBackBuffer resolve
+	// the surface into the texture's texel store and restore them.
+	struct Avm2Texture3DExt* rtt_tex;
+	uint32_t rtt_layer;
+	uint32_t bb_w, bb_h, bb_samples;
+	uint8_t bb_has_depth;
+	float* bb_color;
+	float* bb_depth;
+	uint8_t* bb_stencil;
+
+	// ---- the #3692 "clear before draw" state (mod.rs seen_clear_command) --
+	// Set by clear(); reset by configureBackBuffer and present(). Only
+	// drawToBitmapData consults it (Ruffle's drawTriangles merely warns).
+	uint8_t seen_clear;
 };
 
 // Index of `v` in a NULL-terminated spelling table, or -1.
@@ -1111,7 +1137,14 @@ static float s3d_edge(float ax, float ay, float bx, float by,
 //     x 2 frames) and avm2/stage3d_raytrace ~15 G. Both are out of reach on
 //     the CPU route at any budget that keeps away3d green; fractal's
 //     completion mechanism is a faster rasteriser, not a bigger number here.
-#define S3D_FRAG_BUDGET 12000000u
+//   * Raised 12 M -> 48 M in session 23 (w1-pixel-misc §3a / w2-stage3d-text)
+//     once render-to-texture landed: avm2/stage3d_texture (4x MSAA 1024x512
+//     RTT + a full-screen quad per frame) and avm2/stage3d_bitmap latched
+//     off mid-run at 12 M and froze their frame. 48 M is the measured
+//     minimum that unfreezes both (24 M: stage3d_texture still 14 933 px).
+//     away3d_advanced_shallow_water_demo and stage3d_fractal grade
+//     identically at 48 M (+0.6 s / +1.0 s run time).
+#define S3D_FRAG_BUDGET 48000000u
 #define S3D_PIXEL_COST 8u
 static uint64_t g_s3d_frag_budget = S3D_FRAG_BUDGET;
 
@@ -1800,6 +1833,7 @@ static Avm2Value context3d_configure_back_buffer(Avm2Activation* act)
 		// allocator down. 8 M samples = 128 MB colour + 32 MB depth, which is
 		// four times the largest buffer the corpus configures (1300x810x4).
 		while (s > 1 && (uint64_t) width * height * s > 8u * 1024 * 1024) s /= 2;
+		s3d_rtt_end(ctx, be, 1);
 		s3d_backend_free_buffers(ctx, be);
 		be->w = width;
 		be->h = height;
@@ -1807,6 +1841,8 @@ static Avm2Value context3d_configure_back_buffer(Avm2Activation* act)
 		be->has_depth = (uint8_t) (depth_stencil != 0);
 		be->presented = 0;
 		be->pending_clear = 0;
+		// e0923f3cf: the new buffers have to be cleared before they're read.
+		be->seen_clear = 0;
 		size_t n = (size_t) width * height * s;
 		if ((uint64_t) width * height * s > 8u * 1024 * 1024)
 		{
@@ -2149,6 +2185,7 @@ static Avm2Value context3d_clear(Avm2Activation* act)
 	be->clear_stencil = s3d_arg_u32(act, 5, 0);
 	be->clear_mask = s3d_arg_u32(act, 6, 0xFFFFFFFFu);
 	be->pending_clear = 1;
+	be->seen_clear = 1;
 	return avm2_undefined();
 }
 
@@ -2295,6 +2332,21 @@ static Avm2Value context3d_draw_triangles(Avm2Activation* act)
 
 	s3d_apply_pending_clear(be);
 
+	// A vertex program that reads a stream with no buffer bound fails to
+	// compile in Ruffle (naga_agal MissingVertexAttributeData), which skips
+	// the draw after the pass, and so the clear, has opened. Flash does the
+	// same, and with enableErrorChecking throws #3611 (a plain Error) from
+	// drawTriangles: avm2/stage3d_missing_vertex_stream.
+	for (uint32_t i = 0; i < S3D_ATTRS; i++)
+	{
+		if (!(pr->va_read_mask & (1u << i))) continue;
+		if (e->va_buf[i] != NULL && be->va_fmt[i] != S3D_VF_NONE) continue;
+		if (e->enable_error_checking)
+			avm2_throw_error(ctx, NULL, "Error #3611: Stream %u is read by the "
+			                 "current vertex program but not set.", i);
+		return avm2_undefined();
+	}
+
 	// current_pipeline.rs:206-215 has_unbound_required_textures: a fragment
 	// program that declares a sampler config for register i (a `tex` WITHOUT
 	// `ignoresampler`) makes texture i *required*; if nothing is bound there,
@@ -2349,8 +2401,99 @@ static Avm2Value context3d_draw_triangles(Avm2Activation* act)
 
 static Avm2Value context3d_present(Avm2Activation* act)
 {
-	S3dBackend* be = s3d_backend(act->ctx, context3d_ext(act));
-	if (be != NULL) s3d_present(be);
+	Avm2Context3DExt* ce = context3d_ext(act);
+	S3dBackend* be = s3d_backend(act->ctx, ce);
+	// Ruffle's present() ends with set_render_to_back_buffer (mod.rs:1249);
+	// ending an open RTT pass first also keeps s3d_present on the back buffer.
+	if (be != NULL)
+	{
+		s3d_rtt_end(act->ctx, be, 1);
+		s3d_present(be);
+		be->seen_clear = 0;   // mod.rs:1268
+	}
+	if (ce != NULL) ce->rtt_obj = NULL;
+	return avm2_undefined();
+}
+
+// drawToBitmapData(destination) — Ruffle b36debbc7 + e0923f3cf
+// (context_3d.rs draw_to_bitmap_data). Order: #2007 on null; a silent no-op
+// before configureBackBuffer; #3692 when nothing cleared the buffers since the
+// last configureBackBuffer/present; then the BACK buffer (not the presented
+// front one, and the parked one while render-to-texture is open) is drawn 1:1
+// at the destination's top-left: clipped, never scaled, the rest of the
+// destination keeps its pixels. Ruffle does that with render_bitmap
+// (premultiplied src-over, no smoothing); the source texel is the back
+// buffer's MSAA resolve, i.e. the same per-sample quantise + floor-mean that
+// s3d_present / s3d_rtt_end use, alpha kept.
+static Avm2Value context3d_draw_to_bitmap_data(Avm2Activation* act)
+{
+	Avm2Context* ctx = act->ctx;
+	Avm2Object* dobj = s3d_arg_object_non_null(act, 0, "destination");
+	Avm2Context3DExt* ce = context3d_ext(act);
+	S3dBackend* be = (ce != NULL) ? ce->be : NULL;
+	if (be == NULL) return avm2_undefined();
+	int in_rtt = be->rtt_tex != NULL;
+	uint32_t bw = in_rtt ? be->bb_w : be->w;
+	uint32_t bh = in_rtt ? be->bb_h : be->h;
+	uint32_t ns = in_rtt ? be->bb_samples : be->samples;
+	const float* col = in_rtt ? be->bb_color : be->color;
+	if (bw == 0 || bh == 0 || col == NULL) return avm2_undefined();
+	if (!be->seen_clear)
+		avm2_throw_error(ctx, NULL, "Error #3692: All buffers need to be "
+		                            "cleared every frame before drawing.");
+	Avm2BitmapDataExt* bd = avm2_bitmapdata_ext_of(ctx, avm2_object_value(dobj));
+	if (bd == NULL || bd->disposed || bd->pixels == NULL) return avm2_undefined();
+	avm2_bitmapdata_touch(bd);  // writes bd->pixels below
+	// A clear with no draw after it is still pending; Flash's clear is
+	// immediate, so the read must see it (stage3d_missing_vertex_stream reads
+	// the clear colour after a draw that was skipped or threw).
+	if (!in_rtt) s3d_apply_pending_clear(be);
+	if (ns == 0) ns = 1;
+	uint32_t cw = bw < bd->width ? bw : bd->width;
+	uint32_t ch = bh < bd->height ? bh : bd->height;
+	for (uint32_t y = 0; y < ch; y++)
+	{
+		for (uint32_t x = 0; x < cw; x++)
+		{
+			size_t p = (size_t) y * bw + x;
+			uint32_t acc[4] = { 0, 0, 0, 0 };
+			for (uint32_t sm = 0; sm < ns; sm++)
+			{
+				const float* c = col + (p * ns + sm) * 4;
+				for (int k = 0; k < 4; k++)
+				{
+					float v = c[k];
+					if (!(v > 0.0f)) v = 0.0f;
+					if (v > 1.0f) v = 1.0f;
+					acc[k] += (uint32_t) (v * 255.0f + 0.5f);
+				}
+			}
+			uint32_t sr = acc[0] / ns, sg = acc[1] / ns, sb = acc[2] / ns;
+			uint32_t sa = acc[3] / ns;
+			uint32_t* dp = &bd->pixels[(size_t) y * bd->width + x];
+			uint32_t out;
+			if (sa == 255)
+			{
+				out = 0xFF000000u | (sr << 16) | (sg << 8) | sb;
+			}
+			else
+			{
+				// Premultiplied src-over onto the (premultiplied) store.
+				uint32_t d = *dp, inv = 255 - sa;
+				uint32_t s4[4] = { sb, sg, sr, sa };
+				out = 0;
+				for (int k = 0; k < 4; k++)
+				{
+					uint32_t dc = (d >> (8 * k)) & 0xFF;
+					uint32_t v = (s4[k] * 255 + dc * inv + 127) / 255;
+					if (v > 255) v = 255;
+					out |= v << (8 * k);
+				}
+			}
+			if (!bd->transparency) out |= 0xFF000000u;
+			*dp = out;
+		}
+	}
 	return avm2_undefined();
 }
 
@@ -2606,6 +2749,47 @@ static Avm2Value context3d_create_cube_texture(Avm2Activation* act)
 	return o != NULL ? avm2_object_value(o) : avm2_null();
 }
 
+// End a render-to-texture pass: resolve the RTT surface into its texture
+// (when `resolve`; same per-sample quantise + floor-mean as s3d_present,
+// alpha kept, i.e. wgpu's MSAA resolve onto an RGBA8 target) and restore the
+// parked back buffer. resolve=0 is the teardown path (the texture may already
+// be gone).
+static void s3d_rtt_end(Avm2Context* ctx, S3dBackend* be, int resolve)
+{
+	if (be->rtt_tex == NULL) return;
+	Avm2Texture3DExt* te = be->rtt_tex;
+	uint32_t* tx = resolve ? s3d_texels(ctx, te) : NULL;
+	uint32_t ns = be->samples;
+	if (tx != NULL && be->color != NULL)
+	{
+		uint32_t* dst = tx + (size_t) be->rtt_layer * te->width * te->height;
+		for (size_t p = 0; p < (size_t) be->w * be->h; p++)
+		{
+			uint32_t acc[4] = { 0, 0, 0, 0 };
+			for (uint32_t sm = 0; sm < ns; sm++)
+			{
+				const float* c = be->color + (p * ns + sm) * 4;
+				for (int k = 0; k < 4; k++)
+				{
+					float v = c[k];
+					if (!(v > 0.0f)) v = 0.0f;
+					if (v > 1.0f) v = 1.0f;
+					acc[k] += (uint32_t) (v * 255.0f + 0.5f);
+				}
+			}
+			dst[p] = (acc[0] / ns) | ((acc[1] / ns) << 8) | ((acc[2] / ns) << 16)
+			       | ((acc[3] / ns) << 24);
+		}
+	}
+	if (be->color) heap_free(ctx->app, be->color);
+	if (be->depth) heap_free(ctx->app, be->depth);
+	if (be->stencil) heap_free(ctx->app, be->stencil);
+	be->w = be->bb_w; be->h = be->bb_h; be->samples = be->bb_samples;
+	be->has_depth = be->bb_has_depth;
+	be->color = be->bb_color; be->depth = be->bb_depth; be->stencil = be->bb_stencil;
+	be->rtt_tex = NULL;
+}
+
 // setRenderToTexture's surfaceSelector bound depends on the texture kind
 // (context_3d.rs:632-645).
 static Avm2Value context3d_set_render_to_texture(Avm2Activation* act)
@@ -2635,6 +2819,56 @@ static Avm2Value context3d_set_render_to_texture(Avm2Activation* act)
 		                 "Error #3771: Surface selector out of bounds for "
 		                 "2D texture, must be 0.");
 	}
+	Avm2Context3DExt* ce = context3d_ext(act);
+	S3dBackend* be = s3d_backend(ctx, ce);
+	if (be == NULL) return avm2_undefined();
+	s3d_rtt_end(ctx, be, 1);
+	Avm2Texture3DExt* te = (Avm2Texture3DExt*) t->native_ext;
+	if (te == NULL || te->width == 0 || te->height == 0) return avm2_undefined();
+	int depth_stencil = s3d_arg_bool(act, 1, 0);
+	uint32_t anti_alias = s3d_arg_u32(act, 2, 0);
+	uint32_t sc = 1;
+	while (sc * 2 <= anti_alias && sc * 2 <= S3D_MAX_SAMPLES) sc *= 2;
+	if ((uint64_t) te->width * te->height * sc > 8u * 1024 * 1024) return avm2_undefined();
+	size_t n = (size_t) te->width * te->height * sc;
+	float* col = (float*) heap_alloc(ctx->app, n * 4 * sizeof(float));
+	float* dep = (float*) heap_alloc(ctx->app, n * sizeof(float));
+	uint8_t* stc = depth_stencil ? (uint8_t*) heap_alloc(ctx->app, n) : NULL;
+	if (col == NULL || dep == NULL || (depth_stencil && stc == NULL))
+	{
+		if (col) heap_free(ctx->app, col);
+		if (dep) heap_free(ctx->app, dep);
+		if (stc) heap_free(ctx->app, stc);
+		return avm2_undefined();
+	}
+	// Seed the surface from the texture's current contents (LoadOp::Load).
+	uint32_t* tx = s3d_texels(ctx, te);
+	for (size_t p = 0; p < (size_t) te->width * te->height; p++)
+	{
+		uint32_t v = tx ? tx[(size_t) surface * te->width * te->height + p] : 0;
+		float c[4] = { (float) (v & 0xFF) / 255.0f, (float) ((v >> 8) & 0xFF) / 255.0f,
+		               (float) ((v >> 16) & 0xFF) / 255.0f, (float) ((v >> 24) & 0xFF) / 255.0f };
+		for (uint32_t k = 0; k < sc; k++) memcpy(col + (p * sc + k) * 4, c, sizeof c);
+	}
+	for (size_t i = 0; i < n; i++) dep[i] = 1.0f;
+	if (stc) memset(stc, 0, n);
+	be->bb_w = be->w; be->bb_h = be->h; be->bb_samples = be->samples;
+	be->bb_has_depth = be->has_depth;
+	be->bb_color = be->color; be->bb_depth = be->depth; be->bb_stencil = be->stencil;
+	be->w = te->width; be->h = te->height; be->samples = sc;
+	be->has_depth = (uint8_t) (depth_stencil != 0);
+	be->color = col; be->depth = dep; be->stencil = stc;
+	be->rtt_tex = te; be->rtt_layer = surface;
+	ce->rtt_obj = t;
+	return avm2_undefined();
+}
+
+static Avm2Value context3d_set_render_to_back_buffer(Avm2Activation* act)
+{
+	Avm2Context3DExt* ce = context3d_ext(act);
+	S3dBackend* be = s3d_backend(act->ctx, ce);
+	if (be != NULL) s3d_rtt_end(act->ctx, be, 1);
+	if (ce != NULL) ce->rtt_obj = NULL;
 	return avm2_undefined();
 }
 
@@ -3018,6 +3252,48 @@ static int agal_validate(const uint8_t* b, uint32_t len, int check_samplers,
 // Program3D.upload(vertexProgram, fragmentProgram). ShaderPairAgal::new parses
 // the vertex program, then the fragment program, then runs the sampler-config
 // pass on the fragment one — so a bad vertex program masks a bad fragment one.
+// The va<i> registers a (validated) vertex program reads, as a bitmask: every
+// source operand of every token (control flow included: this is a compile-time
+// property), and an indirect operand's index register too
+// (builder.rs emit_source_field_load_with_swizzle_out -> get_vertex_input).
+static int s3d_agal_binary(uint32_t op)
+{
+	switch (op)
+	{
+	case 0x00: case 0x05: case 0x08: case 0x09: case 0x0a: case 0x0c:
+	case 0x0d: case 0x0e: case 0x0f: case 0x10: case 0x14: case 0x15:
+	case 0x16: case 0x1a: case 0x1b: case AGAL_OP_KIL:
+		return 0;   // mov rcp frc sqt rsq log exp nrm sin cos abs neg sat ddx ddy kil
+	default:
+		return 1;
+	}
+}
+
+static uint8_t s3d_va_read_mask(const uint8_t* b, uint32_t len)
+{
+	uint8_t mask = 0;
+	if (b == NULL || len < 7) return 0;
+	for (uint32_t pos = 7; pos + 24 <= len; pos += 24)
+	{
+		uint32_t op = agal_u32le(b + pos);
+		if (!agal_has_sources(op)) continue;
+		for (int k = 0; k < 2; k++)
+		{
+			uint64_t src = agal_u64le(b + pos + 8 + 8 * k);
+			uint32_t reg = (uint32_t) (src & 0xFFFF);
+			uint32_t rtype = (uint32_t) ((src >> 32) & 0xF);
+			int indirect = (int) ((src >> 63) & 0x1);
+			if (indirect) rtype = (uint32_t) ((src >> 40) & 0xF);
+			// The sampler operand, and the zeroed second word of a one-source
+			// opcode (which would otherwise decode as va0).
+			if (k == 1 && (op == AGAL_OP_TEX || !s3d_agal_binary(op))) continue;
+			if (rtype == AGAL_REG_ATTRIBUTE && reg < S3D_ATTRS)
+				mask |= (uint8_t) (1u << reg);
+		}
+	}
+	return mask;
+}
+
 static Avm2Value program3d_upload(Avm2Activation* act)
 {
 	Avm2Context* ctx = act->ctx;
@@ -3048,6 +3324,7 @@ static Avm2Value program3d_upload(Avm2Activation* act)
 		memcpy(e->fs_have, fs_have, 8);
 		memcpy(e->fs_wrap, fs_wrap, 8);
 		memcpy(e->fs_filter, fs_filter, 8);
+		e->va_read_mask = (vba != NULL) ? s3d_va_read_mask(vba->bytes, vba->len) : 0;
 		if (e->vcode != NULL) { heap_free(ctx->app, e->vcode); e->vcode = NULL; }
 		if (e->fcode != NULL) { heap_free(ctx->app, e->fcode); e->fcode = NULL; }
 		e->vlen = e->flen = 0;
@@ -4729,8 +5006,9 @@ void avm2_register_stage3d(Avm2Context* ctx)
 	                        context3d_set_color_mask);
 	avm2_builtin_add_method(ctx, c3d, "setStencilReferenceValue",
 	                        context3d_set_stencil_reference_value);
-	avm2_builtin_add_method(ctx, c3d, "setRenderToBackBuffer", s3d_noop);
-	avm2_builtin_add_method(ctx, c3d, "drawToBitmapData", s3d_noop);
+	avm2_builtin_add_method(ctx, c3d, "setRenderToBackBuffer", context3d_set_render_to_back_buffer);
+	avm2_builtin_add_method(ctx, c3d, "drawToBitmapData",
+	                        context3d_draw_to_bitmap_data);
 	avm2_builtin_add_method(ctx, c3d, "present", context3d_present);
 	avm2_builtin_add_method(ctx, c3d, "clear", context3d_clear);
 	avm2_builtin_add_method(ctx, c3d, "drawTriangles", context3d_draw_triangles);
@@ -4870,7 +5148,10 @@ int avm2_stage3d_front_buffer(Avm2Context* ctx, uint32_t index,
 		(Avm2Context3DExt*) s3d_ext_of(se->context3d, g_context3d_class);
 	if (ce == NULL || ce->be == NULL) return 0;
 	S3dBackend* be = ce->be;
-	if (be->front == NULL || be->w == 0 || be->h == 0) return 0;
+	// A frame can end mid-RTT; `front` is always back-buffer sized.
+	const uint32_t bw = be->rtt_tex != NULL ? be->bb_w : be->w;
+	const uint32_t bh = be->rtt_tex != NULL ? be->bb_h : be->h;
+	if (be->front == NULL || bw == 0 || bh == 0) return 0;
 
 	// The renderer drops a dynamic-bitmap source larger than
 	// `dynamic_bitmap_max`, which avm2_render_init sets to the STAGE's longest
@@ -4884,19 +5165,19 @@ int avm2_stage3d_front_buffer(Avm2Context* ctx, uint32_t index,
 	int32_t oy = (int32_t) se->y;
 	int32_t vx0 = ox > 0 ? ox : 0;
 	int32_t vy0 = oy > 0 ? oy : 0;
-	int64_t vx1 = (int64_t) ox + be->w;
-	int64_t vy1 = (int64_t) oy + be->h;
+	int64_t vx1 = (int64_t) ox + bw;
+	int64_t vy1 = (int64_t) oy + bh;
 	if (vx1 > (int64_t) stage_w) vx1 = stage_w;
 	if (vy1 > (int64_t) stage_h) vy1 = stage_h;
 	if (vx1 <= vx0 || vy1 <= vy0) return 0;
 	uint32_t cw = (uint32_t) (vx1 - vx0);
 	uint32_t ch = (uint32_t) (vy1 - vy0);
 
-	if (cw == be->w && ch == be->h && ox >= 0 && oy >= 0)
+	if (cw == bw && ch == bh && ox >= 0 && oy >= 0)
 	{
 		*pixels = be->front;
-		*w = be->w;
-		*h = be->h;
+		*w = bw;
+		*h = bh;
 		*x = se->x;
 		*y = se->y;
 		return 1;
@@ -4913,7 +5194,7 @@ int avm2_stage3d_front_buffer(Avm2Context* ctx, uint32_t index,
 	{
 		uint32_t sy = (uint32_t) (vy0 - oy) + r;
 		memcpy(be->crop + (size_t) r * cw,
-		       be->front + (size_t) sy * be->w + (uint32_t) (vx0 - ox),
+		       be->front + (size_t) sy * bw + (uint32_t) (vx0 - ox),
 		       (size_t) cw * 4);
 	}
 	*pixels = be->crop;
@@ -4934,6 +5215,7 @@ void avm2_stage3d_gc_free_ext(Avm2Context* ctx, Avm2Object* o)
 		Avm2Context3DExt* e = (Avm2Context3DExt*) o->native_ext;
 		if (e->be != NULL)
 		{
+			s3d_rtt_end(ctx, e->be, 0);   // free the RTT surface, restore bb_*
 			s3d_backend_free_buffers(ctx, e->be);
 			heap_free(ctx->app, e->be);
 			e->be = NULL;

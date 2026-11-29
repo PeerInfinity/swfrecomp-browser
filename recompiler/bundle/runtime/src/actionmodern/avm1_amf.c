@@ -118,6 +118,7 @@ typedef struct
 	SWFAppContext* app;
 	AmfBuf* out;
 	int lso_mode;
+	int lc_mode;   // LocalConnection: Flash's dense-only StrictArray rule
 	int depth;
 	const void* refs[AMF_MAX_REFS];
 	int ref_count;
@@ -516,6 +517,42 @@ static void av_from_asobject_array(ArrayView* v, ASObject* obj)
 	}
 }
 
+// The prototype an ASArray inherits from (its own `__proto__`, else the
+// version's Array.prototype). Defined in action.c.
+extern ASObject* actionArrayProtoForAmf(SWFAppContext* app_context, ASArray* arr);
+
+// Append the enumerable properties an array INHERITS (for-in order: nearest
+// prototype first, names already present skipped, `constructor` suppressed),
+// exactly as w0_object_pairs does for an object. Flash enumerates the array's
+// keys through the prototype chain, so a hole whose index the prototype
+// defines is written with the inherited value
+// (avm1/localconnection_serialize_inherited_array_indices; Ruffle's
+// serialize_array runs get_keys, which walks the chain).
+static void av_add_inherited(ArrayView* v, ASObject* proto)
+{
+	ASObject* cur = proto;
+	for (int depth = 0; cur != NULL && depth < 100; depth++)
+	{
+		for (u32 i = 0; i < cur->num_used; i++)
+		{
+			ASProperty* p = &cur->properties[i];
+			const char* name = p->name;
+			u32 len = p->name_length;
+			if (name == NULL || (uintptr_t) name < 4096) continue;
+			if (!(p->flags & PROPERTY_FLAG_ENUMERABLE)) continue;
+			if (amf_name_eq(name, len, "__proto__")) continue;
+			if (amf_name_eq(name, len, "constructor")) continue;
+			if (amf_name_eq(name, len, "length")) continue;
+			if (av_find(v, name, len) != NULL) continue;
+			AmfEntry* e = av_add(v, name, len);
+			if (e == NULL) return;
+			amf_prop_value(p, &e->val);
+			av_note_key(v, e);
+		}
+		cur = amf_proto_of(cur);
+	}
+}
+
 // Write an array-like value. On a wire channel Flash picks StrictArray whenever
 // every key is an index (densifying holes to 0x06) and ECMAArray otherwise; in
 // an LSO body nested arrays always take the ECMAArray form and sparse writes
@@ -524,6 +561,42 @@ static void w0_array_view(Amf0Wr* w, ArrayView* v)
 {
 	int strict = !v->has_non_index && !w->lso_mode;
 	long count = 0;
+	// LocalConnection (Ruffle 5b29f2e73, Flash-confirmed): StrictArray only
+	// for a genuinely dense array -- every key canonical, one per index, and
+	// no undefined / function / display-object element (those would be
+	// indistinguishable from holes). Anything else is an ECMAArray that keeps
+	// the keys verbatim, omits functions, and declares
+	// max(length, max canonical index + 1).
+	long lc_len = 0;
+	if (w->lc_mode)
+	{
+		double lenv0 = v->length_readable ? v->length_val : 0.0;
+		lc_len = (lenv0 > 0.0 && !isnan(lenv0) && lenv0 < 4294967296.0) ? (long) lenv0 : 0;
+		int dense = 1, nkeys = 0;
+		for (int i = 0; i < v->count; i++)
+		{
+			const AmfEntry* e = &v->e[i];
+			nkeys++;
+			int canon = (e->len > 0 && e->name[0] >= '0' && e->name[0] <= '9' &&
+			             !(e->name[0] == '0' && e->len > 1));
+			unsigned long idx;
+			if (canon && amf_key_is_index(e->name, e->len, &idx))
+			{
+				if ((long) idx + 1 > lc_len) lc_len = (long) idx + 1;
+			}
+			else
+				dense = 0;
+			int t = e->val.type;
+			if (t == ACTION_STACK_VALUE_UNDEFINED || t == ACTION_STACK_VALUE_FUNCTION ||
+			    t == ACTION_STACK_VALUE_MOVIECLIP)
+				dense = 0;
+			if (t == ACTION_STACK_VALUE_OBJECT &&
+			    amf_is_display_object((ASObject*) e->val.data.numeric_value))
+				dense = 0;
+		}
+		if (nkeys != lc_len) dense = 0;
+		strict = dense;
+	}
 	if (strict)
 	{
 		double lenv = v->length_readable ? v->length_val : 0.0;
@@ -550,7 +623,9 @@ static void w0_array_view(Amf0Wr* w, ArrayView* v)
 			char b[12];
 			int n = snprintf(b, sizeof(b), "%ld", i);
 			AmfEntry* e = av_find(v, b, (u32) n);
-			if (e != NULL)
+			// A function-valued element occupies its index, so it becomes
+			// undefined rather than an object (netconnection_serialize_arrays).
+			if (e != NULL && e->val.type != ACTION_STACK_VALUE_FUNCTION)
 			{
 				w0_value(w, &e->val);
 			}
@@ -566,6 +641,7 @@ static void w0_array_view(Amf0Wr* w, ArrayView* v)
 	unsigned long declared = 0;
 	if (lenv > 0.0 && !isnan(lenv) && lenv < 4294967296.0)
 		declared = (unsigned long) lenv;
+	if (w->lc_mode && (unsigned long) lc_len > declared) declared = (unsigned long) lc_len;
 	amf_buf_u8(w->out, M0_ECMA);
 	amf_buf_u32be(w->out, declared);
 	for (int i = 0; i < v->count; i++)
@@ -629,6 +705,7 @@ static void w0_object(Amf0Wr* w, ASObject* obj)
 		if (w0_ref_or_claim(w, obj)) return;
 		ArrayView v;
 		av_from_asobject_array(&v, obj);
+		av_add_inherited(&v, amf_proto_of(obj));
 		w0_array_view(w, &v);
 		return;
 	}
@@ -714,6 +791,7 @@ static void w0_value(Amf0Wr* w, ActionVar* v)
 			if (w0_ref_or_claim(w, arr)) break;
 			ArrayView av;
 			av_from_asarray(&av, arr);
+			av_add_inherited(&av, actionArrayProtoForAmf(w->app, arr));
 			w0_array_view(w, &av);
 			break;
 		}
@@ -752,6 +830,7 @@ unsigned char* avm1AmfWriteValue(SWFAppContext* app_context, ActionVar* v,
 	w.app = app_context;
 	w.out = &b;
 	w.lso_mode = (mode == AVM1_AMF_LSO);
+	w.lc_mode = 0;
 	w.depth = 0;
 	w.ref_count = 0;
 	w0_value(&w, v);
@@ -784,6 +863,7 @@ unsigned char* avm1AmfWriteLsoBody(SWFAppContext* app_context, ASObject* data,
 			w.app = app_context;
 			w.out = &b;
 			w.lso_mode = 1;
+			w.lc_mode = 0;
 			w.depth = 0;
 			w.ref_count = 0;
 			amf_buf_short_str(&b, name, len);
@@ -798,7 +878,18 @@ unsigned char* avm1AmfWriteLsoBody(SWFAppContext* app_context, ASObject* data,
 unsigned char* avm1AmfSerializeArg(SWFAppContext* app_context, ActionVar* v,
                                    size_t* out_len)
 {
-	return avm1AmfWriteValue(app_context, v, AVM1_AMF_WIRE, out_len);
+	AmfBuf b;
+	amf_buf_init(&b);
+	Amf0Wr w;
+	w.app = app_context;
+	w.out = &b;
+	w.lso_mode = 0;
+	w.lc_mode = 1;
+	w.depth = 0;
+	w.ref_count = 0;
+	w0_value(&w, v);
+	if (out_len != NULL) *out_len = b.len;
+	return b.data;
 }
 
 // ==================================================================
@@ -815,9 +906,12 @@ typedef struct
 	int depth;
 	ActionVar refs[AMF_MAX_REFS];
 	int ref_count;
+	int lc_refs;   // LocalConnection: populate the table, sibling rule (below)
 } Amf0Rd;
 
 static ActionVar rd0_value(Amf0Rd* r);
+void avm1AmfInitArrayProto(SWFAppContext* app_context, ASArray* arr);
+ASObject* avm1AmfCreateXmlForRead(SWFAppContext* app_context, const char* utf8, u32 len);
 
 static ActionVar rd_undef(void)
 {
@@ -879,10 +973,36 @@ static const unsigned char* rd_bytes(Amf0Rd* r, size_t n)
 // the live cached instance and never serializes at all). These two stay as the
 // shape of a populated table so the intent is legible, but claiming a slot is
 // deliberately a no-op.
+//
+// LocalConnection is the exception (Ruffle 6a6222860, Flash-recorded
+// avm1/localconnection_reference_identity): an argument's table IS populated,
+// so a DAG or cycle inside one top-level property survives, but a reference
+// into an EARLIER top-level sibling property still reads as undefined (the
+// slots stay counted; their values are hidden) -- which is the
+// `ref_strict_is_exact: false` amf0_serde_suite grades. The root (slot 0)
+// stays visible to every property.
 static int rd_ref_claim(Amf0Rd* r, ActionVar v)
 {
-	(void) r; (void) v;
-	return -1;
+	if (!r->lc_refs || r->ref_count >= AMF_MAX_REFS) return -1;
+	r->refs[r->ref_count] = v;
+	return r->ref_count++;
+}
+
+// After one top-level property of a LocalConnection argument has been read,
+// hide the slots it claimed from the properties that follow it.
+static int rd_lc_sibling_begin(Amf0Rd* r)
+{
+	return (r->lc_refs && r->depth == 1) ? r->ref_count : -1;
+}
+static void rd_lc_sibling_end(Amf0Rd* r, int start)
+{
+	if (start < 0) return;
+	for (int i = start; i < r->ref_count; i++)
+	{
+		r->refs[i].type = ACTION_STACK_VALUE_UNDEFINED;
+		r->refs[i].str_size = 0;
+		r->refs[i].data.numeric_value = 0;
+	}
 }
 
 static void rd_ref_set(Amf0Rd* r, int idx, ActionVar v)
@@ -919,7 +1039,9 @@ static void rd0_pairs_into_object(Amf0Rd* r, ASObject* obj)
 			if (end != M0_OBJEND) r->bad = 1;
 			return;
 		}
+		int sib = rd_lc_sibling_begin(r);
 		ActionVar v = rd0_value(r);
+		rd_lc_sibling_end(r, sib);
 		if (r->bad) return;
 		setProperty(r->app, obj, name, len, &v);
 	}
@@ -939,7 +1061,9 @@ static void rd0_pairs_into_array(Amf0Rd* r, ASArray* arr)
 			if (end != M0_OBJEND) r->bad = 1;
 			return;
 		}
+		int sib = rd_lc_sibling_begin(r);
 		ActionVar v = rd0_value(r);
+		rd_lc_sibling_end(r, sib);
 		if (r->bad) return;
 		unsigned long idx;
 		// Same 1 MiB cap script assignment uses (actionSetMember's ARRAY arm):
@@ -947,7 +1071,11 @@ static void rd0_pairs_into_array(Amf0Rd* r, ASArray* arr)
 		// dense element run. An ECMAArray in this stream can legitimately carry
 		// keys like "4294967295" (amf0_serde_suite), and growing `elements` to
 		// hold one is neither possible nor what Flash does.
-		if (amf_key_is_index(name, len, &idx)
+		// Only a canonical decimal key is an element; "02"/"007" stay named
+		// properties, exactly as script assignment keeps them
+		// (amf_array_indices: LC LeadingZero Key '02').
+		int canon = (len > 0 && !(name[0] == '0' && len > 1));
+		if (canon && amf_key_is_index(name, len, &idx)
 		    && (idx < 1048576UL || idx < arr->capacity))
 		{
 			setArrayElement(r->app, arr, (u32) idx, &v);
@@ -958,7 +1086,6 @@ static void rd0_pairs_into_array(Amf0Rd* r, ASArray* arr)
 			{
 				arr->props = allocObject(r->app, 4);
 				retainObject(arr->props);
-				setObjectProto(r->app, arr->props);
 			}
 			setProperty(r->app, arr->props, name, len, &v);
 			arrayTrackKey(arr, name, len);
@@ -1060,12 +1187,18 @@ static ActionVar rd0_value(Amf0Rd* r)
 		}
 		case M0_ECMA:
 		{
-			(void) rd_u32(r);   // declared length: advisory, the pairs decide
+			// Ruffle instantiates `new Array(declared)` and then sets the
+			// pairs, so the declared length is a floor (amf_array_indices:
+			// LC LeadingSpace Length 4 for a lone " 3" key).
+			unsigned long declared = rd_u32(r);
 			ASArray* arr = allocArray(r->app, 4);
+			avm1AmfInitArrayProto(r->app, arr);
 			out.type = ACTION_STACK_VALUE_ARRAY;
 			out.data.numeric_value = (u64) (uintptr_t) arr;
 			int slot = rd_ref_claim(r, out);
 			rd0_pairs_into_array(r, arr);
+			if (declared <= 2147483647UL && arr->length < (u32) declared)
+				arr->length = (u32) declared;
 			rd_ref_set(r, slot, out);
 			break;
 		}
@@ -1079,7 +1212,9 @@ static ActionVar rd0_value(Amf0Rd* r)
 			int slot = rd_ref_claim(r, out);
 			for (unsigned long i = 0; i < count && !r->bad; i++)
 			{
+				int sib = rd_lc_sibling_begin(r);
 				ActionVar ev = rd0_value(r);
+				rd_lc_sibling_end(r, sib);
 				setArrayElement(r->app, arr, (u32) i, &ev);
 			}
 			if (arr->length < count) arr->length = (u32) count;
@@ -1108,13 +1243,16 @@ static ActionVar rd0_value(Amf0Rd* r)
 			unsigned long len = rd_u32(r);
 			const unsigned char* q = rd_bytes(r, (size_t) len);
 			if (q == NULL) break;
-			ASObject* doc = actionCreateXmlDocument(r->app, (const char*) q,
+			ASObject* doc = avm1AmfCreateXmlForRead(r->app, (const char*) q,
 			                                        (u32) len);
 			if (doc != NULL)
 			{
 				out.type = ACTION_STACK_VALUE_OBJECT;
 				out.data.numeric_value = (u64) (uintptr_t) doc;
-				rd_ref_claim(r, out);
+				// LocalConnection (Ruffle `deserialize_lso_value`): an XML value
+				// does NOT take a reference slot on read, although the writer
+				// counted one, so later references shift (f6dd758c2).
+				if (!r->lc_refs) rd_ref_claim(r, out);
 			}
 			break;
 		}
@@ -1140,6 +1278,7 @@ ActionVar avm1AmfReadValue(SWFAppContext* app_context,
 	r.bad = 0;
 	r.depth = 0;
 	r.ref_count = 0;
+	r.lc_refs = 0;
 	ActionVar v = rd0_value(&r);
 	if (r.bad) return rd_undef();
 	return v;
@@ -1148,7 +1287,19 @@ ActionVar avm1AmfReadValue(SWFAppContext* app_context,
 ActionVar avm1AmfDeserializeArg(SWFAppContext* app_context,
                                 const unsigned char* p, size_t n)
 {
-	return avm1AmfReadValue(app_context, p, n);
+	if (p == NULL || n == 0) return rd_undef();
+	Amf0Rd r;
+	r.app = app_context;
+	r.p = p;
+	r.n = n;
+	r.pos = 0;
+	r.bad = 0;
+	r.depth = 0;
+	r.ref_count = 0;
+	r.lc_refs = 1;
+	ActionVar v = rd0_value(&r);
+	if (r.bad) return rd_undef();
+	return v;
 }
 
 // ==================================================================
@@ -1213,6 +1364,15 @@ static ActionVar builtin_so_getLocal(SWFAppContext* app_context, ActionVar* args
 	char* name = actionVarToUtf8Alloc(app_context, &args[0], &nlen);
 	if (name == NULL) return ret;
 	if (!so_name_is_valid(name)) { free(name); return ret; }
+	// secure === true (only the boolean, never coerced: "true"/1/objects all
+	// create) refuses a movie not served over HTTPS -- which a local test
+	// movie never is -- so getLocal returns null (shared_object_secure,
+	// Ruffle 42a8541b7 / Flash-recorded).
+	if (arg_count > 2 && args[2].type == ACTION_STACK_VALUE_BOOLEAN && args[2].data.numeric_value)
+	{
+		free(name);
+		return ret;
+	}
 
 	char local_path[256];
 	local_path[0] = '\0';

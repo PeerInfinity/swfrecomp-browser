@@ -204,6 +204,44 @@ static const uint16_t u16_default_colortransform[] = {'(','r','e','d','M','u','l
 static const uint16_t u16_default_matrix[] = {'(','a','=','1',',',' ','b','=','0',',',' ','c','=','0',',',' ','d','=','1',',',' ','t','x','=','0',',',' ','t','y','=','0',')',0};
 static const uint16_t u16_default_rect[] = {'(','x','=','0',',',' ','y','=','0',',',' ','w','=','0',',',' ','h','=','0',')',0};
 
+// WTF-8 variant of u16_to_utf8 for the XML subsystem, whose node tree is
+// UTF-8 internally: a lone surrogate is written as its own 3-byte sequence
+// instead of U+FFFD, so utf8_to_u16 (which does not validate) restores the
+// original unit on toString (avm1/xml_stringify_utf16, amf0_utf8_probe).
+static int u16_to_wtf8(const uint16_t* u16, u32 u16_len, char* out, int out_size)
+{
+	if (out_size <= 0) return 0;
+	if (u16 == NULL) { out[0] = '\0'; return 0; }
+	int pos = 0;
+	for (u32 i = 0; i < u16_len && pos < out_size - 1; i++) {
+		uint32_t cp = u16[i];
+		if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < u16_len &&
+		    u16[i + 1] >= 0xDC00 && u16[i + 1] <= 0xDFFF) {
+			cp = 0x10000 + ((cp - 0xD800) << 10) + (u16[i + 1] - 0xDC00);
+			if (pos + 4 > out_size - 1) break;
+			out[pos++] = (char)(0xF0 | (cp >> 18));
+			out[pos++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+			out[pos++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+			out[pos++] = (char)(0x80 | (cp & 0x3F));
+			i++;
+			continue;
+		}
+		if (cp < 0x80) out[pos++] = (char)cp;
+		else if (cp < 0x800) {
+			if (pos + 2 > out_size - 1) break;
+			out[pos++] = (char)(0xC0 | (cp >> 6));
+			out[pos++] = (char)(0x80 | (cp & 0x3F));
+		} else {
+			if (pos + 3 > out_size - 1) break;
+			out[pos++] = (char)(0xE0 | (cp >> 12));
+			out[pos++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+			out[pos++] = (char)(0x80 | (cp & 0x3F));
+		}
+	}
+	out[pos] = '\0';
+	return pos;
+}
+
 // Count UTF-16 code units needed for a UTF-8 string
 static int utf8_utf16_length(const char* s, int byte_len)
 {
@@ -963,6 +1001,17 @@ static ASFunction* g_prev_executing_func = NULL;
 static ASFunction g_object_toString_func;
 static ASFunction g_object_valueOf_func;
 static ASFunction g_object_hasOwnProperty_func;
+
+// Flash treats only canonical decimal strings ("0", or [1-9][0-9]*) as array
+// indices; "05", " 5", "+5", "-0" are ordinary named properties
+// (Ruffle avm1 array_truncation_non_canonical_keys; strtoll accepts them all).
+static int isCanonicalIndexStr(const char* s)
+{
+	if (s == NULL || s[0] < '0' || s[0] > '9') return 0;
+	if (s[0] == '0' && s[1] != '\0') return 0;
+	return 1;
+}
+
 static ASFunction g_object_isPropertyEnumerable_func;
 static ASFunction g_object_isPrototypeOf_func;
 static ASFunction g_object_watch_func;
@@ -4524,6 +4573,7 @@ static void ns_dispatch_onMetaData(SWFAppContext* app_context, ASObject* ns,
 extern DataFileEntry* findDataFile(const char* name);
 #endif
 
+static void videoProbeStreamSize(ASObject* ns, const unsigned char* data, int len);
 static ActionVar builtin_ns_play(SWFAppContext* app_context, ActionVar* args, u32 arg_count, ActionVar* registers, void* this_obj)
 {
 	(void)registers;
@@ -4590,6 +4640,8 @@ static ActionVar builtin_ns_play(SWFAppContext* app_context, ActionVar* args, u3
 		&frame_w, &frame_h);
 	if (frame_pixels != NULL)
 		ns_store_decoded_frame(ns, frame_pixels, frame_w, frame_h);
+	else
+		videoProbeStreamSize(ns, (const unsigned char*)entry->content, entry->content_length);
 #endif
 
 	return ret;
@@ -9678,12 +9730,14 @@ static ASObject* createTransformObject(SWFAppContext* app_context, MovieClip* mc
 	ActionVar mc_val = {0};
 	mc_val.type = ACTION_STACK_VALUE_MOVIECLIP;
 	mc_val.data.numeric_value = (u64) mc;
-	setProperty(app_context, transform, "__mc__", 6, &mc_val);
+	// The internal back-pointer slot is not enumerable (MovieClip-v8 for-in check).
+	setPropertyWithFlags(app_context, transform, "__mc__", 6, &mc_val, PROPERTY_FLAGS_DONTENUM);
 
 	// Set up addProperty virtual getters/setters for each property
 	setAddProperty(app_context, transform, "matrix",                    6,  &g_transform_matrix_getter_func,      &g_transform_matrix_setter_func);
-	setAddProperty(app_context, transform, "colorTransform",           14,  &g_transform_ct_getter_func,          &g_transform_ct_setter_func);
+	// Insertion order = Flash's for-in order: matrix, concatenatedMatrix, colorTransform, ...
 	setAddProperty(app_context, transform, "concatenatedMatrix",       18,  &g_transform_concat_mat_getter_func,  NULL);
+	setAddProperty(app_context, transform, "colorTransform",           14,  &g_transform_ct_getter_func,          &g_transform_ct_setter_func);
 	setAddProperty(app_context, transform, "concatenatedColorTransform", 26, &g_transform_concat_ct_getter_func,  NULL);
 	setAddProperty(app_context, transform, "pixelBounds",              11,  &g_transform_pix_bounds_getter_func,  NULL);
 
@@ -10465,6 +10519,8 @@ static ActionVar transformConcatCTGetter(SWFAppContext* app_context, ActionVar* 
 	return r;
 }
 
+static double propToDouble(ASObject* obj, const char* name, u32 name_len);
+void actionCallMethod(SWFAppContext* app_context, char* str_buffer);
 static ActionVar transformPixelBoundsGetter(SWFAppContext* app_context, ActionVar* args, u32 arg_count, ActionVar* registers, void* this_obj)
 {
 	(void)args; (void)arg_count; (void)registers;
@@ -10481,6 +10537,54 @@ static ActionVar transformPixelBoundsGetter(SWFAppContext* app_context, ActionVa
 	double _pb_xmin_tw, _pb_ymin_tw, _pb_xmax_tw, _pb_ymax_tw;
 	int _pb_has = resolveMCDisplayList(mc, &_pb_dl, &_pb_dl_max)
 		&& ng_localBoundsOfDL(_pb_dl, _pb_dl_max, &_pb_xmin_tw, &_pb_ymin_tw, &_pb_xmax_tw, &_pb_ymax_tw);
+	{
+		// Ruffle GET_PIXEL_BOUNDS == clip.getBounds() in world space.
+		// Reuse the full getBounds engine (drawing API, dynamic children, text).
+		ActionVar n_var = {0};
+		n_var.type = ACTION_STACK_VALUE_F32;
+		VAL(float, &n_var.data.numeric_value) = 0.0f;
+		pushVar(app_context, &n_var);
+		ActionVar mv = {0}; mv.type = ACTION_STACK_VALUE_MOVIECLIP; mv.data.numeric_value = (u64) mc;
+		pushVar(app_context, &mv);
+		PUSH_STR("getBounds", 9);
+		char _pb_sb[17];
+		actionCallMethod(app_context, _pb_sb);
+		ActionVar gb; popVar(app_context, &gb);
+		_pb_has = 0;
+		if (gb.type == ACTION_STACK_VALUE_OBJECT && gb.data.numeric_value) {
+			ASObject* bo = (ASObject*) gb.data.numeric_value;
+			double x0 = propToDouble(bo, "xMin", 4), x1 = propToDouble(bo, "xMax", 4);
+			double y0 = propToDouble(bo, "yMin", 4), y1 = propToDouble(bo, "yMax", 4);
+			if (!isnan(x0) && !isnan(y0) && !(x0 > 6710886.0 && x1 > 6710886.0)) {
+				_pb_xmin_tw = x0 * 20.0; _pb_xmax_tw = x1 * 20.0;
+				_pb_ymin_tw = y0 * 20.0; _pb_ymax_tw = y1 * 20.0;
+				_pb_has = 1;
+			}
+		}
+		// Union each live dynamic child's full bounds (recursive, via its own
+		// getBounds(mc)); the getBounds engine only folds a dynamic child's OWN
+		// drawing, missing grandchildren (MovieClip.as container.draw3).
+		{
+			extern MovieClip* child_mc_cache[]; extern int child_mc_count;
+			for (int ci = 0; ci < child_mc_count; ci++) {
+				MovieClip* c = child_mc_cache[ci];
+				if (!c || c->depth == INT_MIN || c->parent != mc) continue;
+				ActionVar a0 = mv; ActionVar one = {0}; one.type = ACTION_STACK_VALUE_F32; VAL(float,&one.data.numeric_value)=1.0f;
+				pushVar(app_context, &a0); pushVar(app_context, &one);
+				ActionVar cv = {0}; cv.type = ACTION_STACK_VALUE_MOVIECLIP; cv.data.numeric_value=(u64)c; pushVar(app_context,&cv);
+				PUSH_STR("getBounds", 9); actionCallMethod(app_context, _pb_sb);
+				ActionVar cb; popVar(app_context, &cb);
+				if (cb.type != ACTION_STACK_VALUE_OBJECT || !cb.data.numeric_value) continue;
+				ASObject* o = (ASObject*) cb.data.numeric_value;
+				double x0 = propToDouble(o,"xMin",4), y0 = propToDouble(o,"yMin",4);
+				double x1 = propToDouble(o,"xMax",4), y1 = propToDouble(o,"yMax",4);
+				if (isnan(x0) || isnan(y0) || (x0 > 6710886.0 && x1 > 6710886.0)) continue;
+				if (!_pb_has) { _pb_xmin_tw = x0*20; _pb_xmax_tw = x1*20; _pb_ymin_tw = y0*20; _pb_ymax_tw = y1*20; _pb_has = 1; continue; }
+				if (x0*20 < _pb_xmin_tw) _pb_xmin_tw = x0*20; if (x1*20 > _pb_xmax_tw) _pb_xmax_tw = x1*20;
+				if (y0*20 < _pb_ymin_tw) _pb_ymin_tw = y0*20; if (y1*20 > _pb_ymax_tw) _pb_ymax_tw = y1*20;
+			}
+		}
+	}
 	if (!_pb_has) {
 		if (mc->loaded_image_width > 0) {
 			// Image-loaded MC: return image dimensions as pixelBounds
@@ -16971,6 +17075,19 @@ static ASFunction g_tf_removeTextField_func;
 static ASFunction g_tf_replaceSel_func;
 static ASFunction g_tf_replaceText_func;
 static ASFunction g_tf_getFontList_func;
+// The 8 TextField.prototype methods are name-only stubs (no simple/advanced
+// func): a direct `field.getTextFormat(i)` dispatches by name in
+// actionCallMethod. `field.getTextFormat.apply(field, args)` /
+// `.call(field, ...)` reach Function.apply/call with only the stub, so those
+// arms re-dispatch through actionCallMethod on the MovieClip receiver
+// (Ruffle: the native method runs with the given `this`).
+static int tf_is_builtin_method(const ASFunction* f)
+{
+	return f == &g_tf_getTextFormat_func || f == &g_tf_setTextFormat_func ||
+	       f == &g_tf_getNewTextFormat_func || f == &g_tf_setNewTextFormat_func ||
+	       f == &g_tf_getDepth_func || f == &g_tf_removeTextField_func ||
+	       f == &g_tf_replaceSel_func || f == &g_tf_replaceText_func;
+}
 
 static ActionVar builtin_tf_getFontList(SWFAppContext* app_context, ActionVar* args, u32 arg_count, ActionVar* registers, void* this_obj)
 {
@@ -17219,6 +17336,49 @@ static ASFunction g_ss_methods[8]; // transform, setStyle, getStyle, getStyleNam
 
 static void initTextFormatPrototype(SWFAppContext* app_context); // forward decl
 static ASFunction g_textformat_constructor; // forward decl
+
+// lazily-defined native prototype properties
+// (Ruffle property_decl::define_lazy_proto_properties). ONE player-wide set of
+// prototype objects, shared by every class (Video width/height, TextFormat
+// fields): a prototype that got one class's lazy properties never gets
+// another's (avm1/lazy_prototype_shared). Returns 1 when newly marked.
+#define MAX_LAZY_PROTOS 128
+static ASObject* g_lazy_protos[MAX_LAZY_PROTOS];
+static int g_lazy_proto_count = 0;
+static int lazyProtoMarkInitialized(ASObject* proto)
+{
+	if (proto == NULL) return 0;
+	for (int i = 0; i < g_lazy_proto_count; i++)
+		if (g_lazy_protos[i] == proto) return 0;
+	if (g_lazy_proto_count >= MAX_LAZY_PROTOS) return 0;
+	// Keep the object alive so its address can never be reused by a fresh
+	// prototype that would then be wrongly treated as already recorded.
+	retainObject(proto);
+	g_lazy_protos[g_lazy_proto_count++] = proto;
+	return 1;
+}
+static const char* const g_tf_lazy_names[17] = {
+	"font", "size", "color", "url", "target", "bold", "italic",
+	"underline", "align", "leftMargin", "rightMargin", "indent",
+	"leading", "blockIndent", "tabStops", "bullet", "display"
+};
+// The TextFormat fields, defined on the prototype a NEW TextFormat gets.
+// Our TextFormat keeps its fields as own data properties (Flash: native data
+// behind prototype accessors), so the prototype copies are inert undefined
+// slots, overwriting what is there -- except on a prototype that is itself a
+// TextFormat, whose own data slots ARE its fields (an accessor would read them).
+static void textFormatDefineLazyProps(SWFAppContext* app_context, ASObject* proto)
+{
+	if (!lazyProtoMarkInitialized(proto)) return;
+	ActionVar undef_val = {0};
+	undef_val.type = ACTION_STACK_VALUE_UNDEFINED;
+	for (int i = 0; i < 17; i++) {
+		u32 l = (u32) strlen(g_tf_lazy_names[i]);
+		if (proto->native_type == NATIVE_TEXTFORMAT && findPropertyRaw(proto, g_tf_lazy_names[i], l) != NULL)
+			continue;
+		setPropertyWithFlags(app_context, proto, g_tf_lazy_names[i], l, &undef_val, PROPERTY_FLAGS_DEFAULT);
+	}
+}
 
 // Helper: create a fresh TextFormat object with all null props + display="block", kerning=false
 static ASObject* createBlankTextFormat(SWFAppContext* app_context) {
@@ -18082,10 +18242,19 @@ static ActionVar stylesheetParseCSS(SWFAppContext* app_context, ActionVar* args,
 	return result;
 }
 
-// StyleSheet.load(url) — stub
+// StyleSheet.load(url): Ruffle style_sheet.rs `load` + loader.rs
+// `load_stylesheet`: returns true and, a tick later, calls this.parse(body)
+// then this.onLoad(<parse result>) — or onLoad(false) when the fetch fails.
+// Rides the deferred LoadVars queue with the stylesheet flag set.
+static int g_lv_enqueue_ss = 0;
+static ActionVar builtin_loadvars_load(SWFAppContext* app_context, ActionVar* args, u32 arg_count,
+	ActionVar* registers, void* this_obj);
 static ActionVar stylesheetLoad(SWFAppContext* app_context, ActionVar* args, u32 arg_count, ActionVar* registers, void* this_obj) {
-	(void)app_context; (void)args; (void)arg_count; (void)registers; (void)this_obj;
-	ActionVar result = {0}; result.type = ACTION_STACK_VALUE_UNDEFINED;
+	ActionVar result = {0}; result.type = ACTION_STACK_VALUE_BOOLEAN;
+	if (this_obj == NULL || arg_count < 1) return result;
+	g_lv_enqueue_ss = 1;
+	result = builtin_loadvars_load(app_context, args, arg_count, registers, this_obj);
+	g_lv_enqueue_ss = 0;
 	return result;
 }
 
@@ -18111,11 +18280,12 @@ static void initStyleSheetPrototype(SWFAppContext* app_context) {
 	// Create prototype
 	g_stylesheet_prototype = allocObject(app_context, 16);
 
-	// Set __proto__ to Object.prototype
-	extern ASObject* g_object_prototype;
-	if (g_object_prototype != NULL) {
+	// Set __proto__ to Object.prototype. getObjectPrototype, not the raw
+	// global: a script's first GetVariable can init this before Object.prototype
+	// exists, which left the prototype unlinked (no hasOwnProperty etc.).
+	{
 		ActionVar pv = {0}; pv.type = ACTION_STACK_VALUE_OBJECT;
-		pv.data.numeric_value = (u64)g_object_prototype;
+		pv.data.numeric_value = (u64)getObjectPrototype(app_context);
 		setProperty(app_context, g_stylesheet_prototype, "__proto__", 9, &pv);
 	}
 
@@ -18683,21 +18853,24 @@ static void initTextFormatPrototype(SWFAppContext* app_context);
 // If is_new_text_format is true, always populates all properties (getNewTextFormat behavior).
 // If is_new_text_format is false, only populates if field has text (getTextFormat behavior).
 // override_align: -1 = use tag-defined alignment; 0-3 = force left/right/center/justify.
+static int textFormatLinkProto(SWFAppContext* app_context, ASObject* tf_obj);
+static void textFormatInstallGetTextExtent(SWFAppContext* app_context, ASObject* tf_obj);
+static ASObject* createTextFormatFromFieldImpl(SWFAppContext* app_context, int tf_idx, int has_text, int is_new_text_format, int override_align);
+// getTextFormat()/getNewTextFormat() results are new native TextFormats: like
+// the constructor they get an own getTextExtent (Ruffle text_field.rs
+// new_text_format -> define_instance_properties) and the lazy prototype fields.
 static ASObject* createTextFormatFromField(SWFAppContext* app_context, int tf_idx, int has_text, int is_new_text_format, int override_align) {
+	ASObject* tf_obj = createTextFormatFromFieldImpl(app_context, tf_idx, has_text, is_new_text_format, override_align);
+	if (tf_obj != NULL) {
+		tf_obj->native_type = NATIVE_TEXTFORMAT;
+		textFormatInstallGetTextExtent(app_context, tf_obj);
+	}
+	return tf_obj;
+}
+static ASObject* createTextFormatFromFieldImpl(SWFAppContext* app_context, int tf_idx, int has_text, int is_new_text_format, int override_align) {
 	initTextFormatPrototype(app_context);
 	ASObject* tf_obj = allocObject(app_context, 24);
-	if (g_textformat_constructor.prototype_obj != NULL) {
-		ActionVar proto_var = {0};
-		proto_var.type = ACTION_STACK_VALUE_OBJECT;
-		proto_var.data.numeric_value = (u64) g_textformat_constructor.prototype_obj;
-		setProperty(app_context, tf_obj, "__proto__", 9, &proto_var);
-		for (u32 i = 0; i < tf_obj->num_used; i++) {
-			if (strcmp(tf_obj->properties[i].name, "__proto__") == 0) {
-				tf_obj->properties[i].flags &= ~PROPERTY_FLAG_ENUMERABLE;
-				break;
-			}
-		}
-	}
+	textFormatLinkProto(app_context, tf_obj);
 
 	// If getTextFormat on empty field, return all-null TextFormat
 	// (except display which is always "block")
@@ -18924,8 +19097,6 @@ static ASObject* createTextFormatFromField(SWFAppContext* app_context, int tf_id
 	return tf_obj;
 }
 
-static ASFunction g_textformat_fn_getTextExtent;
-
 static ActionVar textFormatGetTextExtent(SWFAppContext* app_context, ActionVar* args, u32 arg_count, ActionVar* registers, void* this_obj)
 {
 	(void)registers;
@@ -19013,49 +19184,240 @@ static void initTextFormatPrototype(SWFAppContext* app_context) {
 	ASObject* proto = allocObject(app_context, 12);
 	g_textformat_constructor.prototype_obj = proto;
 
-	// Set __proto__ to Object.prototype
-	extern ASObject* g_object_prototype;
-	if (g_object_prototype != NULL) {
+	// Set __proto__ to Object.prototype. getObjectPrototype, not the raw
+	// global: a script whose first action is GetVariable("TextFormat") inits
+	// this before Object.prototype exists, which left TextFormat.prototype
+	// unlinked, so `tf.hasOwnProperty(..)` was undefined
+	// (avm1/text_format_get_text_extent_own).
+	{
 		ActionVar proto_val = {0};
 		proto_val.type = ACTION_STACK_VALUE_OBJECT;
-		proto_val.data.numeric_value = (u64) g_object_prototype;
+		proto_val.data.numeric_value = (u64) getObjectPrototype(app_context);
 		setProperty(app_context, proto, "__proto__", 9, &proto_val);
 	}
 
-	// Initialize getTextExtent ASFunction (installed as instance-own property in
-	// the TextFormat constructor, NOT on the prototype — Flash's TextFormat places
-	// getTextExtent on each instance, which the Gnash TextFormat-v5..v7 tests
-	// verify via hasOwnProperty checks on prototype vs instance).
-	memset(&g_textformat_fn_getTextExtent, 0, sizeof(ASFunction));
-	strncpy(g_textformat_fn_getTextExtent.name, "getTextExtent", 255);
-	g_textformat_fn_getTextExtent.function_type = 2;
-	g_textformat_fn_getTextExtent.advanced_func = (Function2Ptr)textFormatGetTextExtent;
-	if (function_count < MAX_FUNCTIONS)
-		function_registry[function_count++] = &g_textformat_fn_getTextExtent;
-	setupNativeFuncOwnProps(app_context, &g_textformat_fn_getTextExtent);
-
-	// Install the 17 TextFormat own properties on the prototype as undefined.
-	// Flash's TextFormat.prototype ships with these as own properties (Gnash
-	// TextFormat-v5..v7 checks TextFormat.prototype.hasOwnProperty(name)).
-	// Order doesn't matter for hasOwnProperty checks.
-	{
-		ActionVar undef_val = {0};
-		undef_val.type = ACTION_STACK_VALUE_UNDEFINED;
-		static const char* tfp_names[17] = {
-			"font", "size", "color", "url", "target", "bold", "italic",
-			"underline", "align", "leftMargin", "rightMargin", "indent",
-			"leading", "blockIndent", "tabStops", "bullet", "display"
-		};
-		for (int i = 0; i < 17; i++) {
-			setPropertyWithFlags(app_context, proto, tfp_names[i],
-				(u32)strlen(tfp_names[i]), &undef_val, PROPERTY_FLAGS_DEFAULT);
-		}
-	}
+	// getTextExtent is NOT on the prototype: every new TextFormat gets its own
+	// fresh function object (textFormatInstallGetTextExtent). The 17 TextFormat
+	// fields are defined LAZILY (textFormatDefineLazyProps).
 
 	if (function_count < MAX_FUNCTIONS)
 		function_registry[function_count++] = &g_textformat_constructor;
 
 	g_textformat_constructor_init = 1;
+}
+
+// ---- TextFormat construction (shared by `new TextFormat`, native super() and
+// the TextField getTextFormat/getNewTextFormat builders). Ruffle
+// avm1/globals/text_format.rs `constructor` + `define_instance_properties`
+// (674bee2d8) + `define_lazy_proto_properties`.
+
+// getTextExtent: an ordinary (enumerable, writable, deletable) OWN property
+// holding a NEW function object per TextFormat, so
+// `a.getTextExtent === b.getTextExtent` is false.
+static void textFormatInstallGetTextExtent(SWFAppContext* app_context, ASObject* tf_obj)
+{
+	ASFunction* fn = (ASFunction*) calloc(1, sizeof(ASFunction));
+	if (fn == NULL) return;
+	actionGcLinkFunction(fn);
+	strncpy(fn->name, "getTextExtent", 255);
+	fn->function_type = 2;
+	fn->advanced_func = (Function2Ptr) textFormatGetTextExtent;
+	setupNativeFuncOwnProps(app_context, fn);
+	ActionVar v = {0};
+	v.type = ACTION_STACK_VALUE_FUNCTION;
+	v.data.numeric_value = (u64)(uintptr_t) fn;
+	setProperty(app_context, tf_obj, "getTextExtent", 13, &v);
+}
+
+// Define the lazy fields on a prototype VALUE: an object, or an Array (whose
+// non-index bag gets them, as for Video in actionOnVideoPlaced).
+static void textFormatDefineLazyPropsOnValue(SWFAppContext* app_context, const ActionVar* pv)
+{
+	if (pv == NULL || pv->data.numeric_value == 0) return;
+	if (pv->type == ACTION_STACK_VALUE_OBJECT)
+		textFormatDefineLazyProps(app_context, (ASObject*)(uintptr_t) pv->data.numeric_value);
+	else if (pv->type == ACTION_STACK_VALUE_ARRAY) {
+		ASArray* arr = (ASArray*)(uintptr_t) pv->data.numeric_value;
+		if (arr->props == NULL) { arr->props = allocObject(app_context, 4); retainObject(arr->props); }
+		textFormatDefineLazyProps(app_context, arr->props);
+	}
+}
+
+// Link a new TextFormat to the current TextFormat.prototype (DONTENUM
+// __proto__) and define the lazy fields there. An Array prototype lives in the
+// constructor's own_props (prototype_obj is NULL then); the instance __proto__
+// keeps the ARRAY type. Returns 0 if there is no object/array prototype.
+static int textFormatLinkProto(SWFAppContext* app_context, ASObject* tf_obj)
+{
+	ActionVar pv = {0};
+	if (g_textformat_constructor.prototype_obj != NULL) {
+		pv.type = ACTION_STACK_VALUE_OBJECT;
+		pv.data.numeric_value = (u64) g_textformat_constructor.prototype_obj;
+	} else if (g_textformat_constructor.own_props != NULL) {
+		ActionVar* own = getProperty(g_textformat_constructor.own_props, "prototype", 9);
+		if (own != NULL && own->type == ACTION_STACK_VALUE_ARRAY && own->data.numeric_value != 0)
+			pv = *own;
+	}
+	if (pv.type != ACTION_STACK_VALUE_OBJECT && pv.type != ACTION_STACK_VALUE_ARRAY)
+		return 0;
+	textFormatDefineLazyPropsOnValue(app_context, &pv);
+	setProperty(app_context, tf_obj, "__proto__", 9, &pv);
+	for (u32 i = 0; i < tf_obj->num_used; i++) {
+		if (strcmp(tf_obj->properties[i].name, "__proto__") == 0) {
+			tf_obj->properties[i].flags &= ~PROPERTY_FLAG_ENUMERABLE;
+			break;
+		}
+	}
+	return 1;
+}
+
+// The instance part of the constructor: all fields null except
+// display = "block", plus the own getTextExtent.
+static void textFormatInitInstanceFields(SWFAppContext* app_context, ASObject* tf_obj)
+{
+	ActionVar null_val = {0};
+	null_val.type = ACTION_STACK_VALUE_NULL;
+	for (int i = 0; i < TF_PROP_COUNT; i++)
+		setProperty(app_context, tf_obj, tf_prop_names[i], tf_prop_lens[i], &null_val);
+	ActionVar display_val = {0};
+	display_val.type = ACTION_STACK_VALUE_STRING;
+	display_val.data.numeric_value = (u64) u16_block;
+	display_val.str_size = 5;
+	setProperty(app_context, tf_obj, "display", 7, &display_val);
+	textFormatInstallGetTextExtent(app_context, tf_obj);
+}
+
+#define TF_CTOR_ARGS 13
+static const char* const tf_ctor_arg_names[TF_CTOR_ARGS] = {
+	"font", "size", "color", "bold", "italic", "underline",
+	"url", "target", "align", "leftMargin", "rightMargin", "indent", "leading"
+};
+static const u32 tf_ctor_arg_lens[TF_CTOR_ARGS] = { 4, 4, 5, 4, 6, 9, 3, 6, 5, 10, 11, 6, 7 };
+
+// Convert the 13 constructor arguments, in order (so toString/valueOf side
+// effects happen even when nothing is stored -- Flash converts them before it
+// checks for existing native data). has[i] = 0 keeps the field null.
+// - font: string (objects via toString), truncated to 64 chars
+// - url/target: string for objects via toString, primitives raw
+// - size/leftMargin/rightMargin/indent/leading: truncate toward zero
+//   (objects via valueOf; NaN/Inf -> -2147483648)
+// - color: uint32; bold/italic/underline: boolean; align: validated string
+static void textFormatConvertCtorArgs(SWFAppContext* app_context, ActionVar* args, u32 num_args,
+                                      ActionVar* out, int* has)
+{
+	// 0=font, 1=truncInt, 2=uint32, 3=bool, 4=align, 5=url/target
+	static const int ctor_coerce[TF_CTOR_ARGS] = { 0, 1, 2, 3, 3, 3, 5, 5, 4, 1, 1, 1, 1 };
+	for (u32 i = 0; i < TF_CTOR_ARGS; i++) {
+		has[i] = 0;
+		if (i >= num_args) continue;
+		if (args[i].type == ACTION_STACK_VALUE_NULL || args[i].type == ACTION_STACK_VALUE_UNDEFINED)
+			continue; // null/undefined -> null (keep the initialized null)
+		ActionVar coerced = args[i]; // default: store raw
+		switch (ctor_coerce[i]) {
+			case 0: // font -- toString for objects, truncate if > 64 chars
+			case 5: // url/target -- toString for objects, no truncation
+				if (coerced.type == ACTION_STACK_VALUE_OBJECT) {
+					coerced = tfCoerceString(app_context, &args[i]);
+					if (coerced.type == ACTION_STACK_VALUE_NULL) continue;
+				}
+				if (ctor_coerce[i] == 0 && coerced.type == ACTION_STACK_VALUE_STRING && coerced.str_size > TF_FONT_MAX_LENGTH) {
+					const uint16_t* _ctor_trunc_u16 = varGetU16Ptr(&coerced);
+					uint16_t* truncated = (uint16_t*) malloc((TF_FONT_MAX_LENGTH + 1) * sizeof(uint16_t));
+					memcpy(truncated, _ctor_trunc_u16, TF_FONT_MAX_LENGTH * sizeof(uint16_t));
+					truncated[TF_FONT_MAX_LENGTH] = 0;
+					coerced.data.numeric_value = (u64) truncated;
+					coerced.str_size = TF_FONT_MAX_LENGTH;
+				}
+				break;
+			case 1: { // truncate toward zero (size, margins, indent, leading)
+				double d = 0;
+				if (args[i].type == ACTION_STACK_VALUE_F64)
+					d = VAL(double, &args[i].data.numeric_value);
+				else if (args[i].type == ACTION_STACK_VALUE_F32)
+					d = (double) VAL(float, &args[i].data.numeric_value);
+				else if (args[i].type == ACTION_STACK_VALUE_BOOLEAN)
+					d = args[i].data.numeric_value ? 1.0 : 0.0;
+				else if (args[i].type == ACTION_STACK_VALUE_STRING) {
+					char _ctor_atof_buf[512];
+					const uint16_t* _ctor_atof_u16 = varGetU16Ptr(&args[i]);
+					u16_to_utf8(_ctor_atof_u16, args[i].str_size, _ctor_atof_buf, sizeof(_ctor_atof_buf));
+					d = atof(_ctor_atof_buf);
+				}
+				else if (args[i].type == ACTION_STACK_VALUE_OBJECT) {
+					int _vof_found = 0;
+					ActionVar vof = objectCallValueOf(app_context, &args[i], &_vof_found);
+					if (vof.type == ACTION_STACK_VALUE_F64)
+						d = VAL(double, &vof.data.numeric_value);
+					else if (vof.type == ACTION_STACK_VALUE_F32)
+						d = (double) VAL(float, &vof.data.numeric_value);
+					else
+						d = 0.0 / 0.0;
+				}
+				else break; // other non-numeric -> store raw
+				double v;
+				if (d != d || d == (1.0/0.0) || d == -(1.0/0.0))
+					v = -2147483648.0; // NaN/Inf
+				else
+					v = (d >= 0) ? floor(d) : -floor(-d);
+				coerced.type = ACTION_STACK_VALUE_F64;
+				coerced.data.numeric_value = VAL(u64, &v);
+				break;
+			}
+			case 2: // uint32
+				coerced = tfCoerceUnsigned(app_context, &args[i]);
+				break;
+			case 3: // boolean
+				coerced = tfCoerceBoolean(app_context, &args[i]);
+				break;
+			case 4: // align
+				coerced = tfCoerceAlign(app_context, &args[i], NULL);
+				if (coerced.type == 255) continue; // invalid -> keep null
+				break;
+		}
+		out[i] = coerced;
+		has[i] = 1;
+	}
+}
+
+static void textFormatStoreCtorArgs(SWFAppContext* app_context, ASObject* tf_obj,
+                                    ActionVar* conv, int* has)
+{
+	for (u32 i = 0; i < TF_CTOR_ARGS; i++)
+		if (has[i])
+			setProperty(app_context, tf_obj, tf_ctor_arg_names[i], tf_ctor_arg_lens[i], &conv[i]);
+}
+
+// `new TextFormat(...)`.
+static ASObject* textFormatConstructNew(SWFAppContext* app_context, ActionVar* args, u32 num_args)
+{
+	initTextFormatPrototype(app_context);
+	ActionVar conv[TF_CTOR_ARGS];
+	int has[TF_CTOR_ARGS];
+	textFormatConvertCtorArgs(app_context, args, num_args, conv, has);
+	ASObject* tf_obj = allocObject(app_context, 24);
+	tf_obj->native_type = NATIVE_TEXTFORMAT;
+	if (!textFormatLinkProto(app_context, tf_obj))
+		setObjectProto(app_context, tf_obj);
+	textFormatInitInstanceFields(app_context, tf_obj);
+	textFormatStoreCtorArgs(app_context, tf_obj, conv, has);
+	return tf_obj;
+}
+
+// super(...) into TextFormat on an existing `this`. The arguments are always
+// converted; only an object without native data (of any class: a TextFormat,
+// a Date, an Array's bag are all native) becomes a TextFormat and gets the
+// own getTextExtent, with the lazy fields defined on its __proto__.
+static void textFormatConstructSuper(SWFAppContext* app_context, ASObject* obj, ActionVar* args, u32 num_args)
+{
+	initTextFormatPrototype(app_context);
+	ActionVar conv[TF_CTOR_ARGS];
+	int has[TF_CTOR_ARGS];
+	textFormatConvertCtorArgs(app_context, args, num_args, conv, has);
+	if (obj->native_type != NATIVE_NONE) return;
+	obj->native_type = NATIVE_TEXTFORMAT;
+	textFormatDefineLazyPropsOnValue(app_context, getProperty(obj, "__proto__", 9));
+	textFormatInitInstanceFields(app_context, obj);
+	textFormatStoreCtorArgs(app_context, obj, conv, has);
 }
 
 // ============================================================
@@ -19178,7 +19540,7 @@ static void xml_append_str(SWFAppContext* ctx, ASObject* obj, const char* name, 
 	if (existing != NULL && existing->type == ACTION_STACK_VALUE_STRING && existing->str_size > 0) {
 		char buf[4096];
 		const uint16_t* eu16 = varGetU16Ptr(existing);
-		u32 elen = (u32) u16_to_utf8(eu16, existing->str_size, buf, sizeof(buf));
+		u32 elen = (u32) u16_to_wtf8(eu16, existing->str_size, buf, sizeof(buf));
 		if ((size_t)elen + vlen < sizeof(buf)) {
 			memcpy(buf + elen, val, vlen);
 			xml_set_str(ctx, obj, name, nlen, buf, elen + vlen);
@@ -19732,6 +20094,17 @@ static char* xml_escape(SWFAppContext* app_context, const char* input, u32 len, 
 
 // ---- XML Parser ----
 
+// Does `node`'s nodeName equal the UTF-8 bytes name[0..len)? Used by the
+// parser's end-tag matching (case-sensitive, as Flash).
+static int xml_node_name_equals(ASObject* node, const char* name, u32 len) {
+	if (node == NULL) return 0;
+	ActionVar* nn = getProperty(node, "nodeName", 8);
+	if (nn == NULL || nn->type != ACTION_STACK_VALUE_STRING) return 0;
+	char buf[512];
+	u16_to_wtf8(varGetU16Ptr(nn), nn->str_size, buf, sizeof(buf));
+	return strlen(buf) == len && memcmp(buf, name, len) == 0;
+}
+
 static void xml_parse_into(SWFAppContext* app_context, ASObject* doc, const char* text, u32 text_len) {
 	// Check ignoreWhite property
 	int ignore_white = 0;
@@ -19770,6 +20143,14 @@ static void xml_parse_into(SWFAppContext* app_context, ASObject* doc, const char
 	// (handled above) — only structural tag errors are.
 	int parse_failed = 0;
 
+	// XML.status result of this parse (Flash Player 32,
+	// avm1/xml_status_mismatched_tags): an end tag naming the PARENT of the
+	// open element is -9 (start-tag never closed); any other mismatch, or an
+	// end tag with nothing open, is -10. Either one stops the parse, keeping
+	// the tree built so far (open elements are implicitly closed). EOF with
+	// elements still open is -9.
+	int parse_status = 0;
+
 	while (pos < text_len) {
 		if (text[pos] == '<') {
 			// Flush accumulated text
@@ -19804,10 +20185,25 @@ static void xml_parse_into(SWFAppContext* app_context, ASObject* doc, const char
 			if (text[pos] == '/') {
 				// Closing tag </tag>
 				pos++; // skip '/'
+				u32 end_name_start = pos;
+				while (pos < text_len && text[pos] != '>' && text[pos] != ' ' &&
+				       text[pos] != '\t' && text[pos] != '\n' && text[pos] != '\r') pos++;
+				u32 end_name_len = pos - end_name_start;
 				while (pos < text_len && text[pos] != '>') pos++;
 				if (pos < text_len) pos++; // skip '>'
-				if (stack_top > 0) stack_top--;
-				else parse_failed = 1; // orphan close tag — nothing to close
+				if (stack_top > 0 &&
+				    xml_node_name_equals(stack[stack_top], &text[end_name_start], end_name_len)) {
+					stack_top--;
+				} else {
+					// Mismatched or orphan end tag: stop here, keep the tree.
+					// (An orphan close at the very start leaves an empty
+					// document: gnash XML.as:1040 `</open><open>...` → "".)
+					parse_status = (stack_top >= 2 &&
+					    xml_node_name_equals(stack[stack_top - 1], &text[end_name_start], end_name_len))
+					    ? -9 : -10;
+					text_start = pos;
+					break;
+				}
 			}
 			else if (pos + 2 < text_len && text[pos] == '!' && text[pos+1] == '-' && text[pos+2] == '-') {
 				// Comment <!-- ... -->
@@ -19982,7 +20378,7 @@ static void xml_parse_into(SWFAppContext* app_context, ASObject* doc, const char
 					if (nn != NULL && nn->type == ACTION_STACK_VALUE_STRING) {
 						char _xml_fname_buf[512];
 						const uint16_t* _xml_fname_u16 = varGetU16Ptr(nn);
-						u16_to_utf8(_xml_fname_u16, nn->str_size, _xml_fname_buf, sizeof(_xml_fname_buf));
+						u16_to_wtf8(_xml_fname_u16, nn->str_size, _xml_fname_buf, sizeof(_xml_fname_buf));
 						const char* full_name = _xml_fname_buf;
 						u32 full_len = (u32)strlen(full_name);
 						// Determine element's prefix
@@ -20036,7 +20432,7 @@ static void xml_parse_into(SWFAppContext* app_context, ASObject* doc, const char
 									char _ns_uri_buf[512];
 									const uint16_t* _ns_uri_u16 = varGetU16Ptr(&aobj->properties[i].value);
 									u32 uri_len = aobj->properties[i].value.str_size;
-									u16_to_utf8(_ns_uri_u16, uri_len, _ns_uri_buf, sizeof(_ns_uri_buf));
+									u16_to_wtf8(_ns_uri_u16, uri_len, _ns_uri_buf, sizeof(_ns_uri_buf));
 									u32 uri_utf8_len = (u32)strlen(_ns_uri_buf);
 									if (uri_utf8_len > 0 || uri_len > 0) {
 										xml_set_str(app_context, elem, "namespaceURI", 12, _ns_uri_buf, uri_utf8_len);
@@ -20083,8 +20479,13 @@ static void xml_parse_into(SWFAppContext* app_context, ASObject* doc, const char
 		free(unescaped);
 	}
 
+	if (parse_status == 0 && stack_top > 0) parse_status = -9; // EOF, still open
+	// Unterminated-tag failures (parse_failed) carry their own Flash codes
+	// (-6/-8) that are not modelled yet; leave status untouched for them.
+	if (!parse_failed) xml_store_status(app_context, doc, (double) parse_status);
+
 	// Fatal parse error: Flash discards the whole document — toString() is ""
-	// (XML.as:1027 `<open att='`, 1030 unterminated tag, 1040 orphan close).
+	// (XML.as:1027 `<open att='`, 1030 unterminated tag).
 	if (parse_failed) {
 		ActionVar* rc = getProperty(doc, "__realChildren", 14);
 		if (rc != NULL && rc->type == ACTION_STACK_VALUE_ARRAY) {
@@ -20141,7 +20542,7 @@ static void xml_serialize_node(SWFAppContext* app_context, ASObject* node, XmlBu
 		if (nv != NULL && nv->type == ACTION_STACK_VALUE_STRING) {
 			char _xml_nv_buf[4096];
 			const uint16_t* _xml_nv_u16 = varGetU16Ptr(nv);
-			u16_to_utf8(_xml_nv_u16, nv->str_size, _xml_nv_buf, sizeof(_xml_nv_buf));
+			u16_to_wtf8(_xml_nv_u16, nv->str_size, _xml_nv_buf, sizeof(_xml_nv_buf));
 			const char* text = _xml_nv_buf;
 			if (nv->str_size > 0) {
 				u32 esc_len = 0;
@@ -20161,7 +20562,7 @@ static void xml_serialize_node(SWFAppContext* app_context, ASObject* node, XmlBu
 	u32 name_len = 0;
 	if (nn_prop != NULL && nn_prop->type == ACTION_STACK_VALUE_STRING) {
 		const uint16_t* _xml_nn_u16 = varGetU16Ptr(nn_prop);
-		u16_to_utf8(_xml_nn_u16, nn_prop->str_size, _xml_nn_buf, sizeof(_xml_nn_buf));
+		u16_to_wtf8(_xml_nn_u16, nn_prop->str_size, _xml_nn_buf, sizeof(_xml_nn_buf));
 		nodeName = _xml_nn_buf;
 		name_len = (u32)strlen(nodeName);
 	}
@@ -20233,7 +20634,7 @@ static void xml_serialize_node(SWFAppContext* app_context, ASObject* node, XmlBu
 					char _xml_av_buf[512];
 					const uint16_t* _xml_av_u16 = varGetU16Ptr(&attrs->properties[i].value);
 					u32 avl = attrs->properties[i].value.str_size;
-					u16_to_utf8(_xml_av_u16, avl, _xml_av_buf, sizeof(_xml_av_buf));
+					u16_to_wtf8(_xml_av_u16, avl, _xml_av_buf, sizeof(_xml_av_buf));
 					if (avl > 0) {
 						u32 av_utf8_len = (u32)strlen(_xml_av_buf);
 						u32 el = 0;
@@ -20292,7 +20693,7 @@ static ActionVar builtin_xml_parseXML(SWFAppContext* app_context, ActionVar* arg
 	u32 text_len = 0;
 	if (args[0].type == ACTION_STACK_VALUE_STRING) {
 		const uint16_t* _xml_parse_u16 = varGetU16Ptr(&args[0]);
-		u16_to_utf8(_xml_parse_u16, args[0].str_size, _xml_parse_buf, sizeof(_xml_parse_buf));
+		u16_to_wtf8(_xml_parse_u16, args[0].str_size, _xml_parse_buf, sizeof(_xml_parse_buf));
 		text = _xml_parse_buf;
 		text_len = (u32)strlen(text);
 	}
@@ -20332,7 +20733,7 @@ static ActionVar builtin_xml_createElement(SWFAppContext* app_context, ActionVar
 	}
 	char _xml_cname_buf[512];
 	const uint16_t* _xml_cname_u16 = varGetU16Ptr(&args[0]);
-	u16_to_utf8(_xml_cname_u16, args[0].str_size, _xml_cname_buf, sizeof(_xml_cname_buf));
+	u16_to_wtf8(_xml_cname_u16, args[0].str_size, _xml_cname_buf, sizeof(_xml_cname_buf));
 	const char* name = _xml_cname_buf;
 	u32 name_len = (u32)strlen(name);
 	ASObject* node = xml_create_node(app_context, 1, name, name_len, NULL, 0);
@@ -20348,7 +20749,7 @@ static ActionVar builtin_xml_createTextNode(SWFAppContext* app_context, ActionVa
 	u32 text_len = 0;
 	if (arg_count > 0 && args[0].type == ACTION_STACK_VALUE_STRING) {
 		const uint16_t* _xml_tnode_u16 = varGetU16Ptr(&args[0]);
-		u16_to_utf8(_xml_tnode_u16, args[0].str_size, _xml_tnode_buf, sizeof(_xml_tnode_buf));
+		u16_to_wtf8(_xml_tnode_u16, args[0].str_size, _xml_tnode_buf, sizeof(_xml_tnode_buf));
 		text = _xml_tnode_buf;
 		text_len = (u32)strlen(text);
 	}
@@ -20429,7 +20830,7 @@ static ActionVar builtin_xml_cloneNode(SWFAppContext* app_context, ActionVar* ar
 	const char* nodeName = NULL; u32 nameLen = 0;
 	if (nn && nn->type == ACTION_STACK_VALUE_STRING) {
 		const uint16_t* _clone_nn_u16 = varGetU16Ptr(nn);
-		u16_to_utf8(_clone_nn_u16, nn->str_size, _clone_nn_buf, sizeof(_clone_nn_buf));
+		u16_to_wtf8(_clone_nn_u16, nn->str_size, _clone_nn_buf, sizeof(_clone_nn_buf));
 		nodeName = _clone_nn_buf;
 		nameLen = (u32)strlen(nodeName);
 	}
@@ -20438,7 +20839,7 @@ static ActionVar builtin_xml_cloneNode(SWFAppContext* app_context, ActionVar* ar
 	const char* nodeValue = NULL; u32 valLen = 0;
 	if (nv && nv->type == ACTION_STACK_VALUE_STRING) {
 		const uint16_t* _clone_nv_u16 = varGetU16Ptr(nv);
-		u16_to_utf8(_clone_nv_u16, nv->str_size, _clone_nv_buf, sizeof(_clone_nv_buf));
+		u16_to_wtf8(_clone_nv_u16, nv->str_size, _clone_nv_buf, sizeof(_clone_nv_buf));
 		nodeValue = _clone_nv_buf;
 		valLen = (u32)strlen(nodeValue);
 	}
@@ -20500,7 +20901,7 @@ static ActionVar builtin_xml_getNamespaceForPrefix(SWFAppContext* app_context, A
 	u32 prefix_len = 0;
 	if (args[0].type == ACTION_STACK_VALUE_STRING) {
 		const uint16_t* _xml_prefix_u16 = varGetU16Ptr(&args[0]);
-		u16_to_utf8(_xml_prefix_u16, args[0].str_size, _xml_prefix_buf, sizeof(_xml_prefix_buf));
+		u16_to_wtf8(_xml_prefix_u16, args[0].str_size, _xml_prefix_buf, sizeof(_xml_prefix_buf));
 		prefix = _xml_prefix_buf;
 		prefix_len = (u32)strlen(prefix);
 	}
@@ -20547,7 +20948,7 @@ static ActionVar builtin_xml_getPrefixForNamespace(SWFAppContext* app_context, A
 	u32 uri_len = 0;
 	if (args[0].type == ACTION_STACK_VALUE_STRING) {
 		const uint16_t* _xml_uri_u16 = varGetU16Ptr(&args[0]);
-		u16_to_utf8(_xml_uri_u16, args[0].str_size, _xml_uri_buf, sizeof(_xml_uri_buf));
+		u16_to_wtf8(_xml_uri_u16, args[0].str_size, _xml_uri_buf, sizeof(_xml_uri_buf));
 		uri = _xml_uri_buf;
 		uri_len = (u32)strlen(uri);
 	}
@@ -20569,7 +20970,7 @@ static ActionVar builtin_xml_getPrefixForNamespace(SWFAppContext* app_context, A
 					char _xml_nsv_buf[512];
 					const uint16_t* _xml_nsv_u16 = varGetU16Ptr(&attrs->properties[i].value);
 					u32 vl = attrs->properties[i].value.str_size;
-					u16_to_utf8(_xml_nsv_u16, vl, _xml_nsv_buf, sizeof(_xml_nsv_buf));
+					u16_to_wtf8(_xml_nsv_u16, vl, _xml_nsv_buf, sizeof(_xml_nsv_buf));
 					const char* v = _xml_nsv_buf;
 					u32 v_utf8_len = (u32)strlen(v);
 					if (v_utf8_len == uri_len && strncmp(v, uri, uri_len) == 0) {
@@ -20641,7 +21042,7 @@ static ActionVar builtin_xml_onData(SWFAppContext* app_context, ActionVar* args,
 	u32 u16_len = args[0].str_size;
 	char* buf = (char*) malloc((size_t)u16_len * 4 + 1);
 	if (buf != NULL) {
-		u32 utf8_len = (u32) u16_to_utf8(u16, u16_len, buf, u16_len * 4 + 1);
+		u32 utf8_len = (u32) u16_to_wtf8(u16, u16_len, buf, u16_len * 4 + 1);
 		xml_parse_into(app_context, doc, buf, utf8_len);
 		free(buf);
 	}
@@ -20755,7 +21156,7 @@ static ActionVar builtin_xml_load(SWFAppContext* app_context, ActionVar* args, u
 	url_utf8[0] = '\0';
 	if (arg_count > 0 && args[0].type == ACTION_STACK_VALUE_STRING) {
 		const uint16_t* u16 = varGetU16Ptr(&args[0]);
-		u16_to_utf8(u16, args[0].str_size, url_utf8, sizeof(url_utf8));
+		u16_to_wtf8(u16, args[0].str_size, url_utf8, sizeof(url_utf8));
 	}
 
 	// Set loaded = false initially (observable synchronously)
@@ -20971,11 +21372,13 @@ static void initXMLPrototype(SWFAppContext* app_context) {
 	ASObject* xmlnode_proto = allocObject(app_context, 20);
 	g_xmlnode_constructor.prototype_obj = xmlnode_proto;
 
-	// Set XMLNode.prototype.__proto__ = Object.prototype
-	if (g_object_prototype != NULL) {
+	// Set XMLNode.prototype.__proto__ = Object.prototype (getObjectPrototype:
+	// a first-action GetVariable("XML"/"XMLNode") runs this before
+	// Object.prototype exists, see initTextFormatPrototype).
+	{
 		ActionVar pv = {0};
 		pv.type = ACTION_STACK_VALUE_OBJECT;
-		pv.data.numeric_value = (u64) g_object_prototype;
+		pv.data.numeric_value = (u64) getObjectPrototype(app_context);
 		setProperty(app_context, xmlnode_proto, "__proto__", 9, &pv);
 	}
 
@@ -22581,7 +22984,20 @@ typedef struct TFRun_s {
 	char font_name[64]; char href[256]; char href_target[64];
 	char tabstops[128]; // Comma-separated tab stop values, empty = none
 	u16 img; // html_img.h pool index of an <img> placeholder run (0 = none)
+	// s24 w2-text-pitch: the leading in TWIPS, alongside the whole-pixel
+	// `leading` above. A DefineEditText tag's Leading is twips and need not be
+	// a whole pixel (text/br_at_start: 533 tw); Ruffle keeps TextFormat.leading
+	// as f64 pixels and lays out with Twips::from_pixels (html/layout.rs
+	// line_leading_adjustment), so the _tf_leading sync uses this field.
+	// Every writer of `leading` writes this too (tf_set_run_leading_px).
+	s32 leading_tw;
 } TFRun;
+// Keep TFRun.leading (px) and TFRun.leading_tw in step for a whole-pixel value.
+static inline void tf_set_run_leading_px(TFRun* r, s16 px)
+{
+	r->leading = px;
+	r->leading_tw = (s32)px * 20;
+}
 #define TF_MAX_RUNS   512
 #define TF_MAX_TABLES  32
 typedef struct {
@@ -22945,7 +23361,7 @@ static void tfRebuildFromHtml(SWFAppContext* app_context, MovieClip* mc,
 			if (existing_ld == NULL || existing_ld->type != ACTION_STACK_VALUE_F64) {
 				ActionVar ld_val = {0};
 				ld_val.type = ACTION_STACK_VALUE_F64;
-				VAL(double, &ld_val.data.numeric_value) = (double)(first_run->leading * 20);
+				VAL(double, &ld_val.data.numeric_value) = (double)first_run->leading_tw;
 				setProperty(app_context, props, "_tf_leading", 11, &ld_val);
 			}
 		}
@@ -24604,6 +25020,8 @@ void actionReclaimDeadChildMCSlots(void)
 // descendants fire onUnload. Non-survivors get the full recursive treatment
 // (own handler + queueChildOnUnloads subtree), matching the unfiltered path.
 static void queueOwnOnUnload(MovieClip* child);
+static void queueSubtreeOnUnloadsPostOrder(MovieClip* parent_mc, int lvl);
+static MovieClip* mcRemovedParentKeptChild(MovieClip* mc, const char* name);
 void actionQueueChildUnloadsFiltered(MovieClip* parent_mc,
 	int (*skip_child)(MovieClip*, void*), void* ud)
 {
@@ -25919,8 +26337,7 @@ int actionAvm1ChildMousePick(SWFAppContext* app_context, float x, float y)
 // and click focus — see the real point only then; otherwise they see the
 // pointer as outside every AVM1 object (an AVM2 `mouseChildren = false`
 // container above the Loader must not let an AVM1 button fire).
-static void mouse_click_focus_at(SWFAppContext* app_context, float mx, float my,
-                                 int click_focusable_only);
+static void avm1UnderAvm2ClickCaret(SWFAppContext* app_context, float x, float y);
 extern int ng_update_button_states_in_level(SWFAppContext* app_context,
 	DisplayObject* dl, size_t dl_max, MovieClip* level_mc,
 	const float (*hit_td)[16]);
@@ -25998,10 +26415,11 @@ void actionMouseAvm1ChildrenUnderAvm2(SWFAppContext* app_context, int kind,
 	} else if (kind == AVM1_CHILD_MOUSE_DOWN) {
 		actionDispatchMouseDown(app_context);
 		actionDispatchMCMouseDown(app_context);
-		// swf_core.c's order: click focus, then the press dispatch. A click the
-		// AVM2 side owns only kills a mouse-focused AVM1 field.
-		if (avm2_pick_is_avm1) mouse_click_focus_at(app_context, x, y, 1);
-		else mouse_click_focus_at(app_context, -1e6f, -1e6f, 1);
+		// Click focus itself already ran on the AVM2 side (one focus tracker
+		// for both VMs: update_focus_on_press -> actionAvm1UnderAvm2FocusChange,
+		// before the AVM2 mouseDown). What is left of swf_core.c's click-focus
+		// step is the caret, for a press the AVM2 pick handed to AVM1.
+		if (avm2_pick_is_avm1) avm1UnderAvm2ClickCaret(app_context, x, y);
 		actionDispatchMCPress(app_context);
 	} else {
 		actionDispatchMouseUp(app_context);
@@ -26488,6 +26906,39 @@ static void queueChildOnUnloads(MovieClip* parent_mc)
 	}
 }
 
+// s23 w2-attached-timeline: removeMovieClip unload order. Flash fp10 / Ruffle
+// MovieClip::avm1_unload unload a subtree POST-ORDER: every child (render-list
+// order, i.e. ascending depth) unloads its own subtree first, then the clip
+// itself (gnash movieclip_destruction_test3). queueChildOnUnloads above is
+// pre-order and is kept for its other callers.
+static void queueSubtreeOnUnloadsPostOrder(MovieClip* parent_mc, int lvl)
+{
+	if (lvl > 64) return;
+	enum { CAP = 128 };
+	MovieClip* kids[CAP];
+	int n = 0;
+	for (int i = 0; i < child_mc_count && n < CAP; i++) {
+		MovieClip* c = child_mc_cache[i];
+		if (c == NULL || c == parent_mc || c->depth == INT_MIN || c->parent != parent_mc) continue;
+		int k = n++;
+		while (k > 0 && kids[k - 1]->depth > c->depth) { kids[k] = kids[k - 1]; k--; }
+		kids[k] = c;
+	}
+	for (int k = 0; k < n; k++) {
+		queueSubtreeOnUnloadsPostOrder(kids[k], lvl + 1);
+		queueOwnOnUnload(kids[k]);
+	}
+}
+
+// s23 w2-attached-timeline: 1 if `mc` itself has an AS-set onUnload function
+// (used by the action queue's removed-but-alive dispatch rule).
+int actionMcHasOwnOnUnload(MovieClip* mc)
+{
+	if (mc == NULL || mc->dynamic_props == NULL) return 0;
+	ActionVar* h = getProperty((ASObject*)mc->dynamic_props, "onUnload", 8);
+	return h != NULL && h->type == ACTION_STACK_VALUE_FUNCTION && h->data.numeric_value != 0;
+}
+
 // Returns 1 if `mc` itself OR any descendant (recursively) has an AS-set
 // onUnload handler. Flash keeps a removed clip alive at a shifted depth if it
 // or any of its children defines onUnload — see gnash MovieClip.as hardref3:
@@ -26508,6 +26959,25 @@ static int mcOrDescendantHasOnUnload(MovieClip* mc)
 		if (mcOrDescendantHasOnUnload(child)) return 1;
 	}
 	return 0;
+}
+
+// s23 w2-attached-timeline (gnash movieclip_destruction_test4 sc:140-143,
+// Flash fp10): inside a removed parent's onUnload, `this.mc31` still resolves
+// when mc31 is kept alive by an onUnload in its own subtree, at its unshifted
+// depth; a child with no onUnload in its subtree is gone (sc:124 brother4).
+// The deferred-removal branch cuts mc->display_obj, so the display walks in
+// GetMember miss every child: resolve through child_mc_cache instead.
+static MovieClip* mcRemovedParentKeptChild(MovieClip* mc, const char* name)
+{
+	if (mc == NULL || name == NULL) return NULL;
+	for (int i = 0; i < child_mc_count; i++) {
+		MovieClip* c = child_mc_cache[i];
+		if (c == NULL || c == mc || c->parent != mc || c->depth == INT_MIN) continue;
+		if (!swf_name_match(c->name, name)) continue;
+		if (!mcOrDescendantHasOnUnload(c)) continue;
+		return c;
+	}
+	return NULL;
 }
 
 // Strip non-surviving direct children of a clip that was deferred-removed ONLY
@@ -26930,6 +27400,7 @@ static void tf_get_defaults(MovieClip* mc, TFRun* def) {
 		def->align = ng_getTextFieldAlign(mc->ng_textfield_idx);
 		s16 leading_twips = ng_getTextFieldLeading(mc->ng_textfield_idx);
 		def->leading = leading_twips / 20; // twips → pixels
+		def->leading_tw = leading_twips;   // exact (s24 w2-text-pitch)
 		u16 lm = ng_getTextFieldLeftMargin(mc->ng_textfield_idx);
 		def->left_margin = (s16)(lm / 20);
 		u16 rm = ng_getTextFieldRightMargin(mc->ng_textfield_idx);
@@ -27146,6 +27617,50 @@ static int tf_tag_is(const char* tag, u32 tag_len, const char* name) {
 #define SENTINEL_TAG_BREAK '\xFE'
 #define SENTINEL_BR_BREAK  '\xFF'
 #define IS_PARA_BREAK(c) ((c) == SENTINEL_TAG_BREAK || (c) == SENTINEL_BR_BREAK || (c) == '\n')
+// TextField.styleSheet CSS is applied at parse time so the TFRunTable (and
+// therefore getTextFormat) sees class/tag selector formats. Set by the
+// html=true htmlText setter for the duration of one tf_parse_html call.
+static ASObject* g_tf_parse_css_styles = NULL;
+static void tf_css_apply(TFRun* f, const char* sel, u32 sel_len) {
+	ASObject* so = g_tf_parse_css_styles;
+	if (so == NULL || sel_len == 0) return;
+	for (u32 pi = 0; pi < so->num_used; pi++) {
+		ASProperty* p = &so->properties[pi];
+		if (p->name_length != sel_len || strncasecmp(p->name, sel, sel_len) != 0) continue;
+		if (p->value.type != ACTION_STACK_VALUE_OBJECT || p->value.data.numeric_value == 0) return;
+		ASObject* fmt = (ASObject*)p->value.data.numeric_value;
+		ActionVar* v = getProperty(fmt, "color", 5);
+		if (v != NULL && v->type == ACTION_STACK_VALUE_F64) {
+			double d; memcpy(&d, &v->data.numeric_value, sizeof(double));
+			f->color = (u32)d & 0x00FFFFFF;
+		}
+		v = getProperty(fmt, "size", 4);
+		if (v != NULL && v->type == ACTION_STACK_VALUE_F64) {
+			double d; memcpy(&d, &v->data.numeric_value, sizeof(double));
+			if (d > 0) f->font_height = (s16)(d * 20.0);
+		}
+		v = getProperty(fmt, "bold", 4);
+		if (v != NULL && v->type == ACTION_STACK_VALUE_BOOLEAN) f->bold = v->data.numeric_value ? 1 : 0;
+		v = getProperty(fmt, "italic", 6);
+		if (v != NULL && v->type == ACTION_STACK_VALUE_BOOLEAN) f->italic = v->data.numeric_value ? 1 : 0;
+		v = getProperty(fmt, "underline", 9);
+		if (v != NULL && v->type == ACTION_STACK_VALUE_BOOLEAN) f->underline = v->data.numeric_value ? 1 : 0;
+		return;
+	}
+}
+static int tf_get_attr(const char* tag_content, u32 tag_len, const char* attr_name, char* val_buf, u32 val_buf_size);
+// Ruffle core/src/html/text_format.rs: <p>/<a>/<li>: tag selector then ".class";
+// <span>: ".class" only. The class value is taken verbatim (last duplicate wins).
+static void tf_css_apply_tag(TFRun* f, const char* tname, u32 tname_len, const char* tag, int with_tag) {
+	if (g_tf_parse_css_styles == NULL) return;
+	if (with_tag) tf_css_apply(f, tag, (u32)strlen(tag));
+	char cv[120];
+	if (tf_get_attr(tname, tname_len, "class", cv + 1, sizeof(cv) - 1) && cv[1] != '\0') {
+		cv[0] = '.';
+		tf_css_apply(f, cv, (u32)strlen(cv));
+	}
+}
+
 // condense_white: 1 = condenseWhite mode, 0 = normal
 // swf_version: affects whitespace handling
 // Returns 1 on success.
@@ -27171,6 +27686,7 @@ static int tf_parse_html(TFRunTable* table, const char* html, u32 html_len,
 	#define TF_TAG_TF    6
 	#define TF_TAG_P     7
 	#define TF_TAG_LI    8
+	#define TF_TAG_SPAN  9
 	int tag_type_stack[TF_PARSE_STACK_MAX];
 	u32 tag_text_len_stack[TF_PARSE_STACK_MAX]; // text_len when tag was opened
 	u8 tag_had_ws_stripped[TF_PARSE_STACK_MAX]; // 1 if whitespace was stripped inside this tag
@@ -27373,6 +27889,7 @@ static int tf_parse_html(TFRunTable* table, const char* html, u32 html_len,
 						else if (strcasecmp(av, "center") == 0) fmt_stack[fmt_sp].align = 2;
 						else if (strcasecmp(av, "justify") == 0) fmt_stack[fmt_sp].align = 3;
 					}
+					tf_css_apply_tag(&fmt_stack[fmt_sp], tname, tname_len, "p", 1);
 					in_paragraph = 1;
 					cur_para_type = 0;
 				} else {
@@ -27616,16 +28133,25 @@ static int tf_parse_html(TFRunTable* table, const char* html, u32 html_len,
 					strncpy(fmt_stack[fmt_sp].href_target, av, 63);
 					fmt_stack[fmt_sp].href_target[63] = '\0';
 				}
+				tf_css_apply_tag(&fmt_stack[fmt_sp], tname, tname_len, "a", 1);
 			} else if (is_close && tf_tag_is(tname, tname_len, "a")) {
 				FLUSH_RUN();
 				if (tag_sp > 0 && tag_type_stack[tag_sp - 1] == TF_TAG_A) { tag_sp--; if (fmt_sp > 0) fmt_sp--; }
+			} else if (g_tf_parse_css_styles != NULL && !is_close && tf_tag_is(tname, tname_len, "span")) {
+				FLUSH_RUN();
+				if (fmt_sp < TF_PARSE_STACK_MAX - 1) { fmt_sp++; fmt_stack[fmt_sp] = fmt_stack[fmt_sp - 1]; }
+				if (tag_sp < TF_PARSE_STACK_MAX - 1) { tag_text_len_stack[tag_sp] = table->text_len; tag_had_ws_stripped[tag_sp] = 0; tag_type_stack[tag_sp++] = TF_TAG_SPAN; }
+				tf_css_apply_tag(&fmt_stack[fmt_sp], tname, tname_len, "span", 0);
+			} else if (g_tf_parse_css_styles != NULL && is_close && tf_tag_is(tname, tname_len, "span")) {
+				FLUSH_RUN();
+				if (tag_sp > 0 && tag_type_stack[tag_sp - 1] == TF_TAG_SPAN) { tag_sp--; if (fmt_sp > 0) fmt_sp--; }
 			} else if (!is_close && tf_tag_is(tname, tname_len, "textformat")) {
 				FLUSH_RUN();
 				if (fmt_sp < TF_PARSE_STACK_MAX - 1) { fmt_sp++; fmt_stack[fmt_sp] = fmt_stack[fmt_sp - 1]; }
 				if (tag_sp < TF_PARSE_STACK_MAX - 1) { tag_text_len_stack[tag_sp] = table->text_len; tag_had_ws_stripped[tag_sp] = 0; tag_type_stack[tag_sp++] = TF_TAG_TF; }
 				char av[64];
 				if (tf_get_attr(tname, tname_len, "leading", av, sizeof(av)))
-					fmt_stack[fmt_sp].leading = (s16)atoi(av);
+					tf_set_run_leading_px(&fmt_stack[fmt_sp], (s16)atoi(av));
 				if (tf_get_attr(tname, tname_len, "leftmargin", av, sizeof(av)))
 					fmt_stack[fmt_sp].left_margin = (s16)atoi(av);
 				if (tf_get_attr(tname, tname_len, "rightmargin", av, sizeof(av)))
@@ -29012,6 +29538,22 @@ void actionSetTextFieldDepthWindow(int mode, int swf_depth, int swf_max_depth)
 }
 
 // 1 = this field lies outside the active window and must be skipped.
+// A text field under a _visible=false ancestor is not drawn (Flash/Ruffle:
+// invisible display objects skip their whole subtree). The field passes used to
+// test only the field's own `visible`, so a hidden attachMovie'd holder still
+// painted its fields' backgrounds and glyphs — N's root-attached
+// inputBox/inputBox2 (`_visible = false` right after the attach) showed as two
+// white "level data"/"demo data" panels over the menu once browser-WASM stopped
+// dropping root attaches (s24).
+static int tf_ancestor_hidden(MovieClip* mc)
+{
+	extern MovieClip root_movieclip;
+	int guard = 0;
+	for (MovieClip* p = mc->parent; p != NULL && p != &root_movieclip && guard < 256; p = p->parent, guard++)
+		if (!p->visible) return 1;
+	return 0;
+}
+
 static int tf_window_skip(MovieClip* mc)
 {
 	if (g_tf_window_mode == TF_WINDOW_ALL) return 0;
@@ -29074,6 +29616,7 @@ int actionIterateTextFields(TextFieldRenderCallback cb, void* user_data)
 		if (tf_window_skip(mc)) continue;
 		if (mc->dynamic_props == NULL) continue;
 		if (!mc->visible) continue;
+		if (tf_ancestor_hidden(mc)) continue;
 		// A live setMask masker is never painted as ordinary content — it only
 		// contributes to its maskee's stencil (mask defect B).
 		if (actionAvm1IsLiveMasker(mc)) continue;
@@ -29237,6 +29780,7 @@ static u32 tf_styled_runs_from_html(SWFAppContext* app_context, MovieClip* mc,
 			out_runs[run_count].font_height = stack[sp].font_height; \
 			out_runs[run_count].align = stack[sp].align; \
 			out_runs[run_count].bullet = stack[sp].bullet; \
+			out_runs[run_count].font_id = 0; \
 			run_count++; \
 		} \
 		cur_run_start = out_pos; \
@@ -29497,6 +30041,7 @@ int actionIterateTextFieldGlyphs(TextFieldGlyphCallback cb, void* user_data)
 		if (tf_window_skip(mc)) continue;
 		if (mc->dynamic_props == NULL) continue;
 		if (!mc->visible) continue;
+		if (tf_ancestor_hidden(mc)) continue;
 
 		ASObject* props = (ASObject*)mc->dynamic_props;
 
@@ -29619,6 +30164,18 @@ int actionIterateTextFieldGlyphs(TextFieldGlyphCallback cb, void* user_data)
 				// its top line right after the field acquired an MC wrapper.
 				_tfg_runs[ri].align = r->align;
 				_tfg_runs[ri].bullet = 0;
+				_tfg_runs[ri].font_id = 0;
+				// s24 w2-text-pitch: a run whose <b>/<i>/<font face>
+				// names a DIFFERENT embedded face draws with that face (Ruffle
+				// html/layout.rs resolve_font is per span). Embedded fields only.
+				if (mc->ng_textfield_idx >= 0
+				    && (ng_getTextFieldFlags(mc->ng_textfield_idx) & 0x0080)
+				    && r->font_name[0] != '\0') {
+					u16 _rf = 0;
+					if (ng_findEmbeddedFontId(r->font_name, r->bold, r->italic, &_rf)
+					    && _rf != font_id)
+						_tfg_runs[ri].font_id = _rf;
+				}
 			}
 			runs_out = _tfg_runs;
 			run_count_out = rc;
@@ -29642,6 +30199,7 @@ int actionIterateTextFieldGlyphs(TextFieldGlyphCallback cb, void* user_data)
 				_tfg_runs[0].font_height = font_height;
 				_tfg_runs[0].align = (u8)ng_getTextFieldAlign(mc->ng_textfield_idx);
 				_tfg_runs[0].bullet = 0;
+				_tfg_runs[0].font_id = 0;
 				runs_out = _tfg_runs;
 				run_count_out = 1;
 			} else {
@@ -29664,6 +30222,7 @@ int actionIterateTextFieldGlyphs(TextFieldGlyphCallback cb, void* user_data)
 					_tfg_runs[0].font_height = font_height;
 					_tfg_runs[0].align = (u8)ng_getTextFieldAlign(mc->ng_textfield_idx);
 					_tfg_runs[0].bullet = 0;
+					_tfg_runs[0].font_id = 0;
 					runs_out = _tfg_runs;
 					run_count_out = 1;
 				}
@@ -30075,6 +30634,7 @@ static void otf_emit_textfield(SWFAppContext* app_context, int tf_idx,
 					otf_html_runs[ri].font_height = (u16)r->font_height;
 					otf_html_runs[ri].align = r->align;
 					otf_html_runs[ri].bullet = 0;
+					otf_html_runs[ri].font_id = 0;
 				}
 				emit_runs = otf_html_runs;
 				emit_run_count = rc;
@@ -30102,6 +30662,7 @@ static void otf_emit_textfield(SWFAppContext* app_context, int tf_idx,
 		otf_html_runs[0].font_height = font_height;
 		otf_html_runs[0].align = (u8)ng_getTextFieldAlign(tf_idx);
 		otf_html_runs[0].bullet = 0;
+		otf_html_runs[0].font_id = 0;
 		emit_runs = otf_html_runs;
 		emit_run_count = 1;
 	}
@@ -31425,6 +31986,36 @@ static void drawingClear(MovieClip* mc)
 	mc->draw_has_bounds = 0;
 }
 
+// AVM1 runtime filters (avm1-runtime-filters): while tag.c draws a dynamic
+// filter root's subtree into its filter layer, the root's own `_alpha` and its
+// ancestors' are the GROUP alpha (Flash caches a filtered clip as one bitmap
+// and blits it with the clip's colour transform), so the per-leaf fold stops
+// at this clip. NULL outside that capture: every other draw is unchanged.
+static MovieClip* g_dyn_alpha_root = NULL;
+static int g_avm1_runtime_filter_mcs;
+static int avm1McHasRuntimeFilters(const MovieClip* mc);
+
+// s23 w2-dynclip-transform: product of the AS `_alpha` of `mc`'s dynamic
+// (no display-list entry) ancestors, stopping at _root or a placed clip.
+static float dynMcChainAlpha(const MovieClip* mc)
+{
+	float mul = 1.0f;
+	int guard = 0;
+	for (MovieClip* p = mc->parent; p != NULL && p != &root_movieclip && guard < 64;
+	     p = p->parent, guard++)
+	{
+		if (p->depth == INT_MIN || p->display_obj != NULL) break;
+		if (p == g_dyn_alpha_root) break;
+		if (p->as_set_flags & 32) {
+			float a = p->alpha / 100.0f;
+			if (a < 0.0f) a = 0.0f;
+			if (a > 1.0f) a = 1.0f;
+			mul *= a;
+		}
+	}
+	return mul;
+}
+
 // Iterator for rendering: calls cb for each filled/stroked path across all MCs.
 // Helper to fill DrawingRenderInfo array for an MC's drawing paths
 static int fillDrawingInfos(MovieClip* mc, DrawingRenderInfo* out, int max_out)
@@ -31440,11 +32031,15 @@ static int fillDrawingInfos(MovieClip* mc, DrawingRenderInfo* out, int max_out)
 	// MCs render with cxform_id 0, so this is the only channel the AS alpha
 	// can reach; gradient/bitmap drawing fills don't get the fold yet).
 	float as_alpha_mul = 1.0f;
-	if (mc->as_set_flags & 32) {
+	if ((mc->as_set_flags & 32) && mc != g_dyn_alpha_root) {
 		as_alpha_mul = mc->alpha / 100.0f;
 		if (as_alpha_mul < 0.0f) as_alpha_mul = 0.0f;
 		if (as_alpha_mul > 1.0f) as_alpha_mul = 1.0f;
 	}
+	// s23 w2-dynclip-transform: a dynamic child inherits its dynamic
+	// ancestors' AS `_alpha` (same chain tag.c's apply_dynamic_mc_transforms
+	// composes for the matrix; placed ancestors are out of this route).
+	if (mc->display_obj == NULL) as_alpha_mul *= dynMcChainAlpha(mc);
 	int count = 0;
 	for (u32 p = 0; p < ds->path_count && count < max_out; p++) {
 		DrawPath* path = &ds->paths[p];
@@ -31521,7 +32116,13 @@ static int fillDrawingInfos(MovieClip* mc, DrawingRenderInfo* out, int max_out)
 			GEN_EXTERN_TRANSFORM_DATA;
 			const float (*_comb)[16] = ng_combinedTransformData();
 			float a, b, c, d;
-			if (_comb != NULL) {
+			if (mc->dynamic_xform_slot != 0) {
+				// s23 w2-dynclip-transform: the per-tick dynamic slot is
+				// GPU-only; read the composed linear part tag.c stashed
+				// (includes any dynamic parent chain's scale).
+				a = mc->dyn_xform_lin[0]; b = mc->dyn_xform_lin[1];
+				c = mc->dyn_xform_lin[2]; d = mc->dyn_xform_lin[3];
+			} else if (_comb != NULL) {
 				size_t _rows = ng_combinedTransformRows();
 				const float* _row = ((size_t)info->transform_id < _rows)
 					? _comb[info->transform_id] : NULL;
@@ -31803,6 +32404,92 @@ void* actionAvm1MaskerForMC(const void* mc_ptr)
 	return masker;
 }
 
+// The OUTERMOST dynamic clip at or above `mc` (walking dynamic parents, stopping
+// at _root or a placed clip) whose runtime filter list is non-empty, or NULL.
+// A filter root nested inside another renders unfiltered inside the outer
+// capture, the same rule compose_children applies to nested PlaceObject3
+// filters (g_filter_capture_depth).
+static MovieClip* dynFilterRootOf(MovieClip* mc)
+{
+	MovieClip* fr = NULL;
+	int guard = 0;
+	for (MovieClip* p = mc; p != NULL && p != &root_movieclip && guard < 64;
+	     p = p->parent, guard++)
+	{
+		if (p->depth == INT_MIN || p->display_obj != NULL) break;
+		if (avm1McHasRuntimeFilters(p)) fr = p;
+	}
+	return fr;
+}
+
+// 1 when the filter root's Drawing-API subtree has any geometry. A root with
+// none (an empty dynamic clip, or a TIMELINE sprite whose runtime filters
+// already render through its display entry) gets no filter pass at all.
+static int dynSubtreeHasDrawings(MovieClip* root)
+{
+	for (int i = 0; i < child_mc_count; i++) {
+		MovieClip* mc = child_mc_cache[i];
+		if (mc == NULL || mc->depth == INT_MIN || !mc->visible) continue;
+		if (mc->is_mask || mc->mask_mc != NULL || mc->display_obj != NULL) continue;
+		DrawingState* ds = (DrawingState*) mc->drawing_state;
+		if (ds == NULL || (ds->path_count == 0 && ds->cmd_count == 0)) continue;
+		if (dynFilterRootOf(mc) == root) return 1;
+	}
+	return 0;
+}
+
+static DynamicFilterRootCallback g_dyn_filter_hook = NULL;
+static void* g_dyn_filter_hook_ud = NULL;
+
+void actionSetDynamicFilterRootHook(DynamicFilterRootCallback cb, void* user_data)
+{
+	g_dyn_filter_hook = cb;
+	g_dyn_filter_hook_ud = user_data;
+}
+
+int actionIterateDynamicSubtreeDrawings(void* root_mc, DrawingRenderCallback cb, void* user_data)
+{
+	MovieClip* root = (MovieClip*) root_mc;
+	if (root == NULL) return 0;
+	int count = 0;
+	MovieClip* saved = g_dyn_alpha_root;
+	g_dyn_alpha_root = root;
+	for (int i = 0; i < child_mc_count; i++) {
+		MovieClip* mc = child_mc_cache[i];
+		if (mc == NULL || mc->depth == INT_MIN) continue;
+		if (!mc->visible) continue;
+		if (mc->is_mask || mc->mask_mc != NULL) continue;
+		if (mc->display_obj != NULL) continue;
+		if (mc->drawing_state == NULL) continue;
+		if (dynFilterRootOf(mc) != root) continue;
+		DrawingRenderInfo infos[64];
+		int n = fillDrawingInfos(mc, infos, 64);
+		for (int j = 0; j < n; j++) {
+			cb(&infos[j], user_data);
+			count++;
+		}
+	}
+	g_dyn_alpha_root = saved;
+	return count;
+}
+
+float actionDynamicFilterGroupAlpha(void* root_mc)
+{
+	MovieClip* mc = (MovieClip*) root_mc;
+	if (mc == NULL) return 1.0f;
+	float a = 1.0f;
+	if (mc->as_set_flags & 32) {
+		a = mc->alpha / 100.0f;
+		if (a < 0.0f) a = 0.0f;
+		if (a > 1.0f) a = 1.0f;
+	}
+	MovieClip* saved = g_dyn_alpha_root;
+	g_dyn_alpha_root = NULL;
+	a *= dynMcChainAlpha(mc);
+	g_dyn_alpha_root = saved;
+	return a;
+}
+
 int actionIterateDrawings(DrawingRenderCallback cb, void* user_data)
 {
 	int count = 0;
@@ -31812,6 +32499,19 @@ int actionIterateDrawings(DrawingRenderCallback cb, void* user_data)
 		if (!mc->visible) continue;
 		if (mc->is_mask) continue;       // masks rendered via actionIterateMaskedDrawings
 		if (mc->mask_mc != NULL) continue; // masked MCs also via masked iterator
+		// AVM1 runtime filters on a dynamic subtree: the filter root renders
+		// its whole subtree through the hook (tag.c filtered layer), at the
+		// root's position in this walk; everything below it is skipped here.
+		if (g_dyn_filter_hook != NULL && g_avm1_runtime_filter_mcs > 0
+		    && mc->display_obj == NULL)
+		{
+			MovieClip* fr = dynFilterRootOf(mc);
+			if (fr != NULL) {
+				if (fr == mc && dynSubtreeHasDrawings(mc))
+					g_dyn_filter_hook(mc, mc->as_filters, g_dyn_filter_hook_ud);
+				continue;
+			}
+		}
 		// Skip clip_depth mask sprites (their drawings are rendered into stencil buffer by tag.c)
 		if (mc->display_obj != NULL) {
 			DisplayObject* dobj = (DisplayObject*)mc->display_obj;
@@ -31904,6 +32604,18 @@ static int mcGetOriginalBounds(MovieClip* mc, double* out_nat_w, double* out_nat
 		*out_nat_w = (double)mc->loaded_image_width;
 		*out_nat_h = (double)mc->loaded_image_height;
 		return 1;
+	}
+
+	// A timeline Video's bounds are its DefineVideoStream width x height,
+	// whatever the decoded frame size (Ruffle display_object/video.rs
+	// self_bounds; avm1/video_width_height: 160x120 for a 320x233 stream).
+	if (mcIsTimelineVideo(mc)) {
+		u16 vw = 0, vh = 0;
+		if (ng_getVideoDimensions(((DisplayObject*)mc->display_obj)->char_id, &vw, &vh)) {
+			*out_nat_w = (double)vw;
+			*out_nat_h = (double)vh;
+			return 1;
+		}
 	}
 
 	// For buttons, union the bounds of the currently-displayed children in the
@@ -39905,6 +40617,23 @@ ASObject* actionCreateXmlDocument(SWFAppContext* app_context, const char* utf8, 
 	return doc;
 }
 
+// AMF0 XML read (avm1_amf.c). Ruffle amf.rs `instantiate_amf0_xml` (f6dd758c2):
+// with the global `XML` binding gone, Flash hands back an object with NO
+// prototype (no toString, no constructor, no nodes). Otherwise the built-in
+// document (a monkeypatched XML constructor is not modelled).
+ASObject* avm1AmfCreateXmlForRead(SWFAppContext* app_context, const char* utf8, u32 len)
+{
+	if (global_object != NULL)
+	{
+		ASProperty* gp = findPropertyRaw(global_object, "XML", 3);
+		if (gp != NULL && gp->getter == NULL
+		    && gp->value.type != ACTION_STACK_VALUE_FUNCTION
+		    && gp->value.type != ACTION_STACK_VALUE_OBJECT)
+			return allocObject(app_context, 4);
+	}
+	return actionCreateXmlDocument(app_context, utf8, len);
+}
+
 // Stage.align normalization: filter to L/T/R/B chars (case-insensitive), uppercase, deduplicate, canonical order
 static void normalizeStageAlign(const char* input, u32 input_len, char* out, u32* out_len)
 {
@@ -40872,9 +41601,27 @@ static void initSharedObjectPrototype(SWFAppContext* app_context, ASFunction* ct
 	// Replace getLocal + flush/getSize/clear with the real, same-run-cached
 	// implementations (avm1_amf.c). Everything else stays a stub.
 	avm1AmfInitSharedObject(app_context, ctor);
+
+	// The instance methods are VERSION_6 (Ruffle shared_object.rs decls,
+	// Flash-recorded avm1/shared_object_members_swf5): undefined to SWF5
+	// content until ASSetPropFlags clears the 128 bit.
+	if (ctor->prototype_obj != NULL) {
+		static const char* const v6_names[] = {
+			"connect", "send", "flush", "close", "getSize", "setFps", "clear"
+		};
+		for (int i = 0; i < 7; i++) {
+			ASProperty* p = findPropertyRaw(ctor->prototype_obj, v6_names[i],
+			                                (u32) strlen(v6_names[i]));
+			if (p != NULL) p->flash_flags |= 0x0080;
+		}
+	}
 }
 
 // Video.prototype: 2 methods
+static void addNativeMethodToProto(SWFAppContext* app_context, ASObject* proto,
+                                   const char* name, u32 name_len, u8 flags,
+                                   Function2Ptr impl);
+static ActionVar videoAttachVideo(SWFAppContext* app_context, ActionVar* args, u32 arg_count, ActionVar* registers, void* this_obj);
 static void initVideoPrototype(SWFAppContext* app_context, ASFunction* ctor)
 {
 	if (ctor->prototype_obj != NULL) return;
@@ -40888,8 +41635,325 @@ static void initVideoPrototype(SWFAppContext* app_context, ASFunction* ctor)
 	// __proto__ → Object.prototype (enumerated before constructor in LIFO)
 	setObjectProto(app_context, ctor->prototype_obj);
 	const u8 mflags = PROPERTY_FLAG_WRITABLE; // DONT_ENUM + DONT_DELETE
-	addStubMethodToProto(app_context, ctor->prototype_obj, "attachVideo", 11, mflags);
+	addNativeMethodToProto(app_context, ctor->prototype_obj, "attachVideo", 11, mflags,
+	                       (Function2Ptr) videoAttachVideo);
 	addStubMethodToProto(app_context, ctor->prototype_obj, "clear", 5, mflags);
+}
+
+// ---------------------------------------------------------------------------
+// Video display objects: lazy width/height on the prototype (s23 w2-video-props)
+// ---------------------------------------------------------------------------
+//
+// Flash does not define `width`/`height` on Video.prototype up front. Creating
+// a Video DISPLAY OBJECT (a timeline-placed DefineVideoStream; `new Video()`
+// does not count) defines them on the prototype that Video currently has, at
+// most once per prototype object for the whole player: existing values are
+// overwritten, and once deleted they are never defined on that object again.
+// The new Video's __proto__ is that prototype (captured at creation, so a later
+// `Video.prototype = x` does not move it). The accessors are read-only and
+// return the size of the last decoded frame of the attached stream, 0 before
+// any frame is decoded; a non-Video receiver reads undefined.
+// Ruffle d900f711d / c8a03ccd3 (avm1/globals/video.rs); tests
+// avm1/video_width_height, avm1/video_prototype_lazy, gnash NetStream-SquareTest.
+
+
+#define MAX_VIDEO_INST_STATES 32
+typedef struct {
+	MovieClip* mc;
+	ASObject* ns;      // attached NetStream (attachVideo), NULL if none
+	int w, h;          // last decoded size (kept after close / detach)
+} VideoInstState;
+static VideoInstState g_video_inst_states[MAX_VIDEO_INST_STATES];
+
+static ASFunction g_video_width_getter, g_video_height_getter, g_video_size_setter;
+
+static VideoInstState* videoInstState(MovieClip* mc, int create)
+{
+	if (mc == NULL) return NULL;
+	VideoInstState* free_slot = NULL;
+	for (int i = 0; i < MAX_VIDEO_INST_STATES; i++)
+	{
+		if (g_video_inst_states[i].mc == mc) return &g_video_inst_states[i];
+		if (free_slot == NULL && g_video_inst_states[i].mc == NULL) free_slot = &g_video_inst_states[i];
+	}
+	if (!create) return NULL;
+	if (free_slot == NULL) free_slot = &g_video_inst_states[0]; // evict oldest-index
+	memset(free_slot, 0, sizeof(*free_slot));
+	free_slot->mc = mc;
+	return free_slot;
+}
+
+// The Video clip a native Video method / accessor was invoked on. Depending on
+// the dispatcher the ABI `this` is the clip, its dynamic_props bag, or NULL with
+// the clip on g_this_stack.
+static MovieClip* videoReceiverMc(void* this_obj)
+{
+	extern MovieClip* child_mc_cache[];
+	extern int child_mc_count;
+	MovieClip* mc = NULL;
+	if (this_obj != NULL)
+	{
+		for (int i = 0; i < child_mc_count; i++)
+			if (child_mc_cache[i] == (MovieClip*) this_obj) { mc = child_mc_cache[i]; break; }
+		if (mc == NULL) mc = ng_mc_for_dynamic_props(this_obj);
+		if (mc == NULL) return NULL; // a plain object receiver
+	}
+	else
+	{
+		// MOVIECLIP receiver with a NULL ABI this (INV_MC_THIS_NULL_PTR): the
+		// accessor path also pushes it on g_this_stack; the method path only
+		// publishes it as g_event_this_mc (INV_EVENT_THIS_MC).
+		extern MovieClip* g_event_this_mc;
+		if (g_this_depth > 0 && g_this_stack[g_this_depth - 1].type == ACTION_STACK_VALUE_MOVIECLIP)
+			mc = (MovieClip*)(uintptr_t) g_this_stack[g_this_depth - 1].data.numeric_value;
+		if (!mcIsTimelineVideo(mc)) mc = g_event_this_mc;
+	}
+	return mcIsTimelineVideo(mc) ? mc : NULL;
+}
+
+// Decoded size without a decoder: the no-graphics build links no libavcodec,
+// so a Sorenson H.263 stream never decodes there and Video.width/height would
+// differ by build mode. The Sorenson picture header carries the exact size the
+// decoder produces (FLV spec "H.263VIDEOPACKET": PictureStartCode UB[17],
+// Version UB[5], TemporalReference UB[8], PictureSize UB[3], then an 8- or
+// 16-bit custom width/height or a fixed size). Used only when play() decoded
+// no frame; a real decode always wins.
+#define MAX_VIDEO_PROBES 8
+static struct { ASObject* ns; int w, h; } g_video_probes[MAX_VIDEO_PROBES];
+
+static u32 videoBits(const unsigned char* d, int len, int* bitpos, int n)
+{
+	u32 v = 0;
+	for (int i = 0; i < n; i++, (*bitpos)++)
+	{
+		int byte = *bitpos >> 3;
+		int bit = (byte < len) ? (d[byte] >> (7 - (*bitpos & 7))) & 1 : 0;
+		v = (v << 1) | (u32) bit;
+	}
+	return v;
+}
+
+static int videoSorensonSize(const unsigned char* d, int len, int* w, int* h)
+{
+	int bp = 0;
+	if (len < 6 || videoBits(d, len, &bp, 17) != 1) return 0;
+	(void) videoBits(d, len, &bp, 5 + 8);
+	switch (videoBits(d, len, &bp, 3))
+	{
+		case 0: *w = (int) videoBits(d, len, &bp, 8); *h = (int) videoBits(d, len, &bp, 8); break;
+		case 1: *w = (int) videoBits(d, len, &bp, 16); *h = (int) videoBits(d, len, &bp, 16); break;
+		case 2: *w = 352; *h = 288; break;
+		case 3: *w = 176; *h = 144; break;
+		case 4: *w = 128; *h = 96; break;
+		case 5: *w = 320; *h = 240; break;
+		case 6: *w = 160; *h = 120; break;
+		default: return 0;
+	}
+	return *w > 0 && *h > 0;
+}
+
+static void videoProbeStreamSize(ASObject* ns, const unsigned char* data, int len)
+{
+	if (ns == NULL || data == NULL || len < 13 || data[0] != 'F' || data[1] != 'L' || data[2] != 'V') return;
+	int w = 0, h = 0, offset = 9 + 4;
+	while (offset + 11 < len)
+	{
+		int tag_type = data[offset];
+		int tag_size = (data[offset+1] << 16) | (data[offset+2] << 8) | data[offset+3];
+		int start = offset + 11;
+		if (start + tag_size > len) break;
+		if (tag_type == 9 && tag_size > 1)
+		{
+			int codec_id = data[start] & 0xF, frame_type = (data[start] >> 4) & 0xF;
+			if (codec_id == 2 && frame_type == 1 &&
+			    videoSorensonSize(data + start + 1, tag_size - 1, &w, &h))
+				break;
+			if (frame_type == 1) return; // first keyframe is another codec: no probe
+		}
+		offset = start + tag_size + 4;
+	}
+	if (w <= 0 || h <= 0) return;
+	int slot = 0;
+	for (int i = 0; i < MAX_VIDEO_PROBES; i++)
+	{
+		if (g_video_probes[i].ns == ns) { slot = i; break; }
+		if (g_video_probes[i].ns == NULL) { slot = i; break; }
+	}
+	g_video_probes[slot].ns = ns;
+	g_video_probes[slot].w = w;
+	g_video_probes[slot].h = h;
+}
+
+// Refresh the cached decoded size from the attached stream. A frame decoded by
+// play() only becomes visible once the stream has started (next tick), as in
+// Flash, where nothing is decoded before the first frame advance.
+static void videoRefreshSize(VideoInstState* st)
+{
+	if (st == NULL || st->ns == NULL) return;
+	for (int i = 0; i < MAX_ACTIVE_NETSTREAMS; i++)
+		if (g_active_netstreams[i].active && g_active_netstreams[i].ns_obj == st->ns &&
+		    g_active_netstreams[i].pending_start)
+			return;
+	for (int i = 0; i < MAX_VIDEO_FRAMES; i++)
+	{
+		if (g_video_frames[i].active && g_video_frames[i].ns_obj == st->ns &&
+		    g_video_frames[i].width > 0 && g_video_frames[i].height > 0)
+		{
+			st->w = g_video_frames[i].width;
+			st->h = g_video_frames[i].height;
+			return;
+		}
+	}
+	for (int i = 0; i < MAX_VIDEO_PROBES; i++)
+	{
+		if (g_video_probes[i].ns == st->ns)
+		{
+			st->w = g_video_probes[i].w;
+			st->h = g_video_probes[i].h;
+			return;
+		}
+	}
+}
+
+static ActionVar videoSizeGet(void* this_obj, int want_height)
+{
+	MovieClip* mc = videoReceiverMc(this_obj);
+	if (mc == NULL) return as_undef();
+	VideoInstState* st = videoInstState(mc, 0);
+	videoRefreshSize(st);
+	double v = (st == NULL) ? 0.0 : (double)(want_height ? st->h : st->w);
+	ActionVar r = as_undef();
+	r.type = ACTION_STACK_VALUE_F64;
+	VAL(double, &r.data.numeric_value) = v;
+	return r;
+}
+
+static ActionVar videoWidthGetter(SWFAppContext* app_context, ActionVar* args, u32 arg_count, ActionVar* registers, void* this_obj)
+{
+	(void)app_context; (void)args; (void)arg_count; (void)registers;
+	return videoSizeGet(this_obj, 0);
+}
+
+static ActionVar videoHeightGetter(SWFAppContext* app_context, ActionVar* args, u32 arg_count, ActionVar* registers, void* this_obj)
+{
+	(void)app_context; (void)args; (void)arg_count; (void)registers;
+	return videoSizeGet(this_obj, 1);
+}
+
+// Video.prototype.attachVideo(source): remember the stream so width/height can
+// report its decoded size. As in Ruffle (video.rs attach_video), a source that
+// is not an object leaves the current attachment alone (attachVideo(null) does
+// not detach), and the last decoded size is always kept.
+static ActionVar videoAttachVideo(SWFAppContext* app_context, ActionVar* args, u32 arg_count, ActionVar* registers, void* this_obj)
+{
+	(void)app_context; (void)registers;
+	MovieClip* mc = videoReceiverMc(this_obj);
+	if (mc != NULL && arg_count > 0 && args[0].type == ACTION_STACK_VALUE_OBJECT)
+	{
+		VideoInstState* st = videoInstState(mc, 1);
+		videoRefreshSize(st);
+		st->ns = (ASObject*)(uintptr_t) args[0].data.numeric_value;
+	}
+	return as_undef();
+}
+
+static void videoDefineLazyProps(SWFAppContext* app_context, ASObject* proto)
+{
+	if (!lazyProtoMarkInitialized(proto)) return;
+	if (g_video_width_getter.advanced_func == NULL)
+	{
+		g_video_width_getter.function_type = 2;
+		g_video_width_getter.advanced_func = (Function2Ptr) videoWidthGetter;
+		g_video_height_getter.function_type = 2;
+		g_video_height_getter.advanced_func = (Function2Ptr) videoHeightGetter;
+		g_video_size_setter.function_type = 2;
+		g_video_size_setter.advanced_func = (Function2Ptr) geomNoopSetter;
+	}
+	setAddPropertyWithFlags(app_context, proto, "width", 5, &g_video_width_getter,
+	                        &g_video_size_setter, PROPERTY_FLAGS_DEFAULT);
+	setAddPropertyWithFlags(app_context, proto, "height", 6, &g_video_height_getter,
+	                        &g_video_size_setter, PROPERTY_FLAGS_DEFAULT);
+	// Ruffle declares both VERSION_6: hidden from SWF5 code (hasOwnProperty
+	// still sees them), the same flash_flags mask AsBroadcaster.initialize uses.
+	static const char* const names[2] = { "width", "height" };
+	for (int i = 0; i < 2; i++)
+	{
+		ASProperty* p = findPropertyRaw(proto, names[i], (u32) strlen(names[i]));
+		if (p != NULL) p->flash_flags = 0x0080;
+	}
+}
+
+// Called from ng_on_place_object2 (tag_stubs.c, both build modes) for every
+// placement callback of a video character — fresh placements and in-place
+// modifies alike. A named Video gets its wrapper eagerly; a wrapper that has
+// already captured its prototype is a live Video being moved, not a new one.
+static void ensureGlobalInit(SWFAppContext* app_context);
+void actionOnVideoPlaced(SWFAppContext* app_context, const char* instance_name, DisplayObject* dobj)
+{
+	extern MovieClip root_movieclip;
+	ensureGlobalInit(app_context); // a Video can be placed before any script ran
+	MovieClip* mc = NULL;
+	if (instance_name != NULL)
+	{
+		MovieClip* parent = g_current_context ? g_current_context : &root_movieclip;
+		mc = findOrCreateMovieClip(app_context, instance_name, parent);
+		if (mc != NULL && mc->display_obj == NULL)
+			mc->display_obj = (void*) dobj;
+		if (mc != NULL && mc->dynamic_props != NULL)
+		{
+			ActionVar* p = getProperty((ASObject*) mc->dynamic_props, "__proto__", 9);
+			if (p != NULL && p->type == ACTION_STACK_VALUE_OBJECT) return;
+		}
+	}
+	// The prototype this movie's `_global.Video` has now (SWF6 and SWF7+ have
+	// separate globals and Video classes); read through GetMember so a
+	// constructor copy's lazily-created prototype is materialized.
+	ASObject* proto = NULL;
+	{
+		ASObject* ag = getActiveGlobal();
+		ActionVar* vv = (ag != NULL) ? getProperty(ag, "Video", 5) : NULL;
+		if (vv != NULL && vv->type == ACTION_STACK_VALUE_FUNCTION)
+		{
+			ActionVar fv = *vv;
+			ActionVar pv = as_get(app_context, &fv, "prototype");
+			if (pv.type == ACTION_STACK_VALUE_OBJECT)
+				proto = (ASObject*)(uintptr_t) pv.data.numeric_value;
+			else if (pv.type == ACTION_STACK_VALUE_ARRAY)
+			{
+				// an Array prototype gets the lazy props
+				// in its non-index bag; the instance __proto__ keeps ARRAY type.
+				ASArray* arr = (ASArray*)(uintptr_t) pv.data.numeric_value;
+				if (arr->props == NULL) { arr->props = allocObject(app_context, 4); retainObject(arr->props); }
+				videoDefineLazyProps(app_context, arr->props);
+				if (mc != NULL && mcIsTimelineVideo(mc))
+				{
+					if (mc->dynamic_props == NULL)
+						mc->dynamic_props = (void*) allocDynamicProps(app_context, 8);
+					setPropertyWithFlags(app_context, (ASObject*) mc->dynamic_props, "__proto__", 9, &pv,
+					                     PROPERTY_FLAGS_DONTENUM);
+					VideoInstState* st = videoInstState(mc, 1);
+					memset(st, 0, sizeof(*st));
+					st->mc = mc;
+				}
+				return;
+			}
+		}
+	}
+	if (proto == NULL) return;
+	videoDefineLazyProps(app_context, proto);
+	if (mc != NULL && mcIsTimelineVideo(mc))
+	{
+		if (mc->dynamic_props == NULL)
+			mc->dynamic_props = (void*) allocDynamicProps(app_context, 8);
+		ActionVar pv = {0};
+		pv.type = ACTION_STACK_VALUE_OBJECT;
+		pv.data.numeric_value = (u64)(uintptr_t) proto;
+		setPropertyWithFlags(app_context, (ASObject*) mc->dynamic_props, "__proto__", 9, &pv,
+		                     PROPERTY_FLAGS_DONTENUM);
+		VideoInstState* st = videoInstState(mc, 1);
+		memset(st, 0, sizeof(*st));
+		st->mc = mc;
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -41800,6 +42864,21 @@ static void filerefInstallBroadcaster(SWFAppContext* app_context, ASObject* prot
 	setPropertyWithFlags(app_context, proto, "_listeners", 10, &lv, f);
 }
 
+// Every FileReference(List) instance owns its `_listeners` Array: the
+// AsBroadcaster trio lives on the prototype, but Flash's constructors define a
+// fresh, plain (enumerable, deletable) `_listeners` on each instance, so
+// listeners never leak between instances (Ruffle 2036a2eb2,
+// avm1/file_reference_listeners_per_instance).
+static void filerefDefineOwnListeners(SWFAppContext* app_context, ASObject* obj)
+{
+	if (obj == NULL) return;
+	ASArray* listeners = allocArray(app_context, 4);
+	ActionVar lv = {0};
+	lv.type = ACTION_STACK_VALUE_ARRAY;
+	lv.data.numeric_value = (u64) listeners;
+	setPropertyWithFlags(app_context, obj, "_listeners", 10, &lv, PROPERTY_FLAGS_DEFAULT);
+}
+
 // ContextMenu.prototype: copy + hideBuiltInItems
 static ASFunction g_cm_copy_func;
 static ASFunction g_cm_hideBuiltIn_func;
@@ -42109,6 +43188,8 @@ static ActionVar builtin_loadvars_getBytesTotal(SWFAppContext* app_context, Acti
 // (number, string, null, undefined).
 // Our offline implementation never fires onLoad because the "network" never
 // completes.
+static ActionVar builtin_loadvars_load(SWFAppContext* app_context, ActionVar* args, u32 arg_count,
+	ActionVar* registers, void* this_obj);
 static ActionVar builtin_loadvars_sendAndLoad(SWFAppContext* app_context, ActionVar* args, u32 arg_count,
 	ActionVar* registers, void* this_obj)
 {
@@ -42136,6 +43217,14 @@ static ActionVar builtin_loadvars_sendAndLoad(SWFAppContext* app_context, Action
 	VAL(double, &bv.data.numeric_value) = 0.0;
 	setPropertyWithFlags(app_context, target, "_bytesLoaded", 12, &bv, PROPERTY_FLAGS_DONTENUM);
 	setPropertyWithFlags(app_context, target, "_bytesTotal", 11, &bv, PROPERTY_FLAGS_DONTENUM);
+	// The response lands in the TARGET exactly like `target.load(url)`: the
+	// fixture's file is the reply (Ruffle loads the URL into the target;
+	// load_vars expects the target's onLoad). XML targets keep the no-op.
+	if (args[0].type == ACTION_STACK_VALUE_STRING && target->native_type != NATIVE_XML)
+	{
+		ActionVar la[1]; la[0] = args[0];
+		(void) builtin_loadvars_load(app_context, la, 1, NULL, target);
+	}
 	ret.data.numeric_value = 1;
 	return ret;
 }
@@ -42149,6 +43238,7 @@ typedef struct PendingLoadVarsLoad {
 	u32 content_u16_len;    // length in u16 code units
 	int content_bytes;      // original UTF-8 byte count (for _bytesLoaded/_bytesTotal)
 	int success;            // 0 = failure (file missing), 1 = success
+	int is_stylesheet;      // StyleSheet.load: parse() + onLoad(result), no onData
 } PendingLoadVarsLoad;
 static PendingLoadVarsLoad g_pending_lv_loads[MAX_PENDING_LV_LOADS];
 static int g_pending_lv_load_count = 0;
@@ -42160,16 +43250,17 @@ int actionHasPendingLoadVarsLoads(void) { return g_pending_lv_load_count > 0; }
 // recompiler-emitted `arguments`-object setup works inside the callback body.
 // Handles both DefineFunction (type 1, pops args off stack) and
 // DefineFunction2 (type 2, reads args from args[] param).
-static void fireLoadVarsCallback(SWFAppContext* app_context, ASObject* obj,
+static ActionVar fireLoadVarsCallback(SWFAppContext* app_context, ASObject* obj,
 	const char* name, u32 name_len, ActionVar* cb_args, u32 cb_arg_count)
 {
+	ActionVar cb_ret = {0}; cb_ret.type = ACTION_STACK_VALUE_UNDEFINED;
 	ActionVar* handler = getPropertyWithPrototype(obj, name, name_len);
-	if (handler == NULL || handler->type != ACTION_STACK_VALUE_FUNCTION) return;
+	if (handler == NULL || handler->type != ACTION_STACK_VALUE_FUNCTION) return cb_ret;
 	ASFunction* func = (ASFunction*)(uintptr_t) handler->data.numeric_value;
-	if (func == NULL) return;
+	if (func == NULL) return cb_ret;
 
 	g_special_depth++;
-	if (g_special_depth >= MAX_SPECIAL_DEPTH) { g_special_depth--; return; }
+	if (g_special_depth >= MAX_SPECIAL_DEPTH) { g_special_depth--; return cb_ret; }
 
 	// Migrated to the unified invokeFunctionValue core (Function-Dispatch
 	// Consolidation, Stage 4). Behavior-preserving: the old ritual pushed the
@@ -42217,11 +43308,12 @@ static void fireLoadVarsCallback(SWFAppContext* app_context, ASObject* obj,
 	if (g_swf_version >= 6 && func->base_clip != NULL)
 		g_current_context = actionClosureBaseClip(app_context, (MovieClip*)func->base_clip, NULL);
 	g_call_depth++;
-	(void) invokeFunctionValue(app_context, func, &this_var, cb_args, cb_arg_count, &opts);
+	cb_ret = invokeFunctionValue(app_context, func, &this_var, cb_args, cb_arg_count, &opts);
 	g_call_depth--;
 	g_current_context = _flv_saved_base;
 
 	g_special_depth--;
+	return cb_ret;
 }
 
 // Called from swf_core.c frame loop. Fires onData on each pending LoadVars
@@ -42253,6 +43345,22 @@ void processLoadVarsLoads(SWFAppContext* app_context)
 			PendingLoadVarsLoad* p = &local[i];
 			ASObject* lv = p->lv;
 			if (lv == NULL) continue;
+
+			if (p->is_stylesheet) {
+				ActionVar ok = {0}; ok.type = ACTION_STACK_VALUE_BOOLEAN;
+				if (p->success && p->content_u16 != NULL) {
+					ActionVar src = {0};
+					src.type = ACTION_STACK_VALUE_STRING;
+					src.str_size = p->content_u16_len;
+					src.data.numeric_value = (u64)(uintptr_t) p->content_u16;
+					ActionVar pr = fireLoadVarsCallback(app_context, lv, "parse", 5, &src, 1);
+					ok.data.numeric_value = (pr.type == ACTION_STACK_VALUE_BOOLEAN)
+						? (pr.data.numeric_value != 0) : 0;
+				}
+				fireLoadVarsCallback(app_context, lv, "onLoad", 6, &ok, 1);
+				releaseObject(app_context, lv);
+				continue;
+			}
 
 			// On success, update _bytesLoaded / _bytesTotal to the final
 			// content length before dispatching onData.
@@ -42332,6 +43440,8 @@ static ActionVar builtin_loadvars_load(SWFAppContext* app_context, ActionVar* ar
 	if (url_utf8[0] == '\0') return ret;
 
 	// Initial state: _bytesLoaded = 0 (F64), _bytesTotal = undefined, loaded = false.
+	// (Not for StyleSheet.load: a StyleSheet carries no load-state properties.)
+	if (!g_lv_enqueue_ss) {
 	{
 		ActionVar bv = {0}; bv.type = ACTION_STACK_VALUE_F64;
 		VAL(double, &bv.data.numeric_value) = 0.0;
@@ -42345,6 +43455,7 @@ static ActionVar builtin_loadvars_load(SWFAppContext* app_context, ActionVar* ar
 		ActionVar lf = {0}; lf.type = ACTION_STACK_VALUE_BOOLEAN; lf.data.numeric_value = 0;
 		setProperty(app_context, lv, "loaded", 6, &lf);
 	}
+	}
 
 	extern DataFileEntry* findDataFile(const char* name);
 	DataFileEntry* data = findDataFile(url_utf8);
@@ -42353,6 +43464,7 @@ static ActionVar builtin_loadvars_load(SWFAppContext* app_context, ActionVar* ar
 	if (g_pending_lv_load_count < MAX_PENDING_LV_LOADS) {
 		PendingLoadVarsLoad* p = &g_pending_lv_loads[g_pending_lv_load_count++];
 		p->lv = lv;
+		p->is_stylesheet = g_lv_enqueue_ss;
 		retainObject(lv);
 		if (data != NULL && data->content != NULL && data->content_length > 0) {
 			// Keep the raw byte count for _bytesLoaded/_bytesTotal (matches
@@ -43035,6 +44147,14 @@ static void initArrayProto(SWFAppContext* app_context, ASArray* arr) {
 	}
 }
 
+// AMF0 reader hook (avm1_amf.c): an ECMA array read off the wire gets the same
+// props/__proto__ link a script-built array has, so `instanceof Array` holds even
+// once named keys force a props sidecar (amf0_array_matrix, LC Mixed).
+void avm1AmfInitArrayProto(SWFAppContext* app_context, ASArray* arr)
+{
+	initArrayProto(app_context, arr);
+}
+
 // Filter clone method: shallow-copies all own properties to a new filter object
 static ASFunction g_filter_clone_funcs[10]; // one per filter type
 // Filter prototype lookup by type (1=blur, 2=dropshadow, 3=glow, 4=bevel,
@@ -43070,6 +44190,271 @@ static ActionVar filterClone(SWFAppContext* app_context, ActionVar* args, u32 ar
     r.type = ACTION_STACK_VALUE_OBJECT;
     r.data.numeric_value = (u64)clone;
     return r;
+}
+
+// ---------------------------------------------------------------------------
+// AVM1 runtime `filters` -> render chain (post-s23 avm1-runtime-filters)
+// ---------------------------------------------------------------------------
+// `mc.filters = [...]` used to be a reflection-only store: the renderer reads
+// filter_type / filter_chain on a display entry, which only the SWF-authored
+// tagSetFilter ever wrote, so every AS2 runtime glow / blur / drop shadow was a
+// silent no-op. Ruffle (core/src/avm1/globals/movie_clip.rs set_filters)
+// converts each element to a native swf::Filter AT ASSIGNMENT TIME
+// (bitmap_filter.rs avm1_to_filter; non-filter elements are skipped) and a
+// non-object value clears the list. This lowers the array into the same
+// FilterListEntry layout swf.cpp emits for PlaceObject3, so the existing
+// render_filtered_object path renders it:
+//   1 Blur, 2 DropShadow, 3 Glow, 4 Bevel   exact (renderer-native kinds);
+//   7 GradientGlow -> glow, 8 GradientBevel -> bevel   the recompiler's own
+//     scalar approximations (swf.cpp, PlaceObject3 cases 4 / 7);
+//   5 Convolution, 6 ColorMatrix, DisplacementMap   NOT rendered (PlaceObject3
+//     folds ColorMatrix into the cxform and approximates Convolution as a blur;
+//     neither has a runtime-filter consumer yet).
+// Flag layouts are the renderer's (render_filtered_object): glow / shadow
+// bit0 compositeSource, bit1 knockout, bit2 inner; bevel bit0 onTop,
+// bit1 compositeSource, bit2 knockout, bit3 inner. Angles are stored in
+// RADIANS (the SWF unit), colours as straight 0..1 doubles.
+static int avm1FilterTypeOf(ASObject* o)
+{
+	if (o == NULL || o->native_type != NATIVE_FILTER) return 0;
+	ActionVar* pv = getProperty(o, "__proto__", 9);
+	for (int guard = 0; pv != NULL && guard < 16; guard++)
+	{
+		if (pv->type != ACTION_STACK_VALUE_OBJECT) break;
+		ASObject* p = (ASObject*)(uintptr_t) pv->data.numeric_value;
+		if (p == NULL) break;
+		for (int t = 1; t <= 8; t++)
+			if (g_filter_protos_by_type[t] == p) return t;
+		pv = getProperty(p, "__proto__", 9);
+	}
+	return 0;
+}
+
+static double avm1FiltNum(ASObject* o, const char* name, double dflt)
+{
+	ActionVar* v = getProperty(o, name, (u32) strlen(name));
+	if (v == NULL) return dflt;
+	if (v->type == ACTION_STACK_VALUE_BOOLEAN) return v->data.numeric_value ? 1.0 : 0.0;
+	double d = varToDoubleSimple(v);
+	return isnan(d) ? dflt : d;
+}
+
+static double avm1FiltClamp(double d, double lo, double hi)
+{
+	return d < lo ? lo : (d > hi ? hi : d);
+}
+
+// 0xRRGGBB + alpha (0..1, quantised like Ruffle's `(a * 255.0) as u8`).
+static void avm1FiltColor(double rgb, double alpha, double* r, double* g,
+                          double* b, double* a)
+{
+	u32 c = (u32)(s64) rgb & 0xFFFFFFu;
+	*r = (double)((c >> 16) & 0xFF) / 255.0;
+	*g = (double)((c >> 8) & 0xFF) / 255.0;
+	*b = (double)(c & 0xFF) / 255.0;
+	*a = (double)((int)(avm1FiltClamp(alpha, 0.0, 1.0) * 255.0)) / 255.0;
+}
+
+static void avm1FiltCommon(ASObject* o, FilterListEntry* e, double dflt_blur)
+{
+	e->blur_x = avm1FiltClamp(avm1FiltNum(o, "blurX", dflt_blur), 0.0, 255.0);
+	e->blur_y = avm1FiltClamp(avm1FiltNum(o, "blurY", dflt_blur), 0.0, 255.0);
+	e->quality = (u8) avm1FiltClamp(avm1FiltNum(o, "quality", 1.0), 0.0, 15.0);
+}
+
+// Lower one AS filter object. Returns 1 when `e` holds a renderable entry.
+static int avm1LowerFilterObject(ASObject* o, FilterListEntry* e)
+{
+	int t = avm1FilterTypeOf(o);
+	memset(e, 0, sizeof(*e));
+	double pi = 3.14159265358979323846;
+	switch (t)
+	{
+		case 1: // BlurFilter
+			e->type = 1;
+			avm1FiltCommon(o, e, 4.0);
+			e->strength = 1.0;
+			return 1;
+		case 2: // DropShadowFilter
+		case 3: // GlowFilter
+		{
+			e->type = (u8) t;
+			avm1FiltCommon(o, e, t == 2 ? 4.0 : 6.0);
+			avm1FiltColor(avm1FiltNum(o, "color", t == 2 ? 0.0 : 16711680.0),
+			              avm1FiltNum(o, "alpha", 1.0),
+			              &e->color_r, &e->color_g, &e->color_b, &e->color_a);
+			e->strength = avm1FiltClamp(avm1FiltNum(o, "strength", t == 2 ? 1.0 : 2.0), 0.0, 255.0);
+			int inner = avm1FiltNum(o, "inner", 0.0) != 0.0;
+			int knockout = avm1FiltNum(o, "knockout", 0.0) != 0.0;
+			int composite = (t == 2) ? !(avm1FiltNum(o, "hideObject", 0.0) != 0.0) : 1;
+			e->flags = (u8)((inner << 2) | (knockout << 1) | composite);
+			if (t == 2)
+			{
+				e->distance = avm1FiltNum(o, "distance", 4.0);
+				e->angle = avm1FiltNum(o, "angle", 45.0) * pi / 180.0;
+			}
+			return 1;
+		}
+		case 4: // BevelFilter
+		case 8: // GradientBevelFilter -> bevel (recompiler approximation)
+		{
+			e->type = 4;
+			avm1FiltCommon(o, e, 4.0);
+			e->strength = avm1FiltClamp(avm1FiltNum(o, "strength", 1.0), 0.0, 255.0);
+			e->distance = avm1FiltNum(o, "distance", 4.0);
+			e->angle = avm1FiltNum(o, "angle", 45.0) * pi / 180.0;
+			if (t == 4)
+			{
+				avm1FiltColor(avm1FiltNum(o, "shadowColor", 0.0), avm1FiltNum(o, "shadowAlpha", 1.0),
+				              &e->color_r, &e->color_g, &e->color_b, &e->color_a);
+				avm1FiltColor(avm1FiltNum(o, "highlightColor", 16777215.0), avm1FiltNum(o, "highlightAlpha", 1.0),
+				              &e->highlight_r, &e->highlight_g, &e->highlight_b, &e->highlight_a);
+			}
+			else
+			{
+				// First colour = shadow, last = highlight (swf.cpp case 7).
+				ActionVar* cv = getProperty(o, "colors", 6);
+				ActionVar* av = getProperty(o, "alphas", 6);
+				ASArray* ca = (cv && cv->type == ACTION_STACK_VALUE_ARRAY) ? (ASArray*)(uintptr_t) cv->data.numeric_value : NULL;
+				ASArray* aa = (av && av->type == ACTION_STACK_VALUE_ARRAY) ? (ASArray*)(uintptr_t) av->data.numeric_value : NULL;
+				u32 n = (ca && aa) ? (ca->length < aa->length ? ca->length : aa->length) : 0;
+				e->color_a = 1.0; e->highlight_r = e->highlight_g = e->highlight_b = e->highlight_a = 1.0;
+				if (n >= 1)
+					avm1FiltColor(varToDoubleSimple(&ca->elements[0]), varToDoubleSimple(&aa->elements[0]),
+					              &e->color_r, &e->color_g, &e->color_b, &e->color_a);
+				if (n >= 2)
+					avm1FiltColor(varToDoubleSimple(&ca->elements[n - 1]), varToDoubleSimple(&aa->elements[n - 1]),
+					              &e->highlight_r, &e->highlight_g, &e->highlight_b, &e->highlight_a);
+			}
+			int inner = 0, on_top = 0;
+			ActionVar* tv = getProperty(o, "type", 4);
+			if (tv != NULL && tv->type == ACTION_STACK_VALUE_STRING)
+			{
+				char tbuf[16];
+				int tl = u16_to_utf8((const uint16_t*)(uintptr_t) tv->data.numeric_value,
+				                     tv->str_size, tbuf, sizeof(tbuf));
+				if (tl == 5 && memcmp(tbuf, "inner", 5) == 0) inner = 1;
+				else if (tl == 5 && memcmp(tbuf, "outer", 5) == 0) inner = 0;
+				else on_top = 1; // "full" (and Ruffle's anything-else rule)
+			}
+			int knockout = avm1FiltNum(o, "knockout", 0.0) != 0.0;
+			e->flags = (u8)((inner << 3) | (knockout << 2) | (1 << 1) | on_top);
+			return 1;
+		}
+		case 7: // GradientGlowFilter -> glow with the LAST colour (swf.cpp case 4)
+		{
+			e->type = 3;
+			avm1FiltCommon(o, e, 4.0);
+			e->strength = avm1FiltClamp(avm1FiltNum(o, "strength", 1.0), 0.0, 255.0);
+			ActionVar* cv = getProperty(o, "colors", 6);
+			ActionVar* av = getProperty(o, "alphas", 6);
+			ASArray* ca = (cv && cv->type == ACTION_STACK_VALUE_ARRAY) ? (ASArray*)(uintptr_t) cv->data.numeric_value : NULL;
+			ASArray* aa = (av && av->type == ACTION_STACK_VALUE_ARRAY) ? (ASArray*)(uintptr_t) av->data.numeric_value : NULL;
+			u32 n = (ca && aa) ? (ca->length < aa->length ? ca->length : aa->length) : 0;
+			if (n == 0) return 0;
+			avm1FiltColor(varToDoubleSimple(&ca->elements[n - 1]), varToDoubleSimple(&aa->elements[n - 1]),
+			              &e->color_r, &e->color_g, &e->color_b, &e->color_a);
+			ActionVar* tv = getProperty(o, "type", 4);
+			int inner = 0;
+			if (tv != NULL && tv->type == ACTION_STACK_VALUE_STRING)
+			{
+				char tbuf[16];
+				int tl = u16_to_utf8((const uint16_t*)(uintptr_t) tv->data.numeric_value,
+				                     tv->str_size, tbuf, sizeof(tbuf));
+				inner = (tl == 5 && memcmp(tbuf, "inner", 5) == 0);
+			}
+			int knockout = avm1FiltNum(o, "knockout", 0.0) != 0.0;
+			e->flags = (u8)((inner << 2) | (knockout << 1) | 1);
+			return 1;
+		}
+		default:
+			return 0;
+	}
+}
+
+// Number of live MovieClips (placed or dynamic) whose runtime filter list is
+// non-empty; lets the Drawing-API walk skip its filter-root checks entirely in
+// the (overwhelmingly common) movie that never assigns `filters`.
+static int g_avm1_runtime_filter_mcs = 0;
+
+static FilterListData* avm1McFilterList(MovieClip* mc)
+{
+	if (mc->as_filters == NULL)
+	{
+		mc->as_filters = calloc(1, sizeof(FilterListData));
+		if (mc->as_filters != NULL)
+			((FilterListData*) mc->as_filters)->depth = (size_t) -1;
+	}
+	return (FilterListData*) mc->as_filters;
+}
+
+static int avm1McHasRuntimeFilters(const MovieClip* mc)
+{
+	return mc != NULL && mc->as_filters != NULL
+	    && ((const FilterListData*) mc->as_filters)->count > 0;
+}
+
+// Mirror the MC's runtime list onto a display entry: the scalar filter_* set
+// from entry 0 (every lowered entry is a renderer-native kind 1-4, so
+// build_filter_chain's "first non-ColorMatrix entry" is entry 0) plus the
+// chain pointer, exactly the pair tagSetFilter + tagBeginFilterList write.
+// An empty list clears both (Ruffle set_filters replaces the whole list,
+// SWF-authored members included).
+static void avm1ApplyRuntimeFiltersToEntry(DisplayObject* d, const FilterListData* fl)
+{
+	if (d == NULL) return;
+	if (fl == NULL || fl->count == 0)
+	{
+		d->filter_type = 0;
+		d->filter_chain = NULL;
+		return;
+	}
+	const FilterListEntry* e = &fl->entries[0];
+	d->filter_type = e->type;
+	d->filter_blur_x = e->blur_x;
+	d->filter_blur_y = e->blur_y;
+	d->filter_quality = e->quality;
+	d->filter_flags = e->flags;
+	d->filter_color_r = e->color_r;
+	d->filter_color_g = e->color_g;
+	d->filter_color_b = e->color_b;
+	d->filter_color_a = e->color_a;
+	d->filter_strength = e->strength;
+	d->filter_angle = e->angle;
+	d->filter_distance = e->distance;
+	d->filter_highlight_r = e->highlight_r;
+	d->filter_highlight_g = e->highlight_g;
+	d->filter_highlight_b = e->highlight_b;
+	d->filter_highlight_a = e->highlight_a;
+	d->filter_chain = fl;
+}
+
+// `mc.filters = <array>`: re-lower the whole list at assignment time and
+// mirror it onto the clip's display entry when it has one. AS-created clips
+// (createEmptyMovieClip & co.) never name-resolve to a timeline entry: they
+// are rendered by tag.c's dynamic filter-root path instead.
+static void avm1SetRuntimeFilters(MovieClip* mc, ASArray* arr)
+{
+	if (mc == NULL) return;
+	FilterListData* fl = avm1McFilterList(mc);
+	if (fl == NULL) return;
+	int had = fl->count > 0;
+	fl->count = 0;
+	if (arr != NULL)
+	{
+		for (u32 i = 0; i < arr->length && fl->count < MAX_FILTER_LIST_SIZE; i++)
+		{
+			ActionVar* el = &arr->elements[i];
+			if (el->type != ACTION_STACK_VALUE_OBJECT || el->data.numeric_value == 0) continue;
+			if (avm1LowerFilterObject((ASObject*)(uintptr_t) el->data.numeric_value,
+			                          &fl->entries[fl->count]))
+				fl->count++;
+		}
+	}
+	g_avm1_runtime_filter_mcs += (fl->count > 0) - had;
+	DisplayObject* d = (DisplayObject*) mc->display_obj;
+	if (d == NULL && !mc->as_created) d = resolveMCDisplayEntry(mc);
+	if (d != NULL) avm1ApplyRuntimeFiltersToEntry(d, fl);
 }
 
 // Create prototype_obj for a stub constructor if missing.
@@ -45352,6 +46737,25 @@ static ASObject* getVersionedArrayProto(SWFAppContext* app_context)
 	}
 	initArrayPrototypeMethods(app_context);
 	return g_array_prototype;
+}
+
+// avm1_amf.c's array writer enumerates inherited keys through this: an
+// ASArray's own `__proto__` (an object, or an array's property bag), else the
+// version's Array.prototype.
+ASObject* actionArrayProtoForAmf(SWFAppContext* app_context, ASArray* arr)
+{
+	if (arr == NULL) return NULL;
+	ASProperty* pp = (arr->props != NULL) ? findPropertyRaw(arr->props, "__proto__", 9) : NULL;
+	if (pp != NULL) {
+		if (pp->value.type == ACTION_STACK_VALUE_OBJECT)
+			return (ASObject*)(uintptr_t) pp->value.data.numeric_value;
+		if (pp->value.type == ACTION_STACK_VALUE_ARRAY) {
+			ASArray* pa = (ASArray*)(uintptr_t) pp->value.data.numeric_value;
+			return (pa != NULL) ? pa->props : NULL;
+		}
+		return NULL;
+	}
+	return getVersionedArrayProto(app_context);
 }
 
 // Set to 1 only while the getVariable dotted-path fallback walks INTERMEDIATE
@@ -53487,7 +54891,7 @@ void actionSetMember(SWFAppContext* app_context)
 				errno = 0;
 				long long index_ll = strtoll(prop_name, &endptr, 10);
 				int strtoll_overflow = (errno == ERANGE);
-				int is_standard_index = (*endptr == '\0' && !strtoll_overflow && index_ll >= 0 && index_ll <= 2147483647LL);
+				int is_standard_index = (*endptr == '\0' && !strtoll_overflow && index_ll >= 0 && index_ll <= 2147483647LL && isCanonicalIndexStr(prop_name));
 
 				// Determine u32 index via ecmaToUint32 for extended indices
 				u32 idx_u32 = 0;
@@ -53509,12 +54913,21 @@ void actionSetMember(SWFAppContext* app_context)
 					// which Flash serializes with an ECMAArray length of 1.
 					// Integral spellings, including negative ones and digit runs
 					// far past 2^64, DO count (array_length).
-					int _idx_scannable = (prop_name_len > 0);
-					for (u32 _i = 0; _idx_scannable && _i < prop_name_len; _i++)
+					// Ruffle parse_array_index: leading ASCII whitespace is
+					// trimmed and an i32 sign ('+' or '-') is accepted, so
+					// " 3", "+5", "\t6" and "02" bump `length` even though the
+					// key itself stays a named (non-canonical) property
+					// (amf_array_indices). Trailing junk ("4 ") does not.
+					u32 _ws = 0;
+					while (_ws < prop_name_len && (prop_name[_ws] == ' ' || prop_name[_ws] == '\t' ||
+					       prop_name[_ws] == '\n' || prop_name[_ws] == '\r' || prop_name[_ws] == '\f'))
+						_ws++;
+					int _idx_scannable = (prop_name_len > _ws);
+					for (u32 _i = _ws; _idx_scannable && _i < prop_name_len; _i++)
 					{
-						if (_i == 0 && prop_name[0] == '-')
+						if (_i == _ws && (prop_name[_i] == '-' || prop_name[_i] == '+'))
 						{
-							if (prop_name_len < 2) _idx_scannable = 0;
+							if (prop_name_len < _ws + 2) _idx_scannable = 0;
 							continue;
 						}
 						if (prop_name[_i] < '0' || prop_name[_i] > '9')
@@ -53522,7 +54935,7 @@ void actionSetMember(SWFAppContext* app_context)
 					}
 					if (_idx_scannable)
 					{
-						double d = strtod(prop_name, &endptr);
+						double d = strtod(prop_name + _ws, &endptr);
 						if (*endptr == '\0' && !isnan(d) && !isinf(d))
 						{
 							idx_u32 = ecmaToUint32(d);
@@ -54077,7 +55490,11 @@ void actionSetMember(SWFAppContext* app_context)
 				} else if (value_var.type == ACTION_STACK_VALUE_F64 || value_var.type == ACTION_STACK_VALUE_F32) {
 					// Numeric: truncate to byte, check valid range
 					double d = varToDouble(&value_var);
-					int idx = (int)d & 0xFF;
+					// f64 -> wrapping u8 (Ruffle f64_to_wrapping_u8); `(int)d` is
+					// UB for out-of-range d (0xffffffff must wrap to 255).
+					double _t = isfinite(d) ? fmod(trunc(d), 256.0) : 0.0;
+					if (_t < 0) _t += 256.0;
+					int idx = (int)_t;
 					if (idx >= 0 && idx <= 14) {
 						mc->blend_mode = (u8)idx;
 					}
@@ -54145,14 +55562,58 @@ void actionSetMember(SWFAppContext* app_context)
 				actionAvm1SetScrollRect(mc, &value_var);
 				return;
 			}
-			// filters setter: store array on dynamic_props (getter does the cloning)
+			// filters setter (Ruffle avm1/globals/movie_clip.rs set_filters):
+			// an Object value (Array or array-like plain object) is walked and
+			// every FILTER element is converted at assignment time; anything
+			// else is dropped. A non-Object value clears. The stored array is
+			// that snapshot (filter clones only), so later mutation of the
+			// assigned array / filter objects changes nothing until
+			// reassigned, and the getter (which clones again) hands out a fresh
+			// array per read. The same snapshot is lowered to the render chain
+			// (avm1SetRuntimeFilters).
 			if (prop_name_len == 7 && strncmp(prop_name, "filters", 7) == 0) {
-				if (value_var.type == ACTION_STACK_VALUE_ARRAY) {
-					if (mc->dynamic_props == NULL) {
-						mc->dynamic_props = allocDynamicProps(app_context, 4);
-					}
-					setProperty(app_context, (ASObject*)mc->dynamic_props, "filters", 7, &value_var);
+				if (mc->dynamic_props == NULL) {
+					mc->dynamic_props = allocDynamicProps(app_context, 4);
 				}
+				ASArray* _snap = allocArray(app_context, 4);
+				_snap->length = 0;
+				initArrayProto(app_context, _snap);
+				#define _FILT_TAKE(_ev_) do { \
+					ActionVar* _e = (_ev_); \
+					if (_e->type == ACTION_STACK_VALUE_OBJECT && _e->data.numeric_value != 0 \
+					    && ((ASObject*)(uintptr_t) _e->data.numeric_value)->native_type == NATIVE_FILTER) { \
+						ActionVar _c = filterClone(app_context, NULL, 0, NULL, \
+							(void*)(uintptr_t) _e->data.numeric_value); \
+						if (_snap->length >= _snap->capacity) { \
+							u32 _nc = _snap->capacity * 2; \
+							ActionVar* _ne = (ActionVar*) realloc(_snap->elements, sizeof(ActionVar) * _nc); \
+							if (_ne == NULL) break; \
+							_snap->elements = _ne; _snap->capacity = _nc; \
+						} \
+						_snap->elements[_snap->length++] = _c; \
+					} } while (0)
+				if (value_var.type == ACTION_STACK_VALUE_ARRAY && value_var.data.numeric_value != 0) {
+					ASArray* _src = (ASArray*)(uintptr_t) value_var.data.numeric_value;
+					for (u32 _fi = 0; _fi < _src->length; _fi++)
+						_FILT_TAKE(&_src->elements[_fi]);
+				} else if (value_var.type == ACTION_STACK_VALUE_OBJECT && value_var.data.numeric_value != 0) {
+					// Array-like / plain object: every own property value that is
+					// a filter (gnash MovieClip.as:1180, `fake` with length 3).
+					ASObject* _so = (ASObject*)(uintptr_t) value_var.data.numeric_value;
+					for (u32 _pi = 0; _pi < _so->num_used; _pi++) {
+						u32 _nl = _so->properties[_pi].name_length;
+						const char* _nm = _so->properties[_pi].name;
+						if ((_nl == 9 && memcmp(_nm, "__proto__", 9) == 0)
+						    || (_nl == 15 && memcmp(_nm, "__constructor__", 15) == 0)) continue;
+						_FILT_TAKE(&_so->properties[_pi].value);
+					}
+				}
+				#undef _FILT_TAKE
+				ActionVar _sv = {0};
+				_sv.type = ACTION_STACK_VALUE_ARRAY;
+				_sv.data.numeric_value = (u64)(uintptr_t) _snap;
+				setProperty(app_context, (ASObject*)mc->dynamic_props, "filters", 7, &_sv);
+				avm1SetRuntimeFilters(mc, _snap);
 				return;
 			}
 			// _lockroot setter via non-underscore name (some tests use "lockroot" without underscore on dynamic_props)
@@ -54608,7 +56069,16 @@ void actionSetMember(SWFAppContext* app_context)
 						double tc_d; memcpy(&tc_d, &tc_prop->data.numeric_value, sizeof(double));
 						defaults.color = (u32)tc_d & 0x00FFFFFF;
 					}
+					{
+						ActionVar* _css_ss = getProperty(props, "styleSheet", 10);
+						if (_css_ss != NULL && _css_ss->type == ACTION_STACK_VALUE_OBJECT && _css_ss->data.numeric_value != 0) {
+							ActionVar* _css_st = getProperty((ASObject*)_css_ss->data.numeric_value, "_styles", 7);
+							if (_css_st != NULL && _css_st->type == ACTION_STACK_VALUE_OBJECT && _css_st->data.numeric_value != 0)
+								g_tf_parse_css_styles = (ASObject*)_css_st->data.numeric_value;
+						}
+					}
 					tf_parse_html(table, _ht_buf, src_len, &defaults, condense_white, g_swf_version, is_multiline);
+					g_tf_parse_css_styles = NULL;
 
 					// Sync font height and letter spacing from the first content run
 					// so that textWidth/textHeight computation uses the HTML-specified values.
@@ -54653,7 +56123,7 @@ void actionSetMember(SWFAppContext* app_context)
 								// No existing leading set — use the parsed default
 								ActionVar ld_val = {0};
 								ld_val.type = ACTION_STACK_VALUE_F64;
-								VAL(double, &ld_val.data.numeric_value) = (double)(first_run->leading * 20);
+								VAL(double, &ld_val.data.numeric_value) = (double)first_run->leading_tw;
 								setProperty(app_context, props, "_tf_leading", 11, &ld_val);
 							}
 							// If _tf_leading already exists (from setTextFormat/setNewTextFormat),
@@ -55705,7 +57175,7 @@ void actionDelete(SWFAppContext* app_context)
 			// Try numeric index
 			char* endptr;
 			long long index_ll = strtoll(prop_name, &endptr, 10);
-			if (*endptr == '\0' && index_ll >= 0 && index_ll < (long long)arr->length)
+			if (*endptr == '\0' && index_ll >= 0 && index_ll < (long long)arr->length && isCanonicalIndexStr(prop_name))
 			{
 				u32 idx = (u32) index_ll;
 				if (idx < arr->capacity)
@@ -56921,7 +58391,7 @@ static void actionGetMemberImpl(SWFAppContext* app_context)
 
 			// Check if conversion was successful and entire string was consumed
 			// Valid array indices are 0 to INT_MAX (2147483647)
-			if (prop_name_len > 0 && *endptr == '\0' && index >= 0 && index <= 2147483647LL)
+			if (prop_name_len > 0 && *endptr == '\0' && index >= 0 && index <= 2147483647LL && isCanonicalIndexStr(prop_name))
 			{
 				// Valid numeric index — try elements array first
 				ActionVar* elem = getArrayElement(arr, (u32)index);
@@ -57284,6 +58754,8 @@ static void actionGetMemberImpl(SWFAppContext* app_context)
 			ActionVar* _proto_var = getProperty((ASObject*)mc->dynamic_props, "__proto__", 9);
 			if (_proto_var != NULL && _proto_var->type == ACTION_STACK_VALUE_OBJECT)
 				_proto_cur = (ASObject*)_proto_var->data.numeric_value;
+			else if (_proto_var != NULL && _proto_var->type == ACTION_STACK_VALUE_ARRAY)
+				_proto_cur = ((ASArray*)(uintptr_t)_proto_var->data.numeric_value)->props;
 			int _proto_depth = 0;
 			const int MAX_PROTO_DEPTH = 100;
 			while (_proto_cur != NULL && _proto_depth < MAX_PROTO_DEPTH)
@@ -57595,6 +59067,13 @@ static void actionGetMemberImpl(SWFAppContext* app_context)
 		if (mc != NULL && mc->dynamic_props != NULL)
 		{
 			ActionVar* prop = getPropertyWithPrototype((ASObject*) mc->dynamic_props, prop_name, prop_name_len);
+			// A stored `filters` snapshot is answered by the cloning getter
+			// below (a fresh array of fresh filter objects per read, Ruffle
+			// movie_clip.rs filters); returning it here leaked the stored
+			// array by reference (gnash MovieClip.as:1126-1157).
+			if (prop != NULL && prop_name_len == 7 && strncmp(prop_name, "filters", 7) == 0
+			    && prop->type == ACTION_STACK_VALUE_ARRAY)
+				prop = NULL;
 			if (prop != NULL)
 			{
 				// TextField htmlText getter: re-serialize from format runs.
@@ -57998,6 +59477,17 @@ static void actionGetMemberImpl(SWFAppContext* app_context)
 				}
 				if (_asf_best != NULL) {
 					PUSH(ACTION_STACK_VALUE_MOVIECLIP, (u64)_asf_best);
+					return;
+				}
+			}
+			// A removeMovieClip-deferred parent (display link already cut)
+			// still resolves a named child that is itself kept alive by an
+			// onUnload in its subtree. See mcRemovedParentKeptChild.
+			if (mc->avm1_removed && mc->display_obj == NULL)
+			{
+				MovieClip* _rpk = mcRemovedParentKeptChild(mc, child_name_buf);
+				if (_rpk != NULL) {
+					PUSH(ACTION_STACK_VALUE_MOVIECLIP, (u64)_rpk);
 					return;
 				}
 			}
@@ -58483,6 +59973,12 @@ static void actionGetMemberImpl(SWFAppContext* app_context)
 		// (which yields undefined for unset values).
 		if (mc != NULL && g_swf_version >= 8 && prop_name_len == 9 && strncmp(prop_name, "transform", 9) == 0)
 		{
+			// `flash.geom.Transform = 1` (or deleted) => `mc.transform` is undefined
+			// (Ruffle instantiates it through the live class).
+			if (!flashGeomClassAvailable("Transform", 9)) {
+				PUSH(ACTION_STACK_VALUE_UNDEFINED, 0);
+				return;
+			}
 			ASObject* transform = createTransformObject(app_context, mc);
 			PUSH(ACTION_STACK_VALUE_OBJECT, (u64)transform);
 			return;
@@ -59354,121 +60850,8 @@ void actionNewObject(SWFAppContext* app_context)
 	}
 	else if (strcmp(ctor_name, "TextFormat") == 0)
 	{
-		// Handle TextFormat constructor — new TextFormat(font?, size?, color?, bold?, italic?, underline?, align?, leftMargin?, rightMargin?, indent?, leading?)
-		initTextFormatPrototype(app_context);
-		ASObject* tf_obj = allocObject(app_context, 24);
-		tf_obj->native_type = NATIVE_TEXTFORMAT;
-		if (g_textformat_constructor.prototype_obj != NULL) {
-			ActionVar proto_var = {0};
-			proto_var.type = ACTION_STACK_VALUE_OBJECT;
-			proto_var.data.numeric_value = (u64) g_textformat_constructor.prototype_obj;
-			setProperty(app_context, tf_obj, "__proto__", 9, &proto_var);
-			for (u32 i = 0; i < tf_obj->num_used; i++) {
-				if (strcmp(tf_obj->properties[i].name, "__proto__") == 0) {
-					tf_obj->properties[i].flags &= ~PROPERTY_FLAG_ENUMERABLE;
-					break;
-				}
-			}
-		} else {
-			setObjectProto(app_context, tf_obj);
-		}
-		// Initialize all properties to null, except display → "block"
-		ActionVar null_val = {0};
-		null_val.type = ACTION_STACK_VALUE_NULL;
-		for (int i = 0; i < TF_PROP_COUNT; i++) {
-			setProperty(app_context, tf_obj, tf_prop_names[i], tf_prop_lens[i], &null_val);
-		}
-		{
-			ActionVar display_val = {0};
-			display_val.type = ACTION_STACK_VALUE_STRING;
-			display_val.data.numeric_value = (u64) u16_block;
-			display_val.str_size = 5;
-			setProperty(app_context, tf_obj, "display", 7, &display_val);
-		}
-		// Install getTextExtent as own property on the instance (Flash behavior —
-		// Gnash TextFormat-v5..v7 verify that it's own on the instance but not
-		// on TextFormat.prototype).
-		{
-			ActionVar gte_val = {0};
-			gte_val.type = ACTION_STACK_VALUE_FUNCTION;
-			gte_val.data.numeric_value = (u64) &g_textformat_fn_getTextExtent;
-			setProperty(app_context, tf_obj, "getTextExtent", 13, &gte_val);
-		}
-		// Apply constructor arguments (0-13 args) with constructor-specific coercion:
-		// Args: font, size, color, bold, italic, underline, url, target, align, leftMargin, rightMargin, indent, leading
-		// - font: store raw value, truncate if string > 64 chars
-		// - url/target: store raw value (no truncation)
-		// - size/indent/leading/leftMargin/rightMargin: truncate toward zero (no banker's rounding, no non-neg clamp)
-		// - color: uint32
-		// - bold/italic/underline: boolean
-		// - align: validate string
-		static const char* ctor_arg_names[] = {
-			"font", "size", "color", "bold", "italic", "underline",
-			"url", "target", "align", "leftMargin", "rightMargin", "indent", "leading"
-		};
-		static const u32 ctor_arg_lens[] = { 4, 4, 5, 4, 6, 9, 3, 6, 5, 10, 11, 6, 7 };
-		// Constructor coercion: 0=raw+truncate(font), 1=truncInt, 2=uint32, 3=bool, 4=align, 5=raw(url/target)
-		static const int ctor_coerce[] = { 0, 1, 2, 3, 3, 3, 5, 5, 4, 1, 1, 1, 1 };
-		for (u32 i = 0; i < num_args && i < 13; i++) {
-			if (args[i].type == ACTION_STACK_VALUE_NULL || args[i].type == ACTION_STACK_VALUE_UNDEFINED) {
-				// null/undefined → null (keep the initialized null)
-				continue;
-			}
-			ActionVar coerced = args[i]; // default: store raw
-			switch (ctor_coerce[i]) {
-				case 0: // raw (font) — truncate if string and > 64 chars
-					if (coerced.type == ACTION_STACK_VALUE_STRING && coerced.str_size > TF_FONT_MAX_LENGTH) {
-						const uint16_t* _ctor_trunc_u16 = varGetU16Ptr(&coerced);
-						uint16_t* truncated = (uint16_t*) malloc((TF_FONT_MAX_LENGTH + 1) * sizeof(uint16_t));
-						memcpy(truncated, _ctor_trunc_u16, TF_FONT_MAX_LENGTH * sizeof(uint16_t));
-						truncated[TF_FONT_MAX_LENGTH] = 0;
-						coerced.data.numeric_value = (u64) truncated;
-						coerced.str_size = TF_FONT_MAX_LENGTH;
-					}
-					break;
-				case 5: // raw (url/target) — no truncation
-					break;
-				case 1: { // truncate toward zero (size, margins, indent, leading)
-					double d = 0;
-					if (args[i].type == ACTION_STACK_VALUE_F64)
-						d = VAL(double, &args[i].data.numeric_value);
-					else if (args[i].type == ACTION_STACK_VALUE_F32)
-						d = (double) VAL(float, &args[i].data.numeric_value);
-					else if (args[i].type == ACTION_STACK_VALUE_BOOLEAN)
-						d = args[i].data.numeric_value ? 1.0 : 0.0;
-					else if (args[i].type == ACTION_STACK_VALUE_STRING) {
-						char _ctor_atof_buf[512];
-						const uint16_t* _ctor_atof_u16 = varGetU16Ptr(&args[i]);
-						u16_to_utf8(_ctor_atof_u16, args[i].str_size, _ctor_atof_buf, sizeof(_ctor_atof_buf));
-						d = atof(_ctor_atof_buf);
-					}
-					else break; // non-numeric → store raw
-					// Truncate toward zero
-					if (d != d || d == (1.0/0.0) || d == -(1.0/0.0)) {
-						// NaN/Inf → -2147483648
-						double v = -2147483648.0;
-						coerced.type = ACTION_STACK_VALUE_F64;
-						coerced.data.numeric_value = VAL(u64, &v);
-					} else {
-						double v = (d >= 0) ? floor(d) : -floor(-d);
-						coerced.type = ACTION_STACK_VALUE_F64;
-						coerced.data.numeric_value = VAL(u64, &v);
-					}
-					break;
-				}
-				case 2: // uint32
-					coerced = tfCoerceUnsigned(app_context, &args[i]);
-					break;
-				case 3: // boolean
-					coerced = tfCoerceBoolean(app_context, &args[i]);
-					break;
-				case 4: // align
-					coerced = tfCoerceAlign(app_context, &args[i], tf_obj);
-					if (coerced.type == 255) continue; // invalid → keep null
-					break;
-			}
-			setProperty(app_context, tf_obj, ctor_arg_names[i], ctor_arg_lens[i], &coerced);
-		}
+		// Handle TextFormat constructor — new TextFormat(font?, size?, color?, bold?, italic?, underline?, url?, target?, align?, leftMargin?, rightMargin?, indent?, leading?)
+		ASObject* tf_obj = textFormatConstructNew(app_context, args, num_args);
 		new_obj = tf_obj;
 		PUSH(ACTION_STACK_VALUE_OBJECT, (u64) new_obj);
 		return;
@@ -60903,7 +62286,12 @@ void actionNewMethod(SWFAppContext* app_context)
 			else if (strcmp(ctor_name, "MovieClipLoader") == 0) new_obj_inst->native_type = NATIVE_MOVIECLIPLOADER;
 			else if (strcmp(ctor_name, "PrintJob") == 0) new_obj_inst->native_type = NATIVE_PRINTJOB;
 			else if (strcmp(ctor_name, "Button") == 0) new_obj_inst->native_type = NATIVE_BUTTON;
-			else if (strcmp(ctor_name, "FileReference") == 0) new_obj_inst->native_type = NATIVE_FILEREF;
+			else if (strcmp(ctor_name, "FileReference") == 0) {
+				new_obj_inst->native_type = NATIVE_FILEREF;
+				filerefDefineOwnListeners(app_context, new_obj_inst);
+			}
+			else if (strcmp(ctor_name, "FileReferenceList") == 0)
+				filerefDefineOwnListeners(app_context, new_obj_inst);
 		}
 
 		// Set up prototype chain (new_obj.__proto__ = func.prototype)
@@ -61648,11 +63036,12 @@ void actionRemoveSprite(SWFAppContext* app_context)
 					if (_rs_unload_func != NULL) _rs_has_unload = 1;
 				}
 			}
-			// Queue AS-set onUnload handler for deferred firing at ShowFrame
+			// Queue AS-set onUnload handlers for deferred firing at ShowFrame:
+			// children's subtrees first, then this clip (post-order, as in
+			// the method form; see queueSubtreeOnUnloadsPostOrder).
+			queueSubtreeOnUnloadsPostOrder(_rs_mc, 0);
 			if (_rs_unload_func != NULL)
 				queueOnUnload(_rs_unload_func, _rs_mc);
-			// Recursively queue onUnload handlers for children
-			queueChildOnUnloads(_rs_mc);
 
 			// Defer removal when this clip OR a descendant defines onUnload.
 			// When deferred ONLY because of a descendant (clip itself has no
@@ -63047,21 +64436,7 @@ static int invokeNativeSuperConstructor(SWFAppContext* app_context, ASFunction* 
 
 	// --- TextFormat ---
 	if (strcmp(name, "TextFormat") == 0) {
-		if (obj->native_type == NATIVE_NONE)
-			obj->native_type = NATIVE_TEXTFORMAT;
-		// Set constructor arguments: font, size (simplified — just store first two args)
-		if (num_args > 0 && args[0].type != ACTION_STACK_VALUE_NULL && args[0].type != ACTION_STACK_VALUE_UNDEFINED)
-			setProperty(app_context, obj, "font", 4, &args[0]);
-		if (num_args > 1 && args[1].type != ACTION_STACK_VALUE_NULL && args[1].type != ACTION_STACK_VALUE_UNDEFINED)
-			setProperty(app_context, obj, "size", 4, &args[1]);
-		if (num_args > 2 && args[2].type != ACTION_STACK_VALUE_NULL && args[2].type != ACTION_STACK_VALUE_UNDEFINED)
-			setProperty(app_context, obj, "color", 5, &args[2]);
-		if (num_args > 3 && args[3].type != ACTION_STACK_VALUE_NULL && args[3].type != ACTION_STACK_VALUE_UNDEFINED)
-			setProperty(app_context, obj, "bold", 4, &args[3]);
-		if (num_args > 4 && args[4].type != ACTION_STACK_VALUE_NULL && args[4].type != ACTION_STACK_VALUE_UNDEFINED)
-			setProperty(app_context, obj, "italic", 6, &args[4]);
-		if (num_args > 5 && args[5].type != ACTION_STACK_VALUE_NULL && args[5].type != ACTION_STACK_VALUE_UNDEFINED)
-			setProperty(app_context, obj, "underline", 9, &args[5]);
+		textFormatConstructSuper(app_context, obj, args, num_args);
 		out_result->type = ACTION_STACK_VALUE_OBJECT;
 		out_result->data.numeric_value = (u64)obj;
 		return 1;
@@ -63183,6 +64558,7 @@ static int invokeNativeSuperConstructor(SWFAppContext* app_context, ASFunction* 
 	if (strcmp(name, "FileReference") == 0) {
 		if (obj->native_type == NATIVE_NONE)
 			obj->native_type = NATIVE_FILEREF;
+		filerefDefineOwnListeners(app_context, obj);
 		return 1;
 	}
 
@@ -63237,8 +64613,22 @@ static int invokeNativeSuperConstructor(SWFAppContext* app_context, ASFunction* 
 		v = makeF64(d); setProperty(app_context, obj, "blurX", 5, &v);
 		d = (num_args > 7) ? varToDoubleSimple(&args[7]) : 4.0;
 		v = makeF64(d); setProperty(app_context, obj, "blurY", 5, &v);
-		{ ActionVar sv = {0}; sv.type = ACTION_STACK_VALUE_STRING;
-		  u32 u16len; uint16_t* u16 = utf8_to_u16(app_context, "inner", 5, &u16len);
+		// type = args[10] (Ruffle bevel_filter.rs:164 set_type: coerce to
+		// string, "inner"/"outer"/"full", anything else -> "full"); absent ->
+		// the "inner" default.
+		{ const char* bt = "inner"; u32 btl = 5;
+		  if (num_args > 10) {
+			bt = "full"; btl = 4;
+			if (args[10].type == ACTION_STACK_VALUE_STRING) {
+				char tb[8];
+				int tl = u16_to_utf8((const uint16_t*)(uintptr_t) args[10].data.numeric_value,
+				                     args[10].str_size, tb, sizeof(tb));
+				if (tl == 5 && memcmp(tb, "inner", 5) == 0) { bt = "inner"; btl = 5; }
+				else if (tl == 5 && memcmp(tb, "outer", 5) == 0) { bt = "outer"; btl = 5; }
+			}
+		  }
+		  ActionVar sv = {0}; sv.type = ACTION_STACK_VALUE_STRING;
+		  u32 u16len; uint16_t* u16 = utf8_to_u16(app_context, bt, btl, &u16len);
 		  sv.str_size = u16len; sv.data.string_data.heap_ptr = u16;
 		  setProperty(app_context, obj, "type", 4, &sv); }
 		out_result->type = ACTION_STACK_VALUE_OBJECT;
@@ -63286,12 +64676,17 @@ static int invokeNativeSuperConstructor(SWFAppContext* app_context, ASFunction* 
 		FILTER_SET_F64("angle", 5, (num_args > 1) ? varToDoubleSimple(&args[1]) : 45.0);
 		FILTER_SET_F64("color", 5, (num_args > 2) ? varToDoubleSimple(&args[2]) : 0.0);
 		FILTER_SET_F64("alpha", 5, (num_args > 3) ? varToDoubleSimple(&args[3]) : 1.0);
-		FILTER_SET_F64("quality", 7, (num_args > 6) ? varToDoubleSimple(&args[6]) : 1.0);
-		FILTER_SET_BOOL("inner", 5, (num_args > 7) ? (int)varToDoubleSimple(&args[7]) : 0);
-		FILTER_SET_BOOL("knockout", 8, (num_args > 8) ? (int)varToDoubleSimple(&args[8]) : 0);
+		// Argument order (Flash docs; Ruffle drop_shadow_filter.rs:103-113):
+		// distance, angle, color, alpha, blurX, blurY, strength, quality,
+		// inner, knockout, hideObject. Strength/quality/inner/knockout used to
+		// be read from args 9/6/7/8, so a 9-arg ctor came out as an INNER
+		// shadow (avm1-runtime-filters made that visible).
+		FILTER_SET_F64("quality", 7, (num_args > 7) ? varToDoubleSimple(&args[7]) : 1.0);
+		FILTER_SET_BOOL("inner", 5, (num_args > 8) ? (int)varToDoubleSimple(&args[8]) : 0);
+		FILTER_SET_BOOL("knockout", 8, (num_args > 9) ? (int)varToDoubleSimple(&args[9]) : 0);
 		FILTER_SET_F64("blurX", 5, (num_args > 4) ? varToDoubleSimple(&args[4]) : 4.0);
 		FILTER_SET_F64("blurY", 5, (num_args > 5) ? varToDoubleSimple(&args[5]) : 4.0);
-		FILTER_SET_F64("strength", 8, (num_args > 9) ? varToDoubleSimple(&args[9]) : 1.0);
+		FILTER_SET_F64("strength", 8, (num_args > 6) ? varToDoubleSimple(&args[6]) : 1.0);
 		FILTER_SET_BOOL("hideObject", 10, (num_args > 10) ? (int)varToDoubleSimple(&args[10]) : 0);
 		out_result->type = ACTION_STACK_VALUE_OBJECT;
 		out_result->data.numeric_value = (u64)obj;
@@ -63693,6 +65088,7 @@ void actionCallFunction(SWFAppContext* app_context, char* str_buffer)
 					// (Flash semantics — not half) at both endpoints with the current
 					// segment's thickness.
 					float h = ds->has_line ? ds->line_w : 0.0f;
+					if (g_swf_version >= 8) h *= 0.5f; // SWF8+: half thickness per side (SWF<=7: full)
 					if (ds->pen_set) {
 						drawingUpdateBounds(_with_mc, ds->pen_x - h, ds->pen_y - h);
 						drawingUpdateBounds(_with_mc, ds->pen_x + h, ds->pen_y + h);
@@ -63711,6 +65107,7 @@ void actionCallFunction(SWFAppContext* app_context, char* str_buffer)
 					DrawingState* ds = getOrCreateDrawingState(_with_mc);
 					drawingEnsurePen(ds);   // implicit start at the origin
 					float h = ds->has_line ? ds->line_w : 0.0f;
+					if (g_swf_version >= 8) h *= 0.5f; // SWF8+: half thickness per side (SWF<=7: full)
 					if (ds->pen_set) {
 						drawingUpdateBounds(_with_mc, ds->pen_x - h, ds->pen_y - h);
 						drawingUpdateBounds(_with_mc, ds->pen_x + h, ds->pen_y + h);
@@ -64876,18 +66273,8 @@ void actionCallFunction(SWFAppContext* app_context, char* str_buffer)
 		if (num_args >= 3) {
 			extern MovieClip root_movieclip;
 			MovieClip* mc = g_current_context ? g_current_context : &root_movieclip;
-			// Browser-WASM only: root attaches are no-ops. Same reason as the
-			// method-form gate (CallMethod path) — root frame_funcs re-run every
-			// tick, so a root attachMovie's class constructor would fire every
-			// tick. See the longer comment on the CallMethod gate.
-#if !defined(NO_GRAPHICS) && !defined(OFFSCREEN_RENDER)
-			if (mc == &root_movieclip) {
-				if (args != NULL) FREE(args);
-				pushUndefined(app_context);
-				builtin_handled = 1;
-				goto _am_func_done;
-			}
-#endif
+			// (Browser-WASM root attaches were no-ops until s24; see the
+			// CallMethod arm's comment.)
 			char _am_buf1[256], _am_buf2[256];
 			if (args[0].type == ACTION_STACK_VALUE_STRING) {
 				const uint16_t* _u16 = varGetU16Ptr(&args[0]);
@@ -65022,9 +66409,6 @@ void actionCallFunction(SWFAppContext* app_context, char* str_buffer)
 			pushUndefined(app_context);
 		}
 		builtin_handled = 1;
-#if !defined(NO_GRAPHICS) && !defined(OFFSCREEN_RENDER)
-	_am_func_done: ;
-#endif
 	}
 	// getNextHighestDepth() — as a global function, operates on root
 	else if (func_name_len == 19 && strncmp(func_name, "getNextHighestDepth", 19) == 0)
@@ -66526,7 +67910,7 @@ static int callArrayMethod(SWFAppContext* app_context,
 			{
 				char* endptr;
 				long long idx = strtoll(nb, &endptr, 10);
-				if (nlen > 0 && *endptr == '\0' && idx >= 0 && idx <= 2147483647LL)
+				if (nlen > 0 && *endptr == '\0' && idx >= 0 && idx <= 2147483647LL && isCanonicalIndexStr(nb))
 				{
 					ActionVar* e = getArrayElement(arr, (u32) idx);
 					if (e != NULL && e->type != ACTION_STACK_VALUE_HOLE)
@@ -67251,7 +68635,7 @@ static int callArrayMethod(SWFAppContext* app_context,
 			// Try as numeric index
 			char* endptr;
 			long index = strtol(key_buf, &endptr, 10);
-			if (*endptr == '\0' && index >= 0 && index <= 2147483647L)
+			if (*endptr == '\0' && index >= 0 && index <= 2147483647L && isCanonicalIndexStr(key_buf))
 			{
 				// Check if array element is set (not a hole)
 				ActionVar* elem = getArrayElement(arr, (u32)index);
@@ -70351,7 +71735,12 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
 				if (prop != NULL) {
 					prop->getter = (void*)getter;
 					prop->setter = (void*)setter;
-					if (_addprop_created) prop->flags |= PROPERTY_FLAG_ENUMERABLE;
+					if (_addprop_created) {
+						prop->flags |= PROPERTY_FLAG_ENUMERABLE;
+						// for-in walks arr->enum_keys once any key is tracked, so an accessor-only
+						// key must join it too (localconnection_serialize_sparse_array_getters).
+						arrayTrackKey(arr, prop_name_ap, prop_name_ap_len);
+					}
 					result = 1; // boolean true
 				}
 				} // _valid_accessors
@@ -70459,10 +71848,17 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
 				u8 _am_saved_call_this_type = g_call_this_type;
 				if (_am_t2 && !_am_script)
 					g_call_this_type = ACTION_STACK_VALUE_ARRAY;
+				// A native own-property method (`a.toString =
+				// Array.prototype.toString`) names itself through
+				// g_current_executing_func (builtin_array_method); publish it.
+				ASFunction* _am_prev_exec = g_current_executing_func;
+				if (_am_t2 && !_am_script)
+					g_current_executing_func = func;
 				g_call_depth++;
 				ActionVar result = invokeFunctionValue(app_context, func, &this_var,
 				                                       args, num_args, &opts);
 				g_call_depth--;
+				g_current_executing_func = _am_prev_exec;
 				g_call_this_type = _am_saved_call_this_type;
 
 				popSuperContext();
@@ -71018,6 +72414,21 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
 					if (args != NULL) FREE(args);
 					pushVar(app_context, &result);
 				}
+				else if (func->function_type == 1 && func->simple_func == NULL &&
+				         tf_is_builtin_method(func) && num_args >= 1 &&
+				         args[0].type == ACTION_STACK_VALUE_MOVIECLIP)
+				{
+					// TextField.prototype stub via .call: see tf_is_builtin_method.
+					g_override_this_set = 0;
+					ActionVar _tfc_recv = args[0];
+					g_call_depth++;
+					ActionVar result = as_call_method(app_context, &_tfc_recv, func->name,
+					                                  call_args, call_arg_count);
+					g_call_depth--;
+					if (call_args != NULL) FREE(call_args);
+					if (args != NULL) FREE(args);
+					pushVar(app_context, &result);
+				}
 				else if (func->name[0] != '\0' &&
 			         strcmp(func->name, "Array") == 0)
 				{
@@ -71332,6 +72743,20 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
 					                                       apply_args, apply_arg_count, &opts);
 					g_call_depth--;
 
+					if (apply_args != NULL) FREE(apply_args);
+					if (args != NULL) FREE(args);
+					pushVar(app_context, &result);
+				}
+				else if (func->function_type == 1 && func->simple_func == NULL &&
+				         apply_this_mc != NULL && tf_is_builtin_method(func))
+				{
+					// TextField.prototype stub via .apply: see tf_is_builtin_method.
+					g_override_this_set = 0;
+					ActionVar _tfa_recv = args[0];
+					g_call_depth++;
+					ActionVar result = as_call_method(app_context, &_tfa_recv, func->name,
+					                                  apply_args, apply_arg_count);
+					g_call_depth--;
 					if (apply_args != NULL) FREE(apply_args);
 					if (args != NULL) FREE(args);
 					pushVar(app_context, &result);
@@ -72033,7 +73458,13 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
 								// ng_gotoFrameByMC keeps in sync — sprite_current_frame
 								// is the *next* frame to run, not the displayed one.)
 								if (!is_play && mc->currentframe == (int)frame0 + 1) {
-									// already stopped on this frame — no-op
+									// already on this frame — no rebuild, but still
+									// STOP it: gotoAndStop(N) on a PLAYING clip that
+									// shows N stops it in Flash. Since s24 attached
+									// clips really play (shared attached-clip pump), so
+									// N's tileMC (attach, then gotoAndStop(1) while on
+									// frame 1) kept animating its 34 tile frames.
+									dobj->sprite_is_playing = 0;
 								}
 								// Tetris board cells (b_mc.attachMovie("block",...)
 								// then b_mc[pos].gotoAndStop(color+1)) need the
@@ -72594,25 +74025,15 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
 				new_name = _am_name_buf;
 				int depth_val = ecmaToInt32(varToDouble(&args[2]));
 
-				// Browser-WASM only: root attaches are no-ops. Root frame_funcs
-				// re-execute every tick (no is_playing gate), so a root-targeted
-				// attachMovie fires its registered class constructor every tick
-				// and accumulates state until the menu hangs after ~45 frames
-				// (Doodle_Jump script_15 _root.attachMovie("MCSpyConnection", ...)
-				// regression after enabling this codepath for browser-WASM —
-				// SpyConnection1 constructor opens LocalConnections and similar
-				// that aren't fully wired up in browser-WASM yet). Non-root
-				// attaches still run (DJ platforms via container.attachMovie).
-#if !defined(NO_GRAPHICS) && !defined(OFFSCREEN_RENDER)
-				{
-					extern MovieClip root_movieclip;
-					if (mc == &root_movieclip) {
-						if (args != NULL) FREE(args);
-						pushUndefined(app_context);
-						return;
-					}
-				}
-#endif
+				// Browser-WASM made ROOT attaches no-ops from 3ff709191 (2026-05-26)
+				// to s24: root frame_funcs then re-executed every tick, so a root
+				// frame's attachMovie (Doodle Jump script_15's
+				// _root.attachMovie("MCSpyConnection", ...)) fired its class
+				// constructor every tick until the menu hung. 8588bb163 (two days
+				// later) made the root DoAction run once per frame ENTRY, which
+				// removed that premise, but the guard stayed — silently dropping
+				// every _root.attachMovie in shipped browser games. Removed in s24
+				// (browser attached-timeline follow-up) after a DJ smoke test.
 
 				// Lookup exported symbol (per-movie isolation)
 				size_t char_id = ng_lookupExportForMovie(linkage_id, mc->movie_id);
@@ -73049,6 +74470,41 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
 			// setTextFormat(fmt) / setTextFormat(begin, fmt) / setTextFormat(begin, end, fmt)
 			// In Flash, setTextFormat does NOT change the textColor property
 #if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
+			// Ruffle avm1 set_text_format: coerce the index args FIRST
+			// (coerce_to_i32, valueOf runs begin-then-end). [b, e, fmt]: a throw
+			// propagates. [b, fmt]: formats [b, b+1); if coercing b THROWS,
+			// Flash still applies the format at index 0 and throws afterwards.
+			int32_t stf_bi = 0, stf_ei = 0;
+			int stf_threw = 0;
+			ActionVar stf_exc = {0};
+			if (num_args == 2) {
+				u32 _stf_sp0 = SP; u32 _stf_sc0 = scope_depth;
+				int _stf_ed = g_exception_state.depth;
+				u32 _stf_cd0 = g_call_depth;
+				if (_stf_ed < MAX_EXCEPTION_DEPTH) {
+					g_exception_state.frames[_stf_ed].saved_scope_depth = scope_depth;
+					g_exception_state.frames[_stf_ed].has_jmp_buf = 1;
+					if (setjmp(g_exception_state.frames[_stf_ed].handler) == 0) {
+						g_exception_state.depth = _stf_ed + 1;
+						stf_bi = ecmaToInt32(coerceVarToNumber(app_context, &args[0]));
+						g_exception_state.depth = _stf_ed;
+					} else {
+						stf_exc = g_exception_state.exception_value;
+						g_exception_state.depth = _stf_ed;
+						g_exception_state.exception_thrown = false;
+						scope_depth = _stf_sc0; SP = _stf_sp0;
+						g_call_depth = _stf_cd0;
+						stf_bi = 0;
+						stf_threw = 1;
+					}
+				} else {
+					stf_bi = ecmaToInt32(coerceVarToNumber(app_context, &args[0]));
+				}
+				stf_ei = (int32_t)((uint32_t)stf_bi + 1u);
+			} else if (num_args >= 3) {
+				stf_bi = ecmaToInt32(coerceVarToNumber(app_context, &args[0]));
+				stf_ei = ecmaToInt32(coerceVarToNumber(app_context, &args[1]));
+			}
 			// Extract font info from the TextFormat for textWidth/textHeight computation
 			{
 				ActionVar* fmt_arg = NULL;
@@ -73144,16 +74600,11 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
 					u32 tf_begin = 0, tf_end = run_table->text_len;
 					if (num_args == 1) {
 						fmt_arg = &args[0];
-					} else if (num_args == 2) {
-						double bi = varToDouble(&args[0]);
-						tf_begin = (u32)(bi < 0 ? 0 : bi);
-						fmt_arg = &args[1];
-					} else if (num_args >= 3) {
-						double bi = varToDouble(&args[0]);
-						double ei = varToDouble(&args[1]);
-						tf_begin = (u32)(bi < 0 ? 0 : bi);
-						tf_end = (u32)(ei < 0 ? 0 : ei);
-						fmt_arg = &args[2];
+					} else if (num_args >= 2) {
+						// Indices coerced at the top (max(0) here).
+						tf_begin = stf_bi < 0 ? 0 : (u32)stf_bi;
+						tf_end = stf_ei < 0 ? 0 : (u32)stf_ei;
+						fmt_arg = (num_args == 2) ? &args[1] : &args[2];
 					}
 					if (tf_end > run_table->text_len) tf_end = run_table->text_len;
 					if (tf_begin >= tf_end) goto stf_done;
@@ -73243,7 +74694,7 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
 							}
 							if (p_leading != NULL && p_leading->type == ACTION_STACK_VALUE_F64) {
 								double v; memcpy(&v, &p_leading->data.numeric_value, sizeof(double));
-								r->leading = (s16)v;
+								tf_set_run_leading_px(r, (s16)v);
 							}
 							if (p_lm != NULL && p_lm->type == ACTION_STACK_VALUE_F64) {
 								double v; memcpy(&v, &p_lm->data.numeric_value, sizeof(double));
@@ -73301,7 +74752,7 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
 						}
 						if (p_leading != NULL && p_leading->type == ACTION_STACK_VALUE_F64) {
 							double v; memcpy(&v, &p_leading->data.numeric_value, sizeof(double));
-							r->leading = (s16)v;
+							tf_set_run_leading_px(r, (s16)v);
 						}
 						if (p_lm != NULL && p_lm->type == ACTION_STACK_VALUE_F64) {
 							double v; memcpy(&v, &p_lm->data.numeric_value, sizeof(double));
@@ -73324,6 +74775,13 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
 			}
 			stf_done:
 			applyAutoSize(app_context, mc, 0);
+			if (stf_threw) {
+				// Re-propagate the index coercion's exception (after applying).
+				if (args != NULL) FREE(args);
+				pushVar(app_context, &stf_exc);
+				actionThrow(app_context);
+				return; // not reached — actionThrow longjmps / aborts
+			}
 #endif
 			if (args != NULL) FREE(args);
 			pushUndefined(app_context);
@@ -73443,23 +74901,35 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
 		else if (method_name_len == 13 && strncasecmp(method_name, "getTextFormat", 13) == 0)
 		{
 			int tf_idx = mc->ng_textfield_idx;
-			// getTextFormat(beginIndex, endIndex): if range is zero-length, return all-null
-			int force_null = 0;
+			// Ruffle avm1/globals/text_field.rs get_text_format: the index args
+			// are coerce_to_i32 (valueOf runs, begin before end; a throw
+			// propagates). [] -> (0, i32::MAX); [b] -> (b, b+1 wrapping);
+			// [b, e, ...] -> (b, e). Both clamp to [0, text_length]; an empty
+			// range returns the all-null TextFormat.
+			int32_t gtf_b = 0, gtf_e = INT32_MAX;
 			if (num_args >= 2) {
-				double begin_idx = varToDouble(&args[0]);
-				double end_idx = varToDouble(&args[1]);
-				if (begin_idx == end_idx) force_null = 1;
+				gtf_b = ecmaToInt32(coerceVarToNumber(app_context, &args[0]));
+				gtf_e = ecmaToInt32(coerceVarToNumber(app_context, &args[1]));
+			} else if (num_args == 1) {
+				gtf_b = ecmaToInt32(coerceVarToNumber(app_context, &args[0]));
+				gtf_e = (int32_t)((uint32_t)gtf_b + 1u);
 			}
-			// Check if field has text
-			const char* text = "";
-			if (!force_null && mc->dynamic_props != NULL) {
-				ActionVar* text_prop = getProperty((ASObject*) mc->dynamic_props, "text", 4);
-				if (text_prop != NULL && text_prop->type == ACTION_STACK_VALUE_STRING) {
-					// Check if text is non-empty via str_size (UTF-16 internal storage)
-					if (text_prop->str_size > 0) text = "x"; // non-empty sentinel
+			// Text length: the HTML run table's text when present (getTextFormat
+			// indexes it directly below), else the `text` property.
+			u32 gtf_len = 0;
+			{
+				TFRunTable* _gtf_rt = tf_find_table(mc);
+				if (_gtf_rt != NULL && _gtf_rt->run_count > 0) {
+					gtf_len = _gtf_rt->text_len;
+				} else if (mc->dynamic_props != NULL) {
+					ActionVar* text_prop = getProperty((ASObject*) mc->dynamic_props, "text", 4);
+					if (text_prop != NULL && text_prop->type == ACTION_STACK_VALUE_STRING)
+						gtf_len = text_prop->str_size;
 				}
 			}
-			int has_text = force_null ? 0 : (text[0] != '\0');
+			u32 gtf_begin = gtf_b < 0 ? 0 : ((u32)gtf_b > gtf_len ? gtf_len : (u32)gtf_b);
+			u32 gtf_end = gtf_e < 0 ? 0 : ((u32)gtf_e > gtf_len ? gtf_len : (u32)gtf_e);
+			int has_text = gtf_begin < gtf_end;
 			// Compute HTML-aware alignment override (SWF7/SWF8 behavior differ)
 			int html_align_override = -1; // default: use tag-defined align
 			if (tf_idx >= 0) {
@@ -73488,37 +74958,55 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
 				}
 			}
 			// Override properties from HTML format runs if available
+			int gtf_color_mixed = 0;
 			{
 				TFRunTable* run_table = tf_find_table(mc);
 				if (run_table != NULL && run_table->run_count > 0 && has_text) {
-					// Determine query position from begin_idx arg
-					u32 query_pos = 0;
-					if (num_args >= 1) {
-						double bi = varToDouble(&args[0]);
-						if (bi > 0) query_pos = (u32)bi;
-					}
-					// Find the format run containing query_pos
+					// Merge every content run overlapping [gtf_begin, gtf_end)
+					// (Ruffle html/text_format.rs TextSpans::get_text_format: a
+					// property that differs between spans is null).
 					TFRun* found_run = NULL;
+					TFRun* marker_run = NULL;
+					int mix_color = 0, mix_size = 0, mix_font = 0, mix_url = 0;
+					int mix_bold = 0, mix_italic = 0, mix_underline = 0;
 					for (u32 ri = 0; ri < run_table->run_count; ri++) {
 						TFRun* r = &run_table->runs[ri];
-						if (r->length == 0) continue; // skip markers
-						if (query_pos >= r->start && query_pos < r->start + r->length) {
-							// Skip break marker characters
-							if (r->length == 1 && r->start < run_table->text_len &&
-							    (run_table->text[r->start] == SENTINEL_TAG_BREAK || run_table->text[r->start] == SENTINEL_BR_BREAK))
-								continue;
-							found_run = r;
-							break;
+						if (r->length == 0) continue; // skip zero-length markers
+						if (r->start + r->length <= gtf_begin || r->start >= gtf_end) continue;
+						// Break marker characters carry the paragraph format
+						if (r->length == 1 && r->start < run_table->text_len &&
+						    (run_table->text[r->start] == SENTINEL_TAG_BREAK || run_table->text[r->start] == SENTINEL_BR_BREAK)) {
+							if (marker_run == NULL) marker_run = r;
+							continue;
 						}
+						if (found_run == NULL) { found_run = r; continue; }
+						if (r->color != found_run->color) mix_color = 1;
+						if (r->font_height / 20 != found_run->font_height / 20) mix_size = 1;
+						if (strcmp(r->font_name, found_run->font_name) != 0) mix_font = 1;
+						if (strcmp(r->href, found_run->href) != 0) mix_url = 1;
+						if (r->bold != found_run->bold) mix_bold = 1;
+						if (r->italic != found_run->italic) mix_italic = 1;
+						if (r->underline != found_run->underline) mix_underline = 1;
 					}
+					// A query that covers only a paragraph break reads the break's
+					// own (paragraph) format.
+					if (found_run == NULL && marker_run != NULL && num_args >= 1) found_run = marker_run;
 					if (found_run != NULL) {
+						ActionVar null_val = {0};
+						null_val.type = ACTION_STACK_VALUE_NULL;
 						// Override color from format run
-						ActionVar color_val = {0};
-						color_val.type = ACTION_STACK_VALUE_F64;
-						color_val.data.numeric_value = *(u64*)&(double){(double)found_run->color};
-						setProperty(app_context, tf, "color", 5, &color_val);
+						if (mix_color) {
+							setProperty(app_context, tf, "color", 5, &null_val);
+						} else {
+							ActionVar color_val = {0};
+							color_val.type = ACTION_STACK_VALUE_F64;
+							color_val.data.numeric_value = *(u64*)&(double){(double)found_run->color};
+							setProperty(app_context, tf, "color", 5, &color_val);
+						}
 						// Override font attributes
-						if (found_run->font_name[0] != '\0') {
+						if (mix_font) {
+							setProperty(app_context, tf, "font", 4, &null_val);
+						} else if (found_run->font_name[0] != '\0') {
 							u32 fn_u16_len;
 							const uint16_t* fn_u16 = utf8_to_u16(app_context, found_run->font_name,
 								(u32)strlen(found_run->font_name), &fn_u16_len);
@@ -73529,55 +75017,46 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
 							font_val.data.string_data.owns_memory = 0;
 							setProperty(app_context, tf, "font", 4, &font_val);
 						}
-						{
+						if (mix_size) {
+							setProperty(app_context, tf, "size", 4, &null_val);
+						} else {
 							ActionVar size_val = {0};
 							size_val.type = ACTION_STACK_VALUE_F64;
 							size_val.data.numeric_value = *(u64*)&(double){(double)(found_run->font_height / 20)};
 							setProperty(app_context, tf, "size", 4, &size_val);
 						}
-						// For bold/italic/underline: if getTextFormat() has no args (whole text),
-						// check if all runs agree; if mixed, keep null from createTextFormatFromField
-						int biu_uniform_bold = 1, biu_uniform_italic = 1, biu_uniform_underline = 1;
-						if (num_args < 1) {
-							u8 ref_bold = found_run->bold;
-							u8 ref_italic = found_run->italic;
-							u8 ref_underline = found_run->underline;
-							for (u32 ri = 0; ri < run_table->run_count; ri++) {
-								TFRun* r = &run_table->runs[ri];
-								if (r->length == 0) continue;
-								if (r->length == 1 && r->start < run_table->text_len &&
-								    (run_table->text[r->start] == SENTINEL_TAG_BREAK || run_table->text[r->start] == SENTINEL_BR_BREAK))
-									continue;
-								if (r->bold != ref_bold) biu_uniform_bold = 0;
-								if (r->italic != ref_italic) biu_uniform_italic = 0;
-								if (r->underline != ref_underline) biu_uniform_underline = 0;
-							}
+						// The run's <a href> (getTextFormat never copied it, so `url`
+						// was always "").
+						if (mix_url) {
+							setProperty(app_context, tf, "url", 3, &null_val);
+						} else if (found_run->href[0] != '\0') {
+							u32 _u_len;
+							const uint16_t* _u16 = utf8_to_u16(app_context, found_run->href,
+								(u32)strlen(found_run->href), &_u_len);
+							ActionVar url_val = {0};
+							url_val.type = ACTION_STACK_VALUE_STRING;
+							url_val.str_size = _u_len;
+							url_val.data.string_data.heap_ptr = (uint16_t*)_u16;
+							url_val.data.string_data.owns_memory = 0;
+							setProperty(app_context, tf, "url", 3, &url_val);
 						}
-						if (biu_uniform_bold) {
-							ActionVar bold_val = {0};
-							bold_val.type = ACTION_STACK_VALUE_BOOLEAN;
-							bold_val.data.numeric_value = found_run->bold;
-							setProperty(app_context, tf, "bold", 4, &bold_val);
-						}
-						if (biu_uniform_italic) {
-							ActionVar italic_val = {0};
-							italic_val.type = ACTION_STACK_VALUE_BOOLEAN;
-							italic_val.data.numeric_value = found_run->italic;
-							setProperty(app_context, tf, "italic", 6, &italic_val);
-						}
-						if (biu_uniform_underline) {
-							ActionVar underline_val = {0};
-							underline_val.type = ACTION_STACK_VALUE_BOOLEAN;
-							underline_val.data.numeric_value = found_run->underline;
-							setProperty(app_context, tf, "underline", 9, &underline_val);
-						}
+						ActionVar b_val = {0};
+						b_val.type = ACTION_STACK_VALUE_BOOLEAN;
+						b_val.data.numeric_value = found_run->bold;
+						setProperty(app_context, tf, "bold", 4, mix_bold ? &null_val : &b_val);
+						b_val.data.numeric_value = found_run->italic;
+						setProperty(app_context, tf, "italic", 6, mix_italic ? &null_val : &b_val);
+						b_val.data.numeric_value = found_run->underline;
+						setProperty(app_context, tf, "underline", 9, mix_underline ? &null_val : &b_val);
+						if (mix_color) gtf_color_mixed = 1;
 					}
 				}
 			}
 			// Override color with current textColor from dynamic_props
 			// Only for whole-text getTextFormat() (no args) — range queries use format run colors
 			// Only when field has text (empty fields return null for color)
-			if (num_args < 1 && has_text && mc->dynamic_props != NULL) {
+			// (A mixed-color range stays null.)
+			if (num_args < 1 && has_text && !gtf_color_mixed && mc->dynamic_props != NULL) {
 				ActionVar* tc_prop = getProperty((ASObject*) mc->dynamic_props, "textColor", 9);
 				if (tc_prop != NULL && tc_prop->type == ACTION_STACK_VALUE_F64) {
 					setProperty(app_context, tf, "color", 5, tc_prop);
@@ -75132,6 +76611,7 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
 				DrawingState* ds = getOrCreateDrawingState(mc);
 				drawingEnsurePen(ds);   // implicit start at the origin
 				float h = ds->has_line ? ds->line_w : 0.0f;
+				if (g_swf_version >= 8) h *= 0.5f; // SWF8+: half thickness per side (SWF<=7: full)
 				if (ds->pen_set) {
 					drawingUpdateBounds(mc, ds->pen_x - h, ds->pen_y - h);
 					drawingUpdateBounds(mc, ds->pen_x + h, ds->pen_y + h);
@@ -75157,6 +76637,7 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
 				DrawingState* ds = getOrCreateDrawingState(mc);
 				drawingEnsurePen(ds);   // implicit start at the origin
 				float h = ds->has_line ? ds->line_w : 0.0f;
+				if (g_swf_version >= 8) h *= 0.5f; // SWF8+: half thickness per side (SWF<=7: full)
 				if (ds->pen_set) {
 					drawingUpdateBounds(mc, ds->pen_x - h, ds->pen_y - h);
 					drawingUpdateBounds(mc, ds->pen_x + h, ds->pen_y + h);
@@ -75678,11 +77159,12 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
 						if (_rmc_unload_func != NULL) _rmc_has_unload = 1;
 					}
 				}
-				// Queue onUnload handler for deferred firing at ShowFrame (matches Flash behavior)
+				// Queue onUnload handlers for deferred firing at ShowFrame (matches
+				// Flash behavior): children's subtrees first, then this clip
+				// (Flash fp10 / Ruffle avm1_unload post-order).
+				queueSubtreeOnUnloadsPostOrder(mc, 0);
 				if (_rmc_unload_func != NULL)
 					queueOnUnload(_rmc_unload_func, mc);
-				// Recursively queue onUnload handlers for children
-				queueChildOnUnloads(mc);
 
 				// Defer removal when this clip OR a descendant defines onUnload.
 				// When deferred ONLY because of a descendant (clip itself has no
@@ -78095,6 +79577,7 @@ void actionFlushDeferredRollEvents(SWFAppContext* app_context)
 
 // Fire focus change events and update g_focused_mc.
 // Fires: old_mc.onKillFocus(newFocus), new_mc.onSetFocus(oldFocus), Selection.broadcastMessage("onSetFocus").
+static void selection_broadcast_on_set_focus(SWFAppContext* app_context, MovieClip* old_mc, MovieClip* new_mc);
 static void selection_do_focus_change(SWFAppContext* app_context, MovieClip* old_mc, MovieClip* new_mc)
 {
 	if (old_mc == new_mc) return;
@@ -78129,6 +79612,14 @@ static void selection_do_focus_change(SWFAppContext* app_context, MovieClip* old
 	// Mouse click focus does NOT select all — it places the caret.
 	g_tf_select_all = 0;
 	// 4. Selection.broadcastMessage("onSetFocus", old_path, new_path)
+	selection_broadcast_on_set_focus(app_context, old_mc, new_mc);
+}
+
+// Selection.broadcastMessage("onSetFocus", old, new) — step 4 above, shared with
+// the cross-VM focus seam (actionAvm1UnderAvm2FocusChange), which also
+// broadcasts focus changes that involve no AVM1 object at all.
+static void selection_broadcast_on_set_focus(SWFAppContext* app_context, MovieClip* old_mc, MovieClip* new_mc)
+{
 	if (!g_selection_obj) return;
 	static const uint16_t s_onSetFocus_u16[] = {
 		'o','n','S','e','t','F','o','c','u','s'
@@ -79108,8 +80599,15 @@ void actionMouseClickFocus(SWFAppContext* app_context)
 // child_mc_cache in front of the field it contains, and the AVM2 pick has
 // already decided the click is AVM1's, so the scan skips clips that could
 // never take click focus. The pure-AVM1 scan (flag 0) is unchanged.
-static void mouse_click_focus_at(SWFAppContext* app_context, float mx, float my,
-                                 int click_focusable_only)
+//
+// It is three pieces: the hit scan, the focus decision and the caret. The
+// AVM1-under-AVM2 path makes the focus decision on the AVM2 side (one focus
+// tracker for both VMs, Ruffle focus_tracker.rs) and uses the other two
+// pieces through the seams at the end of this section.
+//
+// The hit scan half: the frontmost clip under stage pixel (mx, my).
+static MovieClip* click_focus_scan(SWFAppContext* app_context, float mx, float my,
+                                   int click_focusable_only)
 {
 	// Find the frontmost MC that was hit by the click
 	// Iterate in reverse (highest depth = frontmost) to find topmost hit
@@ -79155,23 +80653,14 @@ static void mouse_click_focus_at(SWFAppContext* app_context, float mx, float my,
 		}
 	}
 
-	MovieClip* old_focused = g_focused_mc;
-	if (hit_mc != NULL && mc_is_focusable_by_click(hit_mc)) {
-		if (hit_mc != g_focused_mc)
-			selection_do_focus_change(app_context, g_focused_mc, hit_mc);
-	} else {
-		// Clicked non-focusable or empty area: only clear focus if the
-		// current focus was itself mouse-focusable (i.e., a text field).
-		// Focus set by Tab or Selection.setFocus() on non-mouse-focusable
-		// objects (buttons, MCs) is NOT cleared by clicking elsewhere.
-		if (g_focused_mc != NULL && mc_is_focusable_by_click(g_focused_mc))
-			selection_do_focus_change(app_context, g_focused_mc, NULL);
-	}
-	// When focus changed during mouse-down, fire deferred rollOut on any
-	// previously-hovered MC.  Matches Ruffle's roll_over() in focus_tracker.
-	if (g_focused_mc != old_focused)
-		queue_hover_rollout_on_focus_change();
+	return hit_mc;
+}
 
+// The caret half of mouse_click_focus_at: place the caret of the focused
+// text field at the click point.
+static void click_focus_place_caret(SWFAppContext* app_context, float mx, float my)
+{
+	(void) app_context;
 	// Position caret at click location within text field
 	if (g_focused_mc != NULL && g_focused_mc->ng_textfield_idx >= 0) {
 		float x1, y1, x2, y2;
@@ -79218,6 +80707,147 @@ static void mouse_click_focus_at(SWFAppContext* app_context, float mx, float my,
 		}
 	}
 }
+
+static void mouse_click_focus_at(SWFAppContext* app_context, float mx, float my,
+                                 int click_focusable_only)
+{
+	MovieClip* hit_mc = click_focus_scan(app_context, mx, my, click_focusable_only);
+
+	MovieClip* old_focused = g_focused_mc;
+	if (hit_mc != NULL && mc_is_focusable_by_click(hit_mc)) {
+		if (hit_mc != g_focused_mc)
+			selection_do_focus_change(app_context, g_focused_mc, hit_mc);
+	} else {
+		// Clicked non-focusable or empty area: only clear focus if the
+		// current focus was itself mouse-focusable (i.e., a text field).
+		// Focus set by Tab or Selection.setFocus() on non-mouse-focusable
+		// objects (buttons, MCs) is NOT cleared by clicking elsewhere.
+		if (g_focused_mc != NULL && mc_is_focusable_by_click(g_focused_mc))
+			selection_do_focus_change(app_context, g_focused_mc, NULL);
+	}
+	// When focus changed during mouse-down, fire deferred rollOut on any
+	// previously-hovered MC.  Matches Ruffle's roll_over() in focus_tracker.
+	if (g_focused_mc != old_focused)
+		queue_hover_rollout_on_focus_change();
+
+	click_focus_place_caret(app_context, mx, my);
+}
+
+#ifdef SWF_AVM2
+// ---------------------------------------------------------------------------
+// Cross-VM focus seams (session 23, leg F). Flash/Ruffle keep ONE focus
+// tracker for both VMs (focus_tracker.rs): its slot can hold an AVM2 object or
+// an AVM1 one. Ours is split: AVM2 owns `g_stage_focus` (avm2_display.c) and
+// AVM1 owns `g_focused_mc`. Under an AVM2 root the AVM2 side drives every focus
+// change through the seams below, so the two slots behave as one (at most one
+// of them is set), and the AVM1 half of FocusTracker::set_internal — the AVM1
+// onKillFocus/onSetFocus handlers and the Selection broadcast — runs here.
+// All are no-ops until an AVM1 child has booted. Header-free, like the other
+// AVM1-under-AVM2 seams: avm2_display.c declares them itself.
+// ---------------------------------------------------------------------------
+
+// The AVM1 half of the focus slot (NULL: no AVM1 object holds focus).
+void* actionAvm1UnderAvm2Focus(void)
+{
+	if (!g_avm1_under_avm2_ready) return NULL;
+	return g_focused_mc;
+}
+
+// Ruffle is_focusable_by_mouse for an AVM1 object: a selectable or editable
+// text field (edit_text.rs:3175); never an AVM1 clip or button.
+int actionAvm1UnderAvm2FocusableByMouse(void* mc)
+{
+	return mc_is_focusable_by_click((MovieClip*) mc);
+}
+
+// The AVM1 object a left press at stage pixel (x, y) lands on, for focus, when
+// the AVM2 pick already handed the press to AVM1. `*focusable` reports
+// is_focusable_by_mouse for it.
+void* actionAvm1UnderAvm2FocusCandidate(SWFAppContext* app_context, float x, float y,
+                                        int* focusable)
+{
+	*focusable = 0;
+	if (!g_avm1_under_avm2_ready || g_avm1u2_count == 0) return NULL;
+	Avm1ChildSwap swap;
+	avm1UnderAvm2EnterChild(app_context, &swap);
+	MovieClip* hit = click_focus_scan(app_context, x, y, 1);
+	avm1UnderAvm2LeaveChild(&swap);
+	if (hit != NULL) *focusable = mc_is_focusable_by_click(hit);
+	return hit;
+}
+
+// The AVM1 half of FocusTracker::set_internal: `new_mc` is the AVM1 object
+// that now holds focus (NULL when the new focus is AVM2 or nothing). Runs
+// old.onKillFocus(new) / new.onSetFocus(old) with AVM2 objects crossing as
+// null (InteractiveObject::call_focus_handler's object1_or_null), then the
+// Selection broadcast, which fires for EVERY focus change — an AVM2-only
+// change included, with both arguments null. `by_mouse` replays the
+// mouse-path hover reset mouse_click_focus_at does.
+void actionAvm1UnderAvm2FocusChange(SWFAppContext* app_context, void* new_mc, int by_mouse)
+{
+	if (!g_avm1_under_avm2_ready || g_avm1u2_count == 0) return;
+	Avm1ChildSwap swap;
+	avm1UnderAvm2EnterChild(app_context, &swap);
+	MovieClip* old_mc = g_focused_mc;
+	MovieClip* nmc = (MovieClip*) new_mc;
+	if (old_mc != nmc) {
+		// No AVM1 roll queueing on a key change: Ruffle's roll_over bails
+		// whenever the hovered object or the new focus is AVM2, which is the
+		// only shape this seam serves that it could tell apart.
+		selection_do_focus_change(app_context, old_mc, nmc);
+		if (by_mouse) queue_hover_rollout_on_focus_change();
+		// Key / programmatic focus selects a text field's whole text
+		// (FocusTracker::update_edittext_selection, AVM1 fields only).
+		if (!by_mouse && nmc != NULL && MC_IS_TEXTFIELD(nmc)) {
+			g_tf_select_all = 1;
+			g_selection_begin = 0;
+			g_selection_caret = 0;
+			g_selection_end = 0;
+		}
+	} else {
+		selection_broadcast_on_set_focus(app_context, NULL, NULL);
+	}
+	avm1UnderAvm2LeaveChild(&swap);
+}
+
+// The caret half of a press the AVM2 pick handed to AVM1 (the focus half ran
+// on the AVM2 side, before the AVM2 mouseDown).
+static void avm1UnderAvm2ClickCaret(SWFAppContext* app_context, float x, float y)
+{
+	click_focus_place_caret(app_context, x, y);
+}
+
+// AVM2 fill_tab_order descends into an AVM1Movie (Ruffle keeps the AVM1 root
+// in the same display tree). Appends the AVM1 child's tabbable objects in
+// natural order: `xy` receives each one's global top-left in stage pixels
+// (relative to the AVM1 root), `tab_index` its explicit tabIndex (INT_MIN if
+// none). Returns the count.
+int actionAvm1UnderAvm2TabCollect(SWFAppContext* app_context, void** out, float* xy,
+                                  int* tab_index, int max)
+{
+	if (!g_avm1_under_avm2_ready || g_avm1u2_count == 0 || max <= 0) return 0;
+	MovieClip* r = g_avm1u2[0].mc;
+	if (r == NULL || r->depth == INT_MIN || r->unloaded) return 0;
+	if (!mc_get_tab_children(r)) return 0;
+	DisplayObject* d = (DisplayObject*) r->display_obj;
+	if (d == NULL || d->sprite_display_list == NULL) return 0;
+	Avm1ChildSwap swap;
+	avm1UnderAvm2EnterChild(app_context, &swap);
+	MovieClip* list[MAX_CHILD_MOVIECLIPS];
+	int n = 0;
+	int cap = max < MAX_CHILD_MOVIECLIPS ? max : MAX_CHILD_MOVIECLIPS;
+	tab_collect_recursive(app_context, d->sprite_display_list, d->sprite_max_depth,
+	                      r, 0.0f, 0.0f, 1.0f, 1.0f, list, &n, cap);
+	for (int i = 0; i < n; i++) {
+		out[i] = list[i];
+		xy[2 * i] = list[i]->x;
+		xy[2 * i + 1] = list[i]->y;
+		tab_index[i] = mc_get_explicit_tab_index(list[i]);
+	}
+	avm1UnderAvm2LeaveChild(&swap);
+	return n;
+}
+#endif  // SWF_AVM2
 
 // ---------------------------------------------------------------------------
 // Text field drag selection
@@ -79356,7 +80986,7 @@ static void call_function_with_this(SWFAppContext* app_context, ASFunction* func
 // tf_mc = the text field MC that was clicked. Resolution scope is tf_mc->parent.
 static void handle_asfunction(SWFAppContext* app_context, const char* href, MovieClip* tf_mc)
 {
-	if (strncmp(href, "asfunction:", 11) != 0) return;
+	if (strncasecmp(href, "asfunction:", 11) != 0) return;
 	const char* address = href + 11;
 	if (address[0] == '\0') return;
 
@@ -79486,13 +81116,35 @@ void actionTextFieldDragEnd(SWFAppContext* app_context)
 	float my = app_context->mouse.stage_y / 20.0f;
 	for (int i = child_mc_count - 1; i >= 0; i--) {
 		MovieClip* mc = child_mc_cache[i];
-		if (mc == NULL || mc->ng_textfield_idx < 0) continue;
+		// Dynamic (createTextField, idx -2) fields carry links too
+		// (avm1/edittext_asfunction_case_insensitive).
+		if (mc == NULL || !(mc->ng_textfield_idx >= 0 || mc->ng_textfield_idx == -2)) continue;
 		float x1, y1, x2, y2;
 		if (!mc_get_pixel_aabb_ng(mc, &x1, &y1, &x2, &y2)) continue;
 		if (mx < x1 || mx > x2 || my < y1 || my > y2) continue;
 		// Mouse hit this text field — check for href
 		TFRunTable* table = tf_find_table(mc);
 		if (table == NULL) continue;
+		if (mc->ng_textfield_idx == -2) {
+			// No static record: hit-test from the field's own format.
+			char _dyn_utf8[4096];
+			u16 _d_fid, _d_fh; s16 _d_ld;
+			int _d_ww, _d_fwt, _d_lm, _d_rm, _d_ind;
+			size_t _d_len = extractTextFieldParams(app_context, mc, _dyn_utf8,
+				&_d_fid, &_d_fh, &_d_ld, &_d_ww, &_d_fwt, &_d_lm, &_d_rm, &_d_ind);
+			setDeviceFontModeForMC(mc);
+			int _d_idx = ng_getCharIndexAtPointFont(_d_fid, _d_fh, _d_ld,
+				(u16)(_d_lm > 0 ? _d_lm : 0),
+				mx - x1 + ng_get_textfield_scroll_x(mc) / 20.0f + tf_view_hscroll_px(mc),
+				my - y1, _dyn_utf8, _d_len, tf_view_scroll_lines(mc));
+			if (_d_idx < 0) continue;
+			TFRun* _d_run = tf_find_run_at_index(table, (u32)_d_idx);
+			if (_d_run != NULL && _d_run->href[0] != '\0') {
+				handle_asfunction(app_context, _d_run->href, mc);
+				return;
+			}
+			continue;
+		}
 		float local_x = mx - x1 + ng_get_textfield_scroll_x(mc) / 20.0f;
 		float local_y = my - y1;
 		// Get text for char index calculation
