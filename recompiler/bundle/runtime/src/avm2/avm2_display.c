@@ -31,6 +31,7 @@
 #include <avm2/avm2_filters.h>
 #include <tesselator.h>  // T4 Part B: runtime Graphics tessellation (libtess2)
 #include <curve_flatten.h>  // w2-gfx-flatten: lyon/Levien quadratic flattening
+#include <stroke_snap.h>    // s28 n-drawapi-stroke-snap: Flash device-space stroke rule
 #include <gradient_ramp.h>  // w2-gfx-gradient: Ruffle CommonGradient::new ramp walk
 #include <memory/heap.h>
 
@@ -258,6 +259,28 @@ static void fs_cleanup_push(Avm2Context* ctx, Avm2Object* obj)
 		g_fs_cleanup_cap = nc;
 	}
 	g_fs_cleanup[g_fs_cleanup_count++] = obj;
+}
+
+// s30 w1-rm-avm2 (FP32 golden timeline/swf_9_frame_script_dynamic_goto):
+// in SWF<=9 a goto that RUNS (not queued) during the frame-script phase
+// has no nested frame (run_inner_goto_frame returns early), and Ruffle
+// leaves the target frame's script for the next tick's pass. Flash runs it
+// at the tail of the CURRENT pass: the clip joins the frame-script cleanup
+// queue, behind the entries already on it. A clip already queued (a
+// queued self-goto being flushed) is not pushed twice.
+static void swf9_goto_cleanup_push(Avm2Context* ctx, Avm2Object* obj,
+                                   Avm2DisplayObjectExt* ext)
+{
+	if (ctx->frame_phase != PHASE_FRAME_SCRIPTS) return;
+	uint32_t f = ext->current_frame;
+	if (f >= ext->frame_script_cap
+	    || ext->frame_scripts[f].kind != AVM2_VALUE_OBJECT) return;
+	for (uint32_t i = 0; i < g_fs_cleanup_count; i++)
+	{
+		if (g_fs_cleanup[i] == obj) return;
+	}
+	fs_cleanup_push(ctx, obj);
+	avm2_display_mark_frame_work(ctx, obj);
 }
 
 // Class -> SymbolClass char binding (built at stage build).
@@ -575,14 +598,19 @@ static void resolve_static_text(Avm2DisplayObjectExt* ext, uint16_t char_id)
 
 // Resolve a placed character's renderable shape geometry onto its ext.
 // Called at place-time so the render walk needs no per-frame lookup. Clears
-// the range for anything that isn't a renderable shape (sprite, bitmap-fill
-// shape, script-created, or unresolved char). "Renderable" = solid (T1),
-// stroke (T2), and gradient (T3) fills; bitmap-fill shapes stay deferred.
+// the range for anything that isn't a renderable shape (sprite, script-created,
+// unresolved char, or a LOADED CHILD's bitmap-fill shape). renderable 1 =
+// solid (T1) / stroke (T2) / gradient (T3) only; 2 = also has a bitmap fill
+// (0x40-0x43, s26 w2-tail-bitmap-draw), whose style id indexes the ROOT's
+// embedded-bitmap table (avm2_render_init's static upload, the CPU arm's
+// avm2_cpu_raster_embedded_rgba). A child movie's ids are movie-local and it
+// has no static bitmap slots yet, so its bitmap-fill shapes stay undrawn.
 static void resolve_shape_geom(Avm2DisplayObjectExt* ext, uint16_t char_id)
 {
 	const Avm2MovieTables* owner = NULL;
 	const Avm2ShapeGeom* sg = shape_geom_for_in(char_id, &owner);
-	if (sg != NULL && sg->renderable && sg->vert_count > 0)
+	if (sg != NULL && sg->renderable != 0 && sg->vert_count > 0
+	    && (sg->renderable != 2 || owner == NULL))
 	{
 		// This is the AVM2 twin of tagDefineShape's re-base: the one moment
 		// the DEFINING movie is known. Both offsets are numbered from 0 in
@@ -907,6 +935,7 @@ static Rect display_self_bounds(const Avm2DisplayObjectExt* ext)
 }
 
 // bounds_with_transform: self bounds + children, all through `m`.
+static Avm2Class* g_textline_class;   // defined with the TextLine alloc hook
 static void bounds_with_transform(Avm2Context* ctx, Avm2Object* obj,
                                   const Mat* m, Rect* acc)
 {
@@ -943,6 +972,17 @@ static void bounds_with_transform(Avm2Context* ctx, Avm2Object* obj,
 				self.xmax = (double) bw * 20.0;
 				self.ymin = 0;
 				self.ymax = (double) bh * 20.0;
+			}
+		}
+		// flash.text.engine.TextLine: its laid-out logical box (advances x
+		// ascent+descent, avm2_text.c tl_layout_box) is its own content.
+		if (obj->cls == g_textline_class && g_textline_class != NULL)
+		{
+			Rect lb;
+			if (avm2_text_textline_box(obj, &lb.xmin, &lb.xmax, &lb.ymin, &lb.ymax))
+			{
+				lb.valid = 1;
+				rect_union_xform(acc, &lb, m);
 			}
 		}
 		rect_union_xform(acc, &self, m);
@@ -1944,7 +1984,11 @@ static void set_blend_mode_name(Avm2Context* ctx, Avm2Object* obj, const char* n
 	avm2_object_set_dynamic(ctx, obj, "__blendMode", 11,
 		avm2_string(avm2_string_from_literal(ctx, name)))->dont_enum = 1;
 	Avm2DisplayObjectExt* bext = avm2_display_ext_of(ctx, obj);
-	if (bext != NULL) bext->blend_mode_id = blend_mode_id_from_name(name);
+	if (bext != NULL)
+	{
+		bext->blend_mode_id = blend_mode_id_from_name(name);
+		bext->blend_shader_on = 0;
+	}
 }
 
 static void set_cache_as_bitmap(Avm2Context* ctx, Avm2Object* obj, int on)
@@ -2162,6 +2206,15 @@ static void run_remove_op(Avm2Context* ctx, Avm2Object* parent, const Avm2Timeli
 	}
 	else
 	{
+		// s30 w1-rm-avm2 (FP32 golden from_shumway/MaskTest-3): a RemoveObject
+		// tag that removes an object serving as an AS3 mask breaks the pair,
+		// so the maskee's `mask` reads null afterwards (Ruffle keeps it).
+		if (cext != NULL && cext->maskee != NULL)
+		{
+			Avm2DisplayObjectExt* mee = avm2_display_ext_of(ctx, cext->maskee);
+			if (mee != NULL && mee->mask == child) mee->mask = NULL;
+			cext->maskee = NULL;
+		}
 		full_remove_child(ctx, pext, child);
 	}
 }
@@ -2582,11 +2635,18 @@ static void on_construction_complete(Avm2Context* ctx, Avm2Object* obj)
 // defers with it, so a later stop()/play() inside the same frame script no
 // longer wins. Pre-fix, `playing` was assigned unconditionally at the top of
 // goto_frame.
+#define MC_GOTO_PLAY_FLAG 2
+static void mc_set_programmatically_played(Avm2DisplayObjectExt* ext);
 static void mc_goto_frame_now(Avm2Context* ctx, Avm2Object* obj,
                               Avm2DisplayObjectExt* ext, uint16_t frame,
                               int stop)
 {
-	ext->playing = stop ? 0 : 1;
+	// stop: 0 = play, 1 = stop, MC_GOTO_PLAY_FLAG = play + set the isPlaying
+	// flag when the goto RUNS (gotoAndPlay/nextScene/prevScene; a queued one
+	// leaves isPlaying unchanged until it is flushed, Flash
+	// avm2/goto_scene_isplaying, goto_framescript_queued/swf13).
+	if (stop == MC_GOTO_PLAY_FLAG) mc_set_programmatically_played(ext);
+	ext->playing = (stop == 1) ? 0 : 1;
 	// In AS3 a no-op goto still has user-visible side effects, so it runs.
 	if (frame != ext->current_frame)
 	{
@@ -2604,10 +2664,38 @@ static void mc_goto_frame_now(Avm2Context* ctx, Avm2Object* obj,
 	}
 }
 
+// s30 w1-rm-avm2 R2 (FP32 goldens timeline/swf_9_event_goto_frame_script,
+// avm2/swf_9_goto_in_construct_frame): a SWF<=9 goto has no nested frame,
+// so the children it places stay unconstructed until the next Construct
+// phase in Ruffle. Flash constructs them in the frame-script pass, right
+// before the parent's own frame script runs (the goto in a frameConstructed
+// or addedToStage handler: the child's constructor traces precede the
+// parent's target-frame script). A child constructed here gets its pending
+// frame script like a Construct-phase child.
+static void swf9_construct_goto_children(Avm2Context* ctx,
+                                         Avm2DisplayObjectExt* ext)
+{
+	if (ctx->swf_version > 9 || ctx->frame_phase != PHASE_FRAME_SCRIPTS) return;
+	if (ext->running_construct_frame) return;
+	for (uint32_t i = 0; i < ext->render_len; i++)
+	{
+		Avm2Object* child = ext->render_list[i];
+		Avm2DisplayObjectExt* cext = display_ext_fast(child);
+		if (cext == NULL || cext->constructed || cext->manual_frame_construct)
+		{
+			continue;
+		}
+		construct_frame_obj(ctx, child);
+		cext = display_ext_fast(child);
+		if (cext != NULL && cext->constructed) check_has_pending_script(cext);
+	}
+}
+
 static void run_local_frame_scripts(Avm2Context* ctx, Avm2Object* obj)
 {
 	Avm2DisplayObjectExt* ext = avm2_display_ext_of(ctx, obj);
 	if (ext == NULL || !ext->constructed) return;
+	swf9_construct_goto_children(ctx, ext);
 	if (ext->has_pending_script && !ext->executing_frame_script)
 	{
 		uint32_t frame_id = ext->queued_script_frame;
@@ -3277,6 +3365,7 @@ static void run_goto(Avm2Context* ctx, Avm2Object* obj, uint16_t frame, int is_i
 		if (ctx->swf_version <= 9)
 		{
 			ext->skip_next_enter_frame = 1;
+			swf9_goto_cleanup_push(ctx, obj, ext);
 		}
 		else
 		{
@@ -3312,7 +3401,8 @@ static void mc_goto_frame(Avm2Context* ctx, Avm2Object* obj, uint16_t frame, int
 		// The play/stop is queued with the frame and applied by
 		// mc_goto_frame_now when the queue is flushed.
 		ext->queued_goto_frame = frame;
-		ext->queued_goto_stop = stop ? 1 : 0;
+		ext->queued_goto_stop = (stop == MC_GOTO_PLAY_FLAG) ? MC_GOTO_PLAY_FLAG
+		                      : (stop ? 1 : 0);
 		if (frame < ext->frame_script_cap
 		    && ext->frame_scripts[frame].kind == AVM2_VALUE_OBJECT)
 		{
@@ -3356,22 +3446,46 @@ static void render_apply_text_bounds(Avm2Context* ctx, Avm2Object* obj,
 
 // ---------------------------------------------------------------------------
 // Timers: flash.utils setTimeout/setInterval + the flash.utils.Timer class.
-// Ported from Ruffle core/src/timer.rs: ONE priority-ordered list on a µs
-// clock, fired at the TAIL of each tick (Ruffle runs update_timers AFTER
-// run_frame). tick_time fires when strictly < cur_time; intervals clamp to
-// MIN_INTERVAL; MAX_TICKS caps ticks per frame. AS3 Timer entries carry a
-// timer_obj and fire through timer_on_update (currentCount++/dispatch/
-// stop-on-complete); setTimeout/setInterval entries call a plain function
-// whose boolean return cancels an interval (Ruffle Timer.as _onUpdateClosure).
+// Ported from Ruffle core/src/timer.rs: ONE list on a µs clock, fired at the
+// TAIL of each tick (Ruffle runs update_timers AFTER run_frame). tick_time
+// fires when strictly < cur_time; intervals clamp to MIN_INTERVAL. AS3 Timer
+// entries carry a timer_obj and fire through timer_on_update (currentCount++/
+// dispatch/stop-on-complete); setTimeout/setInterval entries call a plain
+// function whose boolean return cancels an interval (Ruffle Timer.as
+// _onUpdateClosure).
+//
+// s28 w3-new-timer-rows (FP32 goldens avm2/timer_tie_order,
+// timer_checks_per_frame, timer_timeout_ids; Ruffle 72d054edd):
+// * every entry has a never-reused sequence number (`seq`); timers due at
+//   the same instant, and every OVERDUE batch, run in seq (creation) order.
+//   Changing a running Timer's delay gives it a new seq (Flash runs it after
+//   the timers created before the change);
+// * flash.utils.Timer does NOT use up setTimeout/setInterval ids (id 0 = no
+//   id; Timer entries are found by seq only, clearTimeout never sees them);
+// * getTimer() is the timer clock, and a busy loop moves it: past the first
+//   AVM2_TIMER_FREE_GETTIMER calls in a tick each call advances the clock
+//   1 ms (Ruffle's AVM1 time_offset heuristic; before this a
+//   `while (getTimer() - start < 50) {}` never ended — the two tie_order /
+//   checks_per_frame TIMEOUTs);
+// * timers made overdue by such busy code run ONCE each, in seq order, at
+//   the next check (timer_run_overdue_pass): right after the enterFrame
+//   broadcast and at the start of the tick tail (Flash checks there:
+//   timer_checks_per_frame), and after a tail callback that moved the clock.
+//   A late interval is rescheduled from now (missed periods skipped). The
+//   idle stretch to the frame's end keeps the per-due-time catch-up (Flash
+//   polls timers continuously while idle; no MAX_TICKS cap, as in the AVM1
+//   clock after s27 w2b-timers-tail).
 // ---------------------------------------------------------------------------
 
 #define AVM2_TIMER_MIN_INTERVAL 10       // ms (Ruffle Timers::MIN_INTERVAL)
-#define AVM2_TIMER_MAX_TICKS    10       // per frame (Ruffle Timers::MAX_TICKS)
+#define AVM2_TIMER_SANITY_TICKS 1000000  // hang guard only (no per-frame cap)
 #define AVM2_TIMER_SCALE        1000ULL  // µs per ms (Ruffle Timers::TIMER_SCALE)
+#define AVM2_TIMER_FREE_GETTIMER 20      // getTimer calls per tick that cost no time
 
 typedef struct Avm2TimerEntry
 {
-	int32_t id;
+	int32_t id;           // setTimeout/setInterval id; 0 for an AS3 Timer
+	uint64_t seq;         // creation order (never reused, never 0)
 	uint64_t tick_time;   // µs, absolute next fire
 	uint64_t interval;    // µs
 	uint8_t is_timeout;   // one-shot (setTimeout)
@@ -3385,7 +3499,10 @@ typedef struct Avm2TimerEntry
 static Avm2TimerEntry g_avm2_timers[256];
 static uint32_t g_avm2_timer_count;
 static int32_t g_avm2_timer_next_id;    // pre-incremented; Ruffle never issues 0
+static uint64_t g_avm2_timer_last_seq;
 static uint64_t g_avm2_timer_cur_time;  // µs
+static uint64_t g_avm2_timer_frame_end; // µs, scheduled end of the current frame
+static uint32_t g_avm2_gettimer_calls;  // getTimer calls this tick
 
 double avm2_timer_elapsed_ms(void)
 {
@@ -3400,7 +3517,7 @@ typedef struct Avm2TimerObjExt
 	double delay;
 	int32_t repeat_count;
 	int32_t current_count;
-	int32_t timer_entry_id;  // 0 = not running (running getter)
+	uint64_t timer_entry_seq;  // 0 = not running (running getter)
 } Avm2TimerObjExt;
 
 static Avm2TimerObjExt* timer_obj_ext(Avm2Object* obj)
@@ -3408,18 +3525,24 @@ static Avm2TimerObjExt* timer_obj_ext(Avm2Object* obj)
 	return obj != NULL ? (Avm2TimerObjExt*) obj->native_ext : NULL;
 }
 
-// Register a new list entry; interval clamps to MIN_INTERVAL. Returns the id.
-static int32_t timer_list_add(int32_t interval_ms, int is_timeout,
-                              Avm2Object* timer_obj, Avm2Value fn,
-                              const Avm2Value* args, uint32_t argc)
+// Register a new list entry; interval clamps to MIN_INTERVAL. Only a
+// setTimeout/setInterval entry (timer_obj == NULL) takes an id. Returns the
+// entry (NULL when the table is full).
+static Avm2TimerEntry* timer_list_add(int32_t interval_ms, int is_timeout,
+                                      Avm2Object* timer_obj, Avm2Value fn,
+                                      const Avm2Value* args, uint32_t argc)
 {
-	if (g_avm2_timer_count >= 256) return 0;
+	if (g_avm2_timer_count >= 256) return NULL;
 	if (interval_ms < AVM2_TIMER_MIN_INTERVAL) interval_ms = AVM2_TIMER_MIN_INTERVAL;
 	uint64_t interval = (uint64_t) interval_ms * AVM2_TIMER_SCALE;
 	Avm2TimerEntry* t = &g_avm2_timers[g_avm2_timer_count++];
 	memset(t, 0, sizeof(*t));
-	g_avm2_timer_next_id += 1;
-	t->id = g_avm2_timer_next_id;
+	if (timer_obj == NULL)
+	{
+		g_avm2_timer_next_id += 1;
+		t->id = g_avm2_timer_next_id;
+	}
+	t->seq = ++g_avm2_timer_last_seq;
 	t->tick_time = g_avm2_timer_cur_time + interval;
 	t->interval = interval;
 	t->is_timeout = (uint8_t) is_timeout;
@@ -3427,32 +3550,48 @@ static int32_t timer_list_add(int32_t interval_ms, int is_timeout,
 	t->timer_obj = timer_obj;
 	t->fn = fn;
 	for (uint32_t i = 0; i < argc && t->argc < 8; i++) t->args[t->argc++] = args[i];
-	return t->id;
+	return t;
 }
 
-static void timer_list_remove(int32_t id)
+// clearTimeout/clearInterval: setTimeout/setInterval entries only.
+static void timer_list_remove_id(int32_t id)
 {
+	if (id == 0) return;
 	for (uint32_t i = 0; i < g_avm2_timer_count; i++)
 	{
-		if (g_avm2_timers[i].active && g_avm2_timers[i].id == id)
+		if (g_avm2_timers[i].active && g_avm2_timers[i].timer_obj == NULL &&
+		    g_avm2_timers[i].id == id)
 			g_avm2_timers[i].active = 0;
 	}
 }
 
-// Reschedule an existing entry from NOW (Ruffle Timers::set_delay).
-static void timer_list_set_delay(int32_t id, int32_t interval_ms)
+static void timer_list_remove_seq(uint64_t seq)
+{
+	for (uint32_t i = 0; i < g_avm2_timer_count; i++)
+	{
+		if (g_avm2_timers[i].active && g_avm2_timers[i].seq == seq)
+			g_avm2_timers[i].active = 0;
+	}
+}
+
+// Reschedule an existing entry from NOW (Ruffle Timers::set_delay), ordered
+// after every timer created before the change. Returns the new seq (0 when
+// the entry is gone).
+static uint64_t timer_list_set_delay(uint64_t seq, int32_t interval_ms)
 {
 	if (interval_ms < AVM2_TIMER_MIN_INTERVAL) interval_ms = AVM2_TIMER_MIN_INTERVAL;
 	uint64_t interval = (uint64_t) interval_ms * AVM2_TIMER_SCALE;
 	for (uint32_t i = 0; i < g_avm2_timer_count; i++)
 	{
-		if (g_avm2_timers[i].active && g_avm2_timers[i].id == id)
+		if (g_avm2_timers[i].active && g_avm2_timers[i].seq == seq)
 		{
 			g_avm2_timers[i].interval = interval;
 			g_avm2_timers[i].tick_time = g_avm2_timer_cur_time + interval;
-			return;
+			g_avm2_timers[i].seq = ++g_avm2_timer_last_seq;
+			return g_avm2_timers[i].seq;
 		}
 	}
+	return 0;
 }
 
 static Avm2Value timer_add(Avm2Activation* act, int repeating)
@@ -3463,9 +3602,9 @@ static Avm2Value timer_add(Avm2Activation* act, int repeating)
 	Avm2Value cbargs[8];
 	uint32_t n = 0;
 	for (uint32_t i = 2; i < act->argc && n < 8; i++) cbargs[n++] = act->args[i];
-	int32_t id = timer_list_add((int32_t) delay, !repeating, NULL, act->args[0],
-	                            cbargs, n);
-	return avm2_integer(id);
+	Avm2TimerEntry* e = timer_list_add((int32_t) delay, !repeating, NULL,
+	                                   act->args[0], cbargs, n);
+	return avm2_integer(e != NULL ? e->id : 0);
 }
 
 static Avm2Value utils_set_timeout(Avm2Activation* act)
@@ -3482,13 +3621,17 @@ static Avm2Value utils_clear_timer(Avm2Activation* act)
 {
 	if (act->argc < 1) return avm2_undefined();
 	int32_t id = avm2_coerce_to_i32(act->ctx, act->args[0]);
-	timer_list_remove(id);
+	timer_list_remove_id(id);
 	return avm2_undefined();
 }
 
 static Avm2Value utils_get_timer(Avm2Activation* act)
 {
 	(void) act;
+	// A busy loop moves the clock (see the Timers header): past the first
+	// AVM2_TIMER_FREE_GETTIMER calls in a tick, each call is 1 ms later.
+	if (++g_avm2_gettimer_calls > AVM2_TIMER_FREE_GETTIMER)
+		g_avm2_timer_cur_time += AVM2_TIMER_SCALE;
 	return avm2_integer((int32_t) avm2_timer_elapsed_ms());
 }
 
@@ -3527,7 +3670,7 @@ static int timer_on_update(Avm2Context* ctx, Avm2Object* timer)
 	avm2_dispatch_event(ctx, timer, ev);
 	if (ext->repeat_count != 0 && ext->current_count >= ext->repeat_count)
 	{
-		ext->timer_entry_id = 0;  // running == false during TIMER_COMPLETE
+		ext->timer_entry_seq = 0;  // running == false during TIMER_COMPLETE
 		Avm2Object* ev2 = avm2_timer_event_new(ctx, g_str_timer_complete, 0, 0);
 		avm2_dispatch_event(ctx, timer, ev2);
 		return 1;
@@ -3558,7 +3701,7 @@ static Avm2Value timer_ctor(Avm2Activation* act)
 	ext->delay = delay;
 	ext->repeat_count = act->argc > 1 ? avm2_coerce_to_i32(ctx, act->args[1]) : 0;
 	ext->current_count = 0;
-	ext->timer_entry_id = 0;
+	ext->timer_entry_seq = 0;
 	return avm2_undefined();
 }
 
@@ -3566,11 +3709,11 @@ static Avm2Value timer_start(Avm2Activation* act)
 {
 	Avm2TimerObjExt* ext = timer_obj_ext(act->this_val.u.obj);
 	if (ext == NULL) return avm2_undefined();
-	if (ext->timer_entry_id == 0)
+	if (ext->timer_entry_seq == 0)
 	{
-		int32_t id = timer_list_add((int32_t) ext->delay, 0, act->this_val.u.obj,
-		                            avm2_null(), NULL, 0);
-		ext->timer_entry_id = id;
+		Avm2TimerEntry* e = timer_list_add((int32_t) ext->delay, 0,
+		                                   act->this_val.u.obj, avm2_null(), NULL, 0);
+		ext->timer_entry_seq = e != NULL ? e->seq : 0;
 	}
 	return avm2_undefined();
 }
@@ -3579,10 +3722,10 @@ static Avm2Value timer_stop(Avm2Activation* act)
 {
 	Avm2TimerObjExt* ext = timer_obj_ext(act->this_val.u.obj);
 	if (ext == NULL) return avm2_undefined();
-	if (ext->timer_entry_id != 0)
+	if (ext->timer_entry_seq != 0)
 	{
-		timer_list_remove(ext->timer_entry_id);
-		ext->timer_entry_id = 0;
+		timer_list_remove_seq(ext->timer_entry_seq);
+		ext->timer_entry_seq = 0;
 	}
 	return avm2_undefined();
 }
@@ -3618,9 +3761,9 @@ static Avm2Value timer_set_delay(Avm2Activation* act)
 	double v = act->argc > 0 ? avm2_coerce_to_number(ctx, act->args[0]) : 0;
 	timer_check_delay(ctx, v);
 	ext->delay = v;
-	if (ext->timer_entry_id != 0)
+	if (ext->timer_entry_seq != 0)
 	{
-		timer_list_set_delay(ext->timer_entry_id, (int32_t) v);
+		ext->timer_entry_seq = timer_list_set_delay(ext->timer_entry_seq, (int32_t) v);
 	}
 	return avm2_undefined();
 }
@@ -3646,7 +3789,7 @@ static Avm2Value timer_set_repeat_count(Avm2Activation* act)
 static Avm2Value timer_get_running(Avm2Activation* act)
 {
 	Avm2TimerObjExt* ext = timer_obj_ext(act->this_val.u.obj);
-	return avm2_bool(ext != NULL && ext->timer_entry_id != 0);
+	return avm2_bool(ext != NULL && ext->timer_entry_seq != 0);
 }
 
 void avm2_register_timer_class(Avm2Context* ctx)
@@ -3687,60 +3830,119 @@ static int timer_fire_entry(Avm2Context* ctx, Avm2TimerEntry* t)
 	return avm2_coerce_to_boolean(ret) ? 1 : 0;
 }
 
+// Earliest due active entry; ties on the due time go to the lower seq.
 static Avm2TimerEntry* timer_find_min(void)
 {
 	Avm2TimerEntry* best = NULL;
 	for (uint32_t i = 0; i < g_avm2_timer_count; i++)
 	{
-		if (!g_avm2_timers[i].active) continue;
-		if (best == NULL || g_avm2_timers[i].tick_time < best->tick_time)
-			best = &g_avm2_timers[i];
+		Avm2TimerEntry* t = &g_avm2_timers[i];
+		if (!t->active) continue;
+		if (best == NULL || t->tick_time < best->tick_time ||
+		    (t->tick_time == best->tick_time && t->seq < best->seq))
+			best = t;
 	}
 	return best;
 }
 
-static Avm2TimerEntry* timer_find_by_id(int32_t id)
+static Avm2TimerEntry* timer_find_by_seq(uint64_t seq)
 {
 	for (uint32_t i = 0; i < g_avm2_timer_count; i++)
-		if (g_avm2_timers[i].active && g_avm2_timers[i].id == id)
+		if (g_avm2_timers[i].active && g_avm2_timers[i].seq == seq)
 			return &g_avm2_timers[i];
 	return NULL;
 }
 
-// Ruffle Timers::update_timers: advance the µs clock by one frame, then fire
-// every entry whose tick_time is strictly < cur_time (earliest first), each at
-// most MAX_TICKS times per frame.
+// Fire one entry and settle it afterwards. `late_from` != 0: a late interval
+// is rescheduled from that time (missed periods skipped, Ruffle 72d054edd);
+// 0: it keeps its rhythm (tick += interval, the idle catch-up). The callback
+// may add/remove timers or change this one's delay (new seq): re-find by seq.
+static void timer_fire_and_settle(Avm2Context* ctx, Avm2TimerEntry* t,
+                                  uint64_t late_from)
+{
+	uint64_t fired_seq = t->seq;
+	uint8_t was_timeout = t->is_timeout;
+	Avm2Object* fired_obj = t->timer_obj;
+	int cancel = timer_fire_entry(ctx, t);
+	Avm2TimerEntry* e = timer_find_by_seq(fired_seq);
+	if (e == NULL)
+	{
+		// A Timer handler that set `delay` re-keyed the entry (new seq); a
+		// cancel (TIMER_COMPLETE) still removes that Timer's entry, as
+		// Ruffle's remove_timer(timer) does (avm2/timer_setdelay).
+		if ((was_timeout || cancel) && fired_obj != NULL)
+		{
+			for (uint32_t i = 0; i < g_avm2_timer_count; i++)
+				if (g_avm2_timers[i].active && g_avm2_timers[i].timer_obj == fired_obj)
+					g_avm2_timers[i].active = 0;
+		}
+		return;
+	}
+	if (was_timeout || cancel) { e->active = 0; return; }
+	uint64_t next = e->tick_time + e->interval;
+	if (late_from != 0 && next < late_from) next = late_from + e->interval;
+	e->tick_time = next;
+}
+
+// One Flash timer check: every entry due before NOW runs once, in seq
+// (creation) order, whatever its due time. Only busy code (getTimer loops)
+// leaves timers overdue at a check, so without one this is a no-op.
+static void timer_run_overdue_pass(Avm2Context* ctx)
+{
+	uint64_t now = g_avm2_timer_cur_time;
+	uint64_t due[256];
+	uint32_t n = 0;
+	for (uint32_t i = 0; i < g_avm2_timer_count; i++)
+	{
+		Avm2TimerEntry* t = &g_avm2_timers[i];
+		if (!t->active || !(t->tick_time < now)) continue;
+		uint32_t j = n++;
+		while (j > 0 && due[j - 1] > t->seq) { due[j] = due[j - 1]; j--; }
+		due[j] = t->seq;
+	}
+	for (uint32_t k = 0; k < n; k++)
+	{
+		Avm2TimerEntry* t = timer_find_by_seq(due[k]);
+		if (t == NULL) continue;  // cleared by an earlier callback
+		timer_fire_and_settle(ctx, t, now);
+	}
+}
+
+// Tick tail (Ruffle Timers::update_timers position): first the check after
+// the frame's code (overdue timers, seq order), then the idle stretch to the
+// frame's scheduled end: every entry due strictly before it fires, earliest
+// due first (ties by seq), catching up on an interval's periods, with the
+// clock at the frame's end (so a timer created in a callback is due after
+// it). A callback that moves the clock (busy loop) leaves the timers it made
+// overdue to an immediate check, as Flash does.
 static void run_due_timers(Avm2Context* ctx)
 {
 	double fps = (double) (int16_t) avm2_generated_frame_rate / 256.0;
 	if (fps <= 0) fps = 24.0;
 	uint64_t dt_us = (uint64_t) (1000.0 / fps * 1000.0);
-	g_avm2_timer_cur_time += dt_us;
+
+	timer_run_overdue_pass(ctx);
+
+	g_avm2_timer_frame_end += dt_us;
+	if (g_avm2_timer_cur_time > g_avm2_timer_frame_end)
+		g_avm2_timer_frame_end = g_avm2_timer_cur_time;  // late frame
+	else
+		g_avm2_timer_cur_time = g_avm2_timer_frame_end;
+	uint64_t bound = g_avm2_timer_frame_end;
 
 	int ticks = 0;
 	for (;;)
 	{
 		Avm2TimerEntry* t = timer_find_min();
-		if (t == NULL || !(t->tick_time < g_avm2_timer_cur_time)) break;
-		if (++ticks > AVM2_TIMER_MAX_TICKS)
-		{
-			// SANITY backstop: rewind to just before the nearest timer.
-			g_avm2_timer_cur_time =
-				t->tick_time > 100 ? t->tick_time - 100 : 0;
-			break;
-		}
-		int32_t fired_id = t->id;
-		uint8_t was_timeout = t->is_timeout;
-		int cancel = timer_fire_entry(ctx, t);
-		// The callback may have added/removed timers; re-find by id.
-		Avm2TimerEntry* e = timer_find_by_id(fired_id);
-		if (e != NULL)
-		{
-			if (was_timeout || cancel) e->active = 0;
-			else e->tick_time += e->interval;
-		}
+		if (t == NULL || !(t->tick_time < bound)) break;
+		if (++ticks > AVM2_TIMER_SANITY_TICKS) break;
+		uint64_t before = g_avm2_timer_cur_time;
+		timer_fire_and_settle(ctx, t, 0);
+		if (g_avm2_timer_cur_time != before) timer_run_overdue_pass(ctx);
 	}
-	// Compact dead entries.
+	if (g_avm2_timer_cur_time > g_avm2_timer_frame_end)
+		g_avm2_timer_frame_end = g_avm2_timer_cur_time;
+	// Compact dead entries (order kept; seq is the order key anyway).
 	uint32_t w = 0;
 	for (uint32_t i = 0; i < g_avm2_timer_count; i++)
 	{
@@ -3777,6 +3979,7 @@ void avm2_display_run_tick(Avm2Context* ctx)
 	// one, the AVM1 tick (a no-op) stays here and the pure-AVM2 order is
 	// untouched.
 	int mixed_avm1 = g_avm1_child_levels != 0;
+	g_avm2_gettimer_calls = 0;  // per-tick busy-loop counter (utils_get_timer)
 
 	// Before the AVM2 phases, and therefore before this tick's loader drain:
 	// a child booted by tick N's drain must first advance on tick N+1.
@@ -3798,6 +4001,10 @@ void avm2_display_run_tick(Avm2Context* ctx)
 		}
 		broadcast_named(ctx, "enterFrame");
 	}
+	// Flash checks its timers once right after the enterFrame broadcast
+	// (avm2/timer_checks_per_frame, FP32: an interval made overdue by a busy
+	// enterFrame handler runs exactly once before frameConstructed).
+	timer_run_overdue_pass(ctx);
 
 	ctx->frame_phase = PHASE_CONSTRUCT;
 	for (uint32_t i = 0, snap = orphan_walk_bound();
@@ -5568,7 +5775,7 @@ static void avm2_loaderinfo_run_exit_frame(Avm2Context* ctx)
 // instance. `load`/`loadBytes` drive the state machine and the event sequence,
 // and an image payload is decoded into a real `Bitmap` content child. What
 // they still do NOT instantiate is a child SWF — an AVM2 child has no runtime
-// entry point (see SWFRecompDocs/plans/loader-arc.md tranche 6) — so `content`
+// entry point (see SWFRecomp-CC-history:SWFRecompDocs/plans/loader-arc.md tranche 6) — so `content`
 // stays null for `application/x-shockwave-flash`. Everything a script can
 // observe *about the load itself* (open / progress / init / complete / ioError,
 // byte counts, contentType, url, applicationDomain) is real.
@@ -6143,7 +6350,7 @@ static void loaderinfo_fill_parameters(Avm2Context* ctx,
 }
 
 // Instantiate a loaded child SWF's root and hand it to the Loader
-// (loader-arc.md tranche 6). Ruffle's movie_loader_data for SWF content
+// (SWFRecomp-CC-history:SWFRecompDocs/plans/loader-arc.md tranche 6). Ruffle's movie_loader_data for SWF content
 // registers the movie's ABC, links its root class and builds the root clip;
 // the ORDER here is pinned by loader_events' output.txt, where the child's
 // constructor traces `this.stage=null this.parent=null` and the circle it
@@ -6476,7 +6683,7 @@ static void loader_deliver(Avm2Context* ctx, Avm2Object* li,
 	// per movie_loader_complete, its child at index 0. JPEG-XR decodes through
 	// jxrlib (avm2_jpegxr.c); without SWF_HAVE_LIBJXR it yields no Bitmap and
 	// `content` stays null, which is all loader_jpegxr's trace grades.
-	// A SWF's content still awaits an AVM2 child entry point (loader-arc.md
+	// A SWF's content still awaits an AVM2 child entry point (SWFRecomp-CC-history:SWFRecompDocs/plans/loader-arc.md
 	// tranche 6), so `content` stays null for it.
 	int is_image = (pl->content_type == LI_CT_PNG || pl->content_type == LI_CT_JPEG
 	                || pl->content_type == LI_CT_GIF
@@ -6693,6 +6900,32 @@ static void avm2_loader_run_exit_frame(Avm2Context* ctx)
 static void avm2_url_loader_run_pending(Avm2Context* ctx);
 static uint32_t g_pending_url_load_count;
 
+// s30 w1-drift-smalls / w2-drift-smalls-land: an htmlText <img src> starts a
+// Loader fetch (Flash's TextField makes one Loader child per image; which
+// images start one: avm2_text.c html_img_flush_pending_load). One whose URL
+// resolves to nothing fails asynchronously with IOErrorEvent #2035 on a
+// LoaderInfo nobody listens to, so the debug player prints the unhandled
+// ErrorEvent #2044 report, once per image, with no stack tail
+// (avm2/html_text_img_parsing: 95 lines after the frame's traces). `src=''`
+// prints #2035 too: the WINDOWS FP32 side, the corpus golden's (LNX FP32
+// prints #2124 there). No Loader/LoaderInfo objects are created: nothing in
+// the corpus listens on them (getImageReference is not implemented).
+static uint32_t g_html_img_failed_loads;
+
+void avm2_html_img_load_started(Avm2Context* ctx, const char* src);
+
+static void avm2_html_img_flush_failed(void)
+{
+	uint32_t n = g_html_img_failed_loads;
+	g_html_img_failed_loads = 0;
+	for (uint32_t i = 0; i < n; i++)
+	{
+		printf("Error #2044: Unhandled IOErrorEvent:. "
+		       "text=Error #2035: URL Not Found.\n");
+	}
+	if (n != 0) fflush(stdout);
+}
+
 static void avm2_loader_drain(Avm2Context* ctx)
 {
 	avm2_loader_run_exit_frame(ctx);
@@ -6710,8 +6943,10 @@ static void avm2_loader_resolve_fetches(Avm2Context* ctx)
 		// that load's events. A URL that resolves to nothing queues a log but
 		// no load, so it has to keep the loop alive on its own.
 		if (g_pending_load_count == 0 && g_pending_url_load_count == 0
+		    && g_html_img_failed_loads == 0
 		    && !swf_log_fetch_pending() && !swf_dialog_pending()) break;
 		swf_log_fetch_flush();
+		avm2_html_img_flush_failed();
 		avm2_loader_run_pending(ctx);
 		avm2_url_loader_run_pending(ctx);
 		// File dialogs are futures on the same executor: one opened during the
@@ -6792,6 +7027,10 @@ static Avm2Value loader_load(Avm2Activation* act)
 	Avm2Object* self = this_obj(act);
 	Avm2LoaderExt* ext = loader_ext_of(ctx, self);
 	if (ext == NULL) return avm2_undefined();
+	// allowNetworking none (Ruffle loader.rs load): after the request arg,
+	// before any load state is touched.
+	if (act->argc > 0 && act->args[0].kind == AVM2_VALUE_OBJECT)
+		avm2_networking_gate(ctx, AVM2_NET_NONE, "Loader.load", 0);
 	Avm2Object* cli = loader_ensure_cli(ctx, ext, self);
 	if (cli == NULL) return avm2_undefined();
 
@@ -7081,6 +7320,13 @@ static void ul_start_load(Avm2Context* ctx, Avm2Object* self, Avm2Value request,
 	memset(&pl, 0, sizeof(pl));
 	pl.loader = self;
 	pl.is_stream = (uint8_t) (is_stream != 0);
+	// URLRequest.digest (a signed-RSL .swz load) is ignored and the file
+	// loads, as in Ruffle (#8069). FP32 does check the signature, but only
+	// against the wall clock: inside the Adobe Flex leaf certificate's
+	// validity (until 2026-02-25) it loads avm2/swz and
+	// avm2/loader_applicationDomain exactly as Ruffle's goldens show, and
+	// after it (or at the corpus MOCK_DATE_TIME, 2001) it refuses with #2046.
+	// SWFRecompDocs/upstream-comparison/2026-11-swz-signature.md.
 	Avm2PendingLoad probe;
 	memset(&probe, 0, sizeof(probe));
 	// Unlike Loader.load, a URL that resolves to nothing is an ERROR here
@@ -7110,18 +7356,36 @@ static void ul_start_load(Avm2Context* ctx, Avm2Object* self, Avm2Value request,
 		g_pending_url_loads[g_pending_url_load_count++] = pl;
 }
 
+void avm2_html_img_load_started(Avm2Context* ctx, const char* src)
+{
+	Avm2PendingLoad probe;
+	memset(&probe, 0, sizeof(probe));
+	const Avm2String* url = avm2_string_new(ctx, src, (uint32_t) strlen(src));
+	// A bundled image would load (no image decode path yet: stay silent).
+	if (src[0] != '\0' && loader_resolve_url(url, &probe)) return;
+	g_html_img_failed_loads++;
+}
+
 static Avm2Value url_loader_init(Avm2Activation* act)
 {
 	// `new URLLoader(request)` starts the load immediately (URLLoader.as).
 	if (act->argc > 0 && act->args[0].kind == AVM2_VALUE_OBJECT
 	    && url_loader_ext_of(this_obj(act)) != NULL)
+	{
+		// allowNetworking none: Ruffle url_loader.rs (FP's URLLoader rides on
+		// URLStream, hence the api name); the AS3 ctor's load() frame tops it.
+		avm2_networking_gate(act->ctx, AVM2_NET_NONE, "URLStream.load", 1,
+		                     "flash.net::URLLoader/load");
 		ul_start_load(act->ctx, this_obj(act), act->args[0], 0);
+	}
 	return avm2_undefined();
 }
 
 static Avm2Value url_loader_load(Avm2Activation* act)
 {
 	if (url_loader_ext_of(this_obj(act)) == NULL) return avm2_undefined();
+	if (act->argc > 0 && act->args[0].kind == AVM2_VALUE_OBJECT)
+		avm2_networking_gate(act->ctx, AVM2_NET_NONE, "URLStream.load", 0);
 	ul_start_load(act->ctx, this_obj(act),
 	              act->argc > 0 ? act->args[0] : avm2_null(), 0);
 	return avm2_undefined();
@@ -7272,6 +7536,10 @@ static Avm2Value url_stream_load(Avm2Activation* act)
 {
 	Avm2UrlStreamExt* ext = url_stream_ext_of(this_obj(act));
 	if (ext == NULL) return avm2_undefined();
+	// URLStream.as load() -> URLLoader.load(), the native that gates.
+	if (act->argc > 0 && act->args[0].kind == AVM2_VALUE_OBJECT)
+		avm2_networking_gate(act->ctx, AVM2_NET_NONE, "URLStream.load", 1,
+		                     "flash.net::URLLoader/load");
 	ul_start_load(act->ctx, this_obj(act),
 	              act->argc > 0 ? act->args[0] : avm2_null(), 1);
 	ext->connected = 1;
@@ -7881,10 +8149,15 @@ static Avm2Value mc_get_frames_loaded(Avm2Activation* act)
 	return avm2_integer((int32_t) (fl < tf ? fl : tf));
 }
 
+// Flash: isPlaying is a flag of its own, not "the clip is playing". play(),
+// gotoAndPlay(), nextScene() and prevScene() set it (never on a 1-frame
+// clip), only stop() clears it; nextFrame/prevFrame/gotoAndStop stop the clip
+// but leave the flag (Flash goldens avm2/goto_isplaying,
+// goto_framescript_queued_next_prev, goto_scene_isplaying; Ruffle KF).
 static Avm2Value mc_get_is_playing(Avm2Activation* act)
 {
 	Avm2DisplayObjectExt* ext = this_display(act);
-	return avm2_bool(ext != NULL && ext->programmatically_played && ext->playing);
+	return avm2_bool(ext != NULL && ext->programmatically_played);
 }
 
 static void mc_set_programmatically_played(Avm2DisplayObjectExt* ext)
@@ -7909,7 +8182,11 @@ static Avm2Value mc_play(Avm2Activation* act)
 static Avm2Value mc_stop(Avm2Activation* act)
 {
 	Avm2DisplayObjectExt* ext = this_display(act);
-	if (ext != NULL) ext->playing = 0;
+	if (ext != NULL)
+	{
+		ext->playing = 0;
+		ext->programmatically_played = 0;
+	}
 	return avm2_undefined();
 }
 
@@ -8260,10 +8537,12 @@ static void mc_goto_with_args(Avm2Activation* act, int stop)
 	// it) NOOPs a goto issued while this clip runs a frame script — the
 	// clip neither jumps to frame 1 nor stops/plays.
 	if (frame == 0 && ext->executing_frame_script) return;
-	if (!stop) mc_set_programmatically_played(ext);
 	if (frame < 1) frame = 1;
-	// TRUNCATING u16 cast (Ruffle `frame.max(1) as u16`).
-	mc_goto_frame(ctx, obj, (uint16_t) (uint32_t) frame, stop);
+	// TRUNCATING u16 cast (Ruffle `frame.max(1) as u16`). gotoAndPlay sets
+	// the isPlaying flag when the goto RUNS: a queued one from a frame script
+	// leaves it unchanged until flushed, and then sets it even over an
+	// intervening stop() (Flash avm2/goto_framescript_queued/swf13).
+	mc_goto_frame(ctx, obj, (uint16_t) (uint32_t) frame, stop ? 1 : MC_GOTO_PLAY_FLAG);
 }
 
 static Avm2Value mc_goto_and_play(Avm2Activation* act)
@@ -8295,7 +8574,7 @@ static Avm2Value mc_next_scene(Avm2Activation* act)
 	}
 	if (best >= 0)
 	{
-		mc_goto_frame(act->ctx, this_obj(act), (uint16_t) scenes[best].start, 0);
+		mc_goto_frame(act->ctx, this_obj(act), (uint16_t) scenes[best].start, MC_GOTO_PLAY_FLAG);
 	}
 	else
 	{
@@ -8303,7 +8582,7 @@ static Avm2Value mc_next_scene(Avm2Activation* act)
 		// next_scene's .or(current_scene) — movieclip_next_scene).
 		SceneInfo cur;
 		current_scene_of(ext, &cur);
-		mc_goto_frame(act->ctx, this_obj(act), (uint16_t) cur.start, 0);
+		mc_goto_frame(act->ctx, this_obj(act), (uint16_t) cur.start, MC_GOTO_PLAY_FLAG);
 	}
 	return avm2_undefined();
 }
@@ -8327,13 +8606,13 @@ static Avm2Value mc_prev_scene(Avm2Activation* act)
 	}
 	if (best >= 0)
 	{
-		mc_goto_frame(act->ctx, this_obj(act), (uint16_t) scenes[best].start, 0);
+		mc_goto_frame(act->ctx, this_obj(act), (uint16_t) scenes[best].start, MC_GOTO_PLAY_FLAG);
 	}
 	else
 	{
 		// No previous scene: goto the CURRENT scene's start (Ruffle
 		// prev_scene's .or(current_scene) — movieclip_prev_scene).
-		mc_goto_frame(act->ctx, this_obj(act), (uint16_t) cur.start, 0);
+		mc_goto_frame(act->ctx, this_obj(act), (uint16_t) cur.start, MC_GOTO_PLAY_FLAG);
 	}
 	return avm2_undefined();
 }
@@ -8487,6 +8766,17 @@ typedef struct
 	uint8_t  ljoints;               // 0 round, 1 miter, 2 bevel
 	uint8_t  lcaps;                 // 0 round, 1 none (butt), 2 square
 	float    lmiter;                // miter limit; <1 degrades to bevel
+	// s28 n-drawapi-stroke-snap: the stroke soup BEFORE the translucent
+	// union, each vertex's centre (local twips) and axis flags, for the
+	// renderer's Flash stroke rule (stroke_snap.h). gen = cache key.
+	float*   soup;
+	float*   soup_cen;
+	uint8_t* soup_sf;
+	uint32_t soup_n;
+	unsigned long long soup_gen;
+	float    ldecl_twips;           // declared width, AVM2 rule (whole px, rounded)
+	float    lemit_twips;           // full width the soup was built at
+	uint8_t  lflags;                // STROKE_FLAG_*
 } Avm2GfxPath;
 
 typedef struct Avm2GraphicsExt
@@ -8514,6 +8804,7 @@ typedef struct Avm2GraphicsExt
 	// a hairline is exactly zero. Keeping them apart is what stops a
 	// `lineStyle(0)` from inflating getBounds by half a pixel per side.
 	float    clw_bnd;               // line width (pixels) for bounds only
+	uint8_t  clflags;               // STROKE_FLAG_* of the current line style
 	Avm2GfxStyle clsty;             // current non-solid stroke style
 	uint8_t  cur_winding;           // 0 evenOdd (Ruffle's Drawing default)
 	// Active pen-command buffer (flushed on begin*/endFill/clear/draw*).
@@ -8667,6 +8958,10 @@ static void gfx_free_path(Avm2GfxPath* p)
 {
 	free(p->fill_verts); p->fill_verts = NULL; p->fill_vert_count = 0;
 	free(p->line_verts); p->line_verts = NULL; p->line_vert_count = 0;
+	free(p->soup); p->soup = NULL;
+	free(p->soup_cen); p->soup_cen = NULL;
+	free(p->soup_sf); p->soup_sf = NULL;
+	p->soup_n = 0;
 	free(p->bmp_px); p->bmp_px = NULL; p->bmp_w = p->bmp_h = 0;
 	free(p->lsty.bmp_px); p->lsty.bmp_px = NULL;
 	p->lsty.bmp_w = p->lsty.bmp_h = 0;
@@ -8686,6 +8981,7 @@ static void gfx_reset(Avm2GraphicsExt* g)
 	g->cur_winding = 0;
 	g->cur_fill = g->cur_line = 0; g->pen_set = 0;
 	g->clw_bnd = 0.0f;
+	g->clflags = 0;
 	g->cljoints = 0; g->clcaps = 0; g->clmiter = 3.0f;
 }
 
@@ -8865,6 +9161,21 @@ static uint32_t gfx_stroke_join(float* out, float ax, float ay, float vx,
 // (Flash closes fill+stroke of `moveTo;lineTo*;endFill`). The join/cap style
 // travels on the path (GraphicsStroke defaults to caps "none" while
 // lineStyle defaults to CapsStyle.ROUND, so it cannot be hard-coded).
+// s29 n-seam-caps: a closed contour's seam (explicit or fill-auto-closed) is
+// two caps, as Flash draws it when snapping separates the seam ends (action.c
+// drawing_stroke_seam_caps_on; round caps + round joins only).
+// SWF_STROKE_SEAM_CAPS=0 off.
+static int gfx_stroke_seam_caps_on(void)
+{
+	static int on = -1;
+	if (on < 0)
+	{
+		const char* e = getenv("SWF_STROKE_SEAM_CAPS");
+		on = !(e != NULL && e[0] == '0');
+	}
+	return on;
+}
+
 static void gfx_build_stroke(Avm2GfxPath* path, const float* poly,
                              uint32_t poly_count, const uint32_t* cstarts,
                              uint32_t ccount, int filled, float half_w)
@@ -8873,6 +9184,11 @@ static void gfx_build_stroke(Avm2GfxPath* path, const float* poly,
 	const uint8_t caps = path->lcaps;
 	const float miter_limit = (path->lmiter > 0.0f) ? path->lmiter : 3.0f;
 	free(path->line_verts); path->line_verts = NULL; path->line_vert_count = 0;
+	free(path->soup); path->soup = NULL;
+	free(path->soup_cen); path->soup_cen = NULL;
+	free(path->soup_sf); path->soup_sf = NULL;
+	path->soup_n = 0;
+	path->lemit_twips = 2.0f * half_w;
 	if (poly == NULL || ccount == 0) return;
 	#define _GNEEDCLOSE(cs, ce) (filled && ((ce)-(cs)) >= 3 && ( \
 		fabsf(poly[((ce)-1)*2]   - poly[(cs)*2])   > 0.01f || \
@@ -8889,10 +9205,30 @@ static void gfx_build_stroke(Avm2GfxPath* path, const float* poly,
 		if (_GNEEDCLOSE(cs, ce)) total_segs += 1;
 	}
 	if (total_segs == 0) return;
+	// +1 slot per contour: an auto-closed seam as two caps (s29 n-seam-caps).
 	uint32_t alloc_verts = total_segs * 6
-	                     + poly_count * gfx_stroke_extra_verts(half_w, joints, caps);
+	                     + (poly_count + ccount) * gfx_stroke_extra_verts(half_w, joints, caps);
 	path->line_verts = malloc(alloc_verts * 2 * sizeof(float));
 	uint32_t wv = 0;
+	// s28 n-drawapi-stroke-snap: centre polyline vertex per emitted vertex,
+	// STROKE_SNAP_* flags per polyline vertex (see action.c drawingBuildStroke).
+	uint32_t* vcen = malloc(alloc_verts * sizeof(uint32_t));
+	uint8_t* pflag = calloc(poly_count ? poly_count : 1, 1);
+	// s29 n-seam-caps: STROKE_SNAP_SEAM | OWN_* per emitted seam vertex.
+	uint8_t* vown = calloc(alloc_verts ? alloc_verts : 1, 1);
+	#define _GAXIS(_ka,_kb) do { \
+		float _dx = poly[(_kb)*2] - poly[(_ka)*2], _dy = poly[(_kb)*2+1] - poly[(_ka)*2+1]; \
+		uint8_t _f = (_dx == 0.0f && _dy != 0.0f) ? STROKE_SNAP_VERT \
+		           : (_dy == 0.0f && _dx != 0.0f) ? STROKE_SNAP_HORZ : 0; \
+		if (pflag) { pflag[_ka] |= _f; pflag[_kb] |= _f; } \
+	} while (0)
+	#define _GCENR(_from,_k) do { \
+		if (vcen) for (uint32_t _q = (_from); _q < wv; _q++) vcen[_q] = (_k); \
+	} while (0)
+	#define _GCENS(_ka,_kb) do { \
+		if (vcen) { vcen[wv-6] = (_ka); vcen[wv-5] = (_ka); vcen[wv-4] = (_kb); \
+		            vcen[wv-3] = (_ka); vcen[wv-2] = (_kb); vcen[wv-1] = (_kb); } \
+	} while (0)
 	#define _GSEG(_x0,_y0,_x1,_y1) do { \
 		float x0=(_x0)*20.0f, y0=(_y0)*20.0f, x1=(_x1)*20.0f, y1=(_y1)*20.0f; \
 		float dx=x1-x0, dy=y1-y0, len=sqrtf(dx*dx+dy*dy); if(len<0.001f)len=0.001f; \
@@ -8901,39 +9237,154 @@ static void gfx_build_stroke(Avm2GfxPath* path, const float* poly,
 		o[6]=x0-nx;o[7]=y0-ny;o[8]=x1-nx;o[9]=y1-ny;o[10]=x1+nx;o[11]=y1+ny; wv+=6; \
 	} while (0)
 	#define _GJOIN(_kp,_kv,_kn) do { \
+		uint32_t _w0 = wv; \
 		wv += gfx_stroke_join(&path->line_verts[wv*2], \
 			poly[(_kp)*2], poly[(_kp)*2+1], poly[(_kv)*2], poly[(_kv)*2+1], \
 			poly[(_kn)*2], poly[(_kn)*2+1], half_w, joints, miter_limit); \
+		_GCENR(_w0, (_kv)); \
 	} while (0)
 	#define _GCAP(_kp,_ke) do { \
+		uint32_t _w0 = wv; \
 		wv += gfx_stroke_cap(&path->line_verts[wv*2], \
 			poly[(_kp)*2], poly[(_kp)*2+1], poly[(_ke)*2], poly[(_ke)*2+1], \
 			half_w, caps); \
+		_GCENR(_w0, (_ke)); \
+	} while (0)
+	const int seam_caps = joints == 0 && caps == 0 && gfx_stroke_seam_caps_on()
+	                      && vown != NULL && vcen != NULL;
+	#define _GSEGOWN(_ka,_kb) ( \
+		(poly[(_kb)*2] == poly[(_ka)*2] && poly[(_kb)*2+1] != poly[(_ka)*2+1]) ? STROKE_SNAP_OWN_V : \
+		(poly[(_kb)*2+1] == poly[(_ka)*2+1] && poly[(_kb)*2] != poly[(_ka)*2]) ? STROKE_SNAP_OWN_H : 0)
+	#define _GTAG(_wfrom,_k,_own) do { \
+		for (uint32_t _q = (_wfrom); _q < wv; _q++) if (vcen[_q] == (_k)) vown[_q] = (uint8_t)((_own) | STROKE_SNAP_SEAM); \
 	} while (0)
 	for (uint32_t ci = 0; ci < ccount; ci++)
 	{
 		uint32_t cs = cstarts[ci];
 		uint32_t ce = (ci + 1 < ccount) ? cstarts[ci + 1] : poly_count;
 		int needs_close = _GNEEDCLOSE(cs, ce), expl = _GEXPLCLOSED(cs, ce);
+		const int seam = seam_caps && (needs_close || expl);
 		for (uint32_t i = cs; i + 1 < ce; i++)
+		{
+			uint32_t w0 = wv;
 			_GSEG(poly[i*2], poly[i*2+1], poly[(i+1)*2], poly[(i+1)*2+1]);
+			_GCENS(i, i + 1);
+			_GAXIS(i, i + 1);
+			if (seam && i == cs) _GTAG(w0, cs, _GSEGOWN(cs, cs + 1));
+			if (seam && expl && i + 2 == ce) _GTAG(w0, ce - 1, _GSEGOWN(ce - 2, ce - 1));
+		}
 		if (needs_close)
+		{
+			uint32_t w0 = wv;
 			_GSEG(poly[(ce-1)*2], poly[(ce-1)*2+1], poly[cs*2], poly[cs*2+1]);
+			_GCENS(ce - 1, cs);
+			_GAXIS(ce - 1, cs);
+			if (seam) _GTAG(w0, cs, _GSEGOWN(ce - 1, cs));
+		}
 		for (uint32_t k = cs + 1; k + 1 < ce; k++) _GJOIN(k-1, k, k+1);
-		if (needs_close && (ce - cs) >= 2)
+		if (needs_close && (ce - cs) >= 2 && seam)
+		{
+			uint32_t w0 = wv;
+			_GCAP(cs+1, cs); _GTAG(w0, cs, _GSEGOWN(cs, cs + 1));
+			w0 = wv;
+			_GCAP(ce-1, cs); _GTAG(w0, cs, _GSEGOWN(ce - 1, cs));
+			_GJOIN(ce-2, ce-1, cs);
+		}
+		else if (needs_close && (ce - cs) >= 2)
 		{
 			_GJOIN(ce-1, cs, cs+1);
 			_GJOIN(ce-2, ce-1, cs);
 		}
+		else if (expl && seam)
+		{
+			uint32_t w0 = wv;
+			_GCAP(cs+1, cs); _GTAG(w0, cs, _GSEGOWN(cs, cs + 1));
+			w0 = wv;
+			_GCAP(ce-2, ce-1); _GTAG(w0, ce - 1, _GSEGOWN(ce - 2, ce - 1));
+		}
 		else if (expl) _GJOIN(ce-2, cs, cs+1);
 		else if (ce > cs + 1) { _GCAP(cs+1, cs); _GCAP(ce-2, ce-1); }
 	}
+	path->line_vert_count = wv;
+	if (vcen != NULL && pflag != NULL && wv > 0)
+	{
+		for (uint32_t ci = 0; ci < ccount; ci++)
+		{
+			uint32_t cs = cstarts[ci];
+			uint32_t ce = (ci + 1 < ccount) ? cstarts[ci + 1] : poly_count;
+			if (_GEXPLCLOSED(cs, ce))
+			{
+				uint8_t f = pflag[cs] | pflag[ce - 1] | STROKE_SNAP_CLOSE;
+				pflag[cs] = f; pflag[ce - 1] = f;
+			}
+			else if (!_GNEEDCLOSE(cs, ce) && ce > cs + 1)
+			{
+				// s28 n-join-disc: open polyline ends (caps).
+				pflag[cs] |= STROKE_SNAP_END;
+				pflag[ce - 1] |= STROKE_SNAP_END;
+			}
+		}
+		path->soup = malloc((size_t) wv * 2 * sizeof(float));
+		path->soup_cen = malloc((size_t) wv * 2 * sizeof(float));
+		path->soup_sf = malloc(wv);
+		if (path->soup && path->soup_cen && path->soup_sf)
+		{
+			memcpy(path->soup, path->line_verts, (size_t) wv * 2 * sizeof(float));
+			for (uint32_t q = 0; q < wv; q++)
+			{
+				uint32_t k = vcen[q];
+				path->soup_cen[q * 2]     = poly[k * 2] * 20.0f;
+				path->soup_cen[q * 2 + 1] = poly[k * 2 + 1] * 20.0f;
+				path->soup_sf[q] = pflag[k] | (vown ? vown[q] : 0);
+			}
+			path->soup_n = wv;
+			path->soup_gen = stroke_snap_next_gen(2);
+		}
+		else
+		{
+			free(path->soup); path->soup = NULL;
+			free(path->soup_cen); path->soup_cen = NULL;
+			free(path->soup_sf); path->soup_sf = NULL;
+		}
+	}
+	free(vcen);
+	free(pflag);
+	free(vown);
+	#undef _GTAG
+	#undef _GSEGOWN
 	#undef _GCAP
 	#undef _GJOIN
 	#undef _GSEG
+	#undef _GCENS
+	#undef _GCENR
+	#undef _GAXIS
 	#undef _GEXPLCLOSED
 	#undef _GNEEDCLOSE
-	path->line_vert_count = wv;
+}
+
+// s30 w2-stroke-geometry-land: drawing-API curve flattening tolerance scale.
+// Flash (FP32) rasterises quadratic edges natively: there are no chords. At
+// lyon's 0.1 px our chords sit inside every curve, so a thick curved stroke's
+// convex edge (and a curved fill's outline) lands ~0.16 px inside Flash's at
+// 1:1 (acid-shapes t128 residue). HIGH: 0.1 (0.1 px -> 0.01 px). LOW
+// (MSAA_SAMPLES == 1) keeps lyon's 0.1 px: there exact curves move Flash-golden
+// rows both ways (graphics_gradients away, acid-shapes-testing toward), so
+// Flash's LOW curve rule is a separate fit. No-graphics builds have no
+// MSAA_SAMPLES and take the HIGH arm (A/B trace-identical on every LOW curve
+// row). Kill switch SWF_AVM2_CURVE_FINE=0 restores 0.1 px everywhere.
+static float gfx_curve_tol_scale(void)
+{
+#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+	return 1.0f;
+#else
+	static float sc = -1.0f;
+	if (sc < 0.0f)
+	{
+		const char* e = getenv("SWF_AVM2_CURVE_FINE");
+		sc = (e != NULL && e[0] == '0') ? 1.0f : 0.1f;
+	}
+	return sc;
+#endif
 }
 
 // Flatten cmds[from, to) into contours (pixels). `seed` prepends a MoveTo at
@@ -8975,6 +9426,8 @@ static void gfx_flatten_cmds(const Avm2GraphicsExt* g, uint32_t from, uint32_t t
 			// tolerance, 0.8 * tol.
 			float ftol = c->type == 3 ? CURVE_FLATTEN_TOLERANCE * 0.8f
 			                          : CURVE_FLATTEN_TOLERANCE;
+			// 0.01 px at HIGH, see gfx_curve_tol_scale.
+			ftol *= gfx_curve_tol_scale();
 			CurveFlatten cf_ = curve_flatten_init(sx, sy, c->cx, c->cy,
 			                                      c->x, c->y, ftol);
 			for (int s = 1; s < cf_.count; s++)
@@ -9026,6 +9479,10 @@ static void gfx_snapshot_line(Avm2GraphicsExt* g, Avm2GfxPath* path)
 	path->ljoints = g->cljoints;
 	path->lcaps = g->clcaps;
 	path->lmiter = g->clmiter;
+	// AVM2 declares the width in WHOLE pixels, rounded (Flash oracle:
+	// lineStyle(1.2) draws as 1, 1.5 as 2; s28 n-stroke-snap drawapi_as3).
+	path->ldecl_twips = (float) (floor((double) g->clw_bnd + 0.5) * 20.0);
+	path->lflags = g->clflags;
 	if (!g->cur_line) return;
 	path->lsty = g->clsty;          // by value; the ramp travels with it
 	path->lsty.bmp_px = NULL;
@@ -9038,6 +9495,80 @@ static void gfx_snapshot_line(Avm2GraphicsExt* g, Avm2GfxPath* path)
 		else
 			path->lsty.kind = 0;
 	}
+}
+
+// A translucent stroke is filled ONCE by Flash/Ruffle (the stroke outline is
+// one shape), but gfx_build_stroke emits a triangle soup of per-segment quads
+// plus join/cap wedges that overlap at every corner, so a translucent stroke
+// blended twice there. AVM2 twin of action.c drawingUnionTranslucentStroke
+// (s25 w1-pixel-drawing §B, AVM1 landed in 0f35012bd): re-tessellate the soup
+// as its nonzero union (each triangle normalised CCW). Opaque strokes, and
+// bitmap strokes, are left exactly as built (their overlap is invisible).
+static int gfx_stroke_translucent(const Avm2GfxPath* path)
+{
+	if (path->lsty.kind == 2)
+	{
+		for (int i = 0; i < 256; i++)
+			if (path->lsty.grad_ramp[i * 4 + 3] != 255) return 1;
+		return 0;
+	}
+	if (path->lsty.kind == 0) return path->la < 0.999f;
+	return 0;
+}
+
+// Non-zero union of a triangle soup, replacing *verts_io. Also the renderer's
+// StrokeSnapSrc.post for a restaged translucent soup.
+static void gfx_union_tris(float** verts_io, unsigned* count_io)
+{
+	if (*verts_io == NULL || *count_io < 6) return;
+	TESStesselator* tess = tessNewTess(NULL);
+	if (tess == NULL) return;
+	uint32_t ntri_in = *count_io / 3;
+	for (uint32_t t = 0; t < ntri_in; t++)
+	{
+		const float* v = &(*verts_io)[t * 6];
+		float area = (v[2] - v[0]) * (v[5] - v[1]) - (v[4] - v[0]) * (v[3] - v[1]);
+		if (fabsf(area) < 1e-4f) continue;
+		float tri[6];
+		if (area > 0) memcpy(tri, v, sizeof(tri));
+		else
+		{
+			tri[0] = v[0]; tri[1] = v[1];
+			tri[2] = v[4]; tri[3] = v[5];
+			tri[4] = v[2]; tri[5] = v[3];
+		}
+		tessAddContour(tess, 2, tri, sizeof(float) * 2, 3);
+	}
+	if (tessTesselate(tess, TESS_WINDING_NONZERO, TESS_POLYGONS, 3, 2, NULL))
+	{
+		const TESSreal* verts = tessGetVertices(tess);
+		const TESSindex* elems = tessGetElements(tess);
+		int ntris = tessGetElementCount(tess);
+		float* out = (float*) malloc((size_t) (ntris > 0 ? ntris : 1) * 6 * sizeof(float));
+		if (out != NULL)
+		{
+			for (int i = 0; i < ntris; i++)
+				for (int j = 0; j < 3; j++)
+				{
+					TESSindex idx = elems[i * 3 + j];
+					out[i * 6 + j * 2]     = (float) verts[idx * 2];
+					out[i * 6 + j * 2 + 1] = (float) verts[idx * 2 + 1];
+				}
+			free(*verts_io);
+			*verts_io = out;
+			*count_io = (unsigned) ntris * 3;
+		}
+	}
+	tessDeleteTess(tess);
+}
+
+static void gfx_union_translucent_stroke(Avm2GfxPath* path)
+{
+	if (path->line_verts == NULL || path->line_vert_count < 6) return;
+	if (!gfx_stroke_translucent(path)) return;
+	unsigned n = path->line_vert_count;
+	gfx_union_tris(&path->line_verts, &n);
+	path->line_vert_count = n;
 }
 
 // Close the CURRENT stroke run — Ruffle's Drawing::set_line_style. The fill is
@@ -9066,6 +9597,7 @@ static void gfx_flush_stroke_run(Avm2GraphicsExt* g, int to_pending)
 		// close_path() does to the current line whenever a fill is open.
 		gfx_build_stroke(p, poly, poly_count, cstarts, ccount,
 		                 g->cur_fill != 0, g->clw * 0.5f * 20.0f);
+		gfx_union_translucent_stroke(p);
 		free(poly); free(cstarts);
 	}
 	g->stroke_start = to;
@@ -9073,7 +9605,7 @@ static void gfx_flush_stroke_run(Avm2GraphicsExt* g, int to_pending)
 
 // Flatten the active command buffer into contours (pixels), tessellate the fill
 // (libtess2, even-odd unless drawPath asked for nonzero) and build the strokes.
-// Mirrors Ruffle's Drawing::new_fill: the ONE fill path first, then the stroke
+// Mirrors Ruffle's Drawing::new_fill (core/src/drawing.rs): the ONE fill path first, then the stroke
 // runs that were deferred while it was open, then the current run. (action.c
 // drawingFinalizePath is the AVM1 twin, which keeps one fill + one line per
 // DrawPath — see the note in drawingBeginNewLineStyle.)
@@ -9321,6 +9853,111 @@ static Avm2Value gfx_noop(Avm2Activation* act)
 	return avm2_undefined();
 }
 
+// ---- Graphics.copyFrom (s25 w2-avm2-cm-copyfrom) ----
+// Ruffle avm2/globals/flash/display/graphics.rs copy_from: `*target_drawing =
+// source_drawing.clone()`. The Drawing clone carries EVERYTHING: the finished
+// paths, the open fill and its command list, the current line style, the
+// pending (deferred) stroke runs, the cursor and both bounds boxes. So a
+// `beginFill` + `drawCircle` issued on the target BEFORE copyFrom is
+// discarded, and one issued AFTER continues the source's open fill with the
+// source's line style (avm2/graphics_direct_commands: the `partial` dot is
+// blue with the dash stroke, not red).
+static void* gfx_dup_buf(const void* src, size_t nb)
+{
+	if (src == NULL || nb == 0) return NULL;
+	void* d = malloc(nb);
+	if (d != NULL) memcpy(d, src, nb);
+	return d;
+}
+
+static void gfx_dup_path_owned(Avm2GfxPath* p)
+{
+	p->fill_verts = (float*) gfx_dup_buf(p->fill_verts,
+	                                     (size_t) p->fill_vert_count * 2 * sizeof(float));
+	if (p->fill_verts == NULL) p->fill_vert_count = 0;
+	p->line_verts = (float*) gfx_dup_buf(p->line_verts,
+	                                     (size_t) p->line_vert_count * 2 * sizeof(float));
+	if (p->line_verts == NULL) p->line_vert_count = 0;
+	p->soup = (float*) gfx_dup_buf(p->soup, (size_t) p->soup_n * 2 * sizeof(float));
+	p->soup_cen = (float*) gfx_dup_buf(p->soup_cen, (size_t) p->soup_n * 2 * sizeof(float));
+	p->soup_sf = (uint8_t*) gfx_dup_buf(p->soup_sf, (size_t) p->soup_n);
+	if (p->soup == NULL || p->soup_cen == NULL || p->soup_sf == NULL)
+	{
+		free(p->soup); free(p->soup_cen); free(p->soup_sf);
+		p->soup = NULL; p->soup_cen = NULL; p->soup_sf = NULL; p->soup_n = 0;
+	}
+	p->bmp_px = (uint32_t*) gfx_dup_buf(p->bmp_px,
+	                                    (size_t) p->bmp_w * p->bmp_h * sizeof(uint32_t));
+	if (p->bmp_px == NULL) p->bmp_w = p->bmp_h = 0;
+	p->lsty.bmp_px = (uint32_t*) gfx_dup_buf(p->lsty.bmp_px,
+	                                         (size_t) p->lsty.bmp_w * p->lsty.bmp_h * sizeof(uint32_t));
+	if (p->lsty.bmp_px == NULL) p->lsty.bmp_w = p->lsty.bmp_h = 0;
+}
+
+static Avm2GfxPath* gfx_dup_path_array(const Avm2GfxPath* src, uint32_t count)
+{
+	if (src == NULL || count == 0) return NULL;
+	Avm2GfxPath* d = (Avm2GfxPath*) gfx_dup_buf(src, (size_t) count * sizeof(Avm2GfxPath));
+	if (d == NULL) return NULL;
+	for (uint32_t i = 0; i < count; i++) gfx_dup_path_owned(&d[i]);
+	return d;
+}
+
+static Avm2Value gfx_copy_from(Avm2Activation* act)
+{
+	Avm2GraphicsExt* dst = gfx_self_ext(act);
+	if (dst == NULL || act->argc < 1
+	    || act->args[0].kind != AVM2_VALUE_OBJECT || act->args[0].u.obj == NULL)
+		return avm2_undefined();
+	Avm2Object* src_obj = act->args[0].u.obj;
+	if (src_obj->cls != g_graphics_class || src_obj->native_ext == NULL)
+		return avm2_undefined();
+	Avm2GraphicsExt* src = (Avm2GraphicsExt*) src_obj->native_ext;
+	if (src == dst) return avm2_undefined();
+
+	Avm2Object* owner = dst->owner;
+	gfx_reset(dst);
+	*dst = *src;
+	dst->owner = owner;
+	dst->paths = gfx_dup_path_array(src->paths, src->path_count);
+	dst->path_cap = dst->paths ? src->path_count : 0;
+	if (dst->paths == NULL) dst->path_count = 0;
+	dst->pend = gfx_dup_path_array(src->pend, src->pend_count);
+	dst->pend_cap = dst->pend ? src->pend_count : 0;
+	if (dst->pend == NULL) dst->pend_count = 0;
+	dst->cmds = (Avm2GfxCmd*) gfx_dup_buf(src->cmds,
+	                                      (size_t) src->cmd_count * sizeof(Avm2GfxCmd));
+	dst->cmd_cap = dst->cmds ? src->cmd_count : 0;
+	if (dst->cmds == NULL) { dst->cmd_count = 0; dst->stroke_start = 0; }
+	dst->cbmp_px = (uint32_t*) gfx_dup_buf(src->cbmp_px,
+	                                       (size_t) src->cbmp_w * src->cbmp_h * sizeof(uint32_t));
+	if (dst->cbmp_px == NULL) dst->cbmp_w = dst->cbmp_h = 0;
+	dst->clsty.bmp_px = (uint32_t*) gfx_dup_buf(src->clsty.bmp_px,
+	                                            (size_t) src->clsty.bmp_w * src->clsty.bmp_h * sizeof(uint32_t));
+	if (dst->clsty.bmp_px == NULL) dst->clsty.bmp_w = dst->clsty.bmp_h = 0;
+
+	// Both bounds boxes travel with the Drawing (shape_bounds / edge_bounds).
+	Avm2DisplayObjectExt* de = avm2_display_ext_of(act->ctx, owner);
+	Avm2DisplayObjectExt* se = avm2_display_ext_of(act->ctx, src->owner);
+	if (de != NULL)
+	{
+		if (se != NULL)
+		{
+			de->draw_valid = se->draw_valid;
+			de->draw_xmin = se->draw_xmin; de->draw_xmax = se->draw_xmax;
+			de->draw_ymin = se->draw_ymin; de->draw_ymax = se->draw_ymax;
+			de->draw_edge_valid = se->draw_edge_valid;
+			de->draw_exmin = se->draw_exmin; de->draw_exmax = se->draw_exmax;
+			de->draw_eymin = se->draw_eymin; de->draw_eymax = se->draw_eymax;
+		}
+		else
+		{
+			de->draw_valid = 0; de->draw_edge_valid = 0;
+		}
+	}
+	return avm2_undefined();
+}
+
 // clear(): drop recorded geometry + AABB.
 static Avm2Value gfx_clear(Avm2Activation* act)
 {
@@ -9527,6 +10164,23 @@ static Avm2Value gfx_end_fill(Avm2Activation* act)
 // `caps` / `joints` string -> our style codes. Ruffle
 // (globals/flash/display/graphics.rs caps_to_cap_style / joints_to_join_style)
 // treats null/undefined AND any unrecognised string as ROUND for both.
+// lineStyle args 3 (pixelHinting) and 4 (scaleMode) / GraphicsStroke's
+// pixelHinting + scaleMode -> STROKE_FLAG_* (stroke_snap.h).
+static uint8_t gfx_line_flags(Avm2Context* ctx, Avm2Value hint, Avm2Value mode)
+{
+	uint8_t f = 0;
+	if (hint.kind != AVM2_VALUE_UNDEFINED && avm2_coerce_to_boolean(hint))
+		f |= STROKE_FLAG_PIXEL_HINTING;
+	if (mode.kind != AVM2_VALUE_NULL && mode.kind != AVM2_VALUE_UNDEFINED)
+	{
+		const Avm2String* s_ = avm2_coerce_to_string(ctx, mode);
+		if (gfx_str_is(s_, "none")) f |= STROKE_FLAG_NO_HSCALE | STROKE_FLAG_NO_VSCALE;
+		else if (gfx_str_is(s_, "vertical")) f |= STROKE_FLAG_NO_HSCALE;
+		else if (gfx_str_is(s_, "horizontal")) f |= STROKE_FLAG_NO_VSCALE;
+	}
+	return f;
+}
+
 static uint8_t gfx_caps_code(Avm2Context* ctx, Avm2Value v)
 {
 	if (v.kind == AVM2_VALUE_NULL || v.kind == AVM2_VALUE_UNDEFINED) return 0;
@@ -9590,9 +10244,15 @@ static Avm2Value gfx_line_style(Avm2Activation* act)
 	g->clr = ((rgb >> 16) & 0xFF) / 255.0f;
 	g->clg = ((rgb >>  8) & 0xFF) / 255.0f;
 	g->clb = ( rgb        & 0xFF) / 255.0f;
-	g->cla = (float) a;
+	// Byte alpha, TRUNCATED — Ruffle graphics.rs line_style uses the same
+	// color_from_args as beginFill (`(alpha * 255.0) as u8`; see
+	// gfx_set_solid_fill). 0.25 is 63/255: avm2/graphics_direct_commands'
+	// dashes are 230 (Flash), not 229, at every interior pixel.
+	g->cla = (float) ((double) (uint8_t) (a * 255.0) / 255.0);
 	// lineStyle(thickness, color, alpha, pixelHinting, scaleMode, caps,
 	// joints, miterLimit) — args 5..7. Both style defaults are ROUND.
+	g->clflags = gfx_line_flags(ctx, act->argc > 3 ? act->args[3] : avm2_undefined(),
+	                            act->argc > 4 ? act->args[4] : avm2_undefined());
 	g->clcaps = act->argc > 5 ? gfx_caps_code(ctx, act->args[5]) : 0;
 	g->cljoints = act->argc > 6 ? gfx_joints_code(ctx, act->args[6]) : 0;
 	g->clmiter = 3.0f;
@@ -9727,7 +10387,7 @@ static void gfx_emit_rect(Avm2GraphicsExt* g, double x, double y,
 	gfx_add_cmd(g, 1, x,       y,       0, 0);
 }
 
-// Ruffle's UNIT_CIRCLE_POINTS (avm2/globals/flash/display/graphics.rs): the
+// Ruffle's UNIT_CIRCLE_POINTS (core/src/avm2/globals/flash/display/graphics.rs): the
 // five control/anchor points of the quarter-ellipse Flash Player itself uses
 // for a rounded corner, kept bit-for-bit including Ruffle's asymmetric
 // 0.414.../6.12e-17 literals (its own TODO notes they are not tidied).
@@ -9751,7 +10411,8 @@ static void gfx_add_side(Avm2GraphicsExt* g, double x, double y)
 	gfx_add_cmd(g, 1, x, y, 0, 0);
 }
 
-// Port of Ruffle `draw_round_rect_internal`. Four independent corner ellipses,
+// Port of Ruffle `draw_round_rect_internal`
+// (core/src/avm2/globals/flash/display/graphics.rs). Four independent corner ellipses,
 // each radius clamped to half the corresponding side, traced from the MIDDLE of
 // the bottom-right ellipse (that is where Flash Player starts) anticlockwise
 // through bottom, left, top and right. Every corner is two quadratics; the four
@@ -10428,8 +11089,19 @@ static Avm2GfxPath* gfx_new_fill_path(Avm2GraphicsExt* g)
 
 // drawTriangles geometry: expand vertices(+indices) into a flat twips triangle
 // list. Flash stops at the first out-of-bounds index (mirrors TriangleData::new).
+// culling: 0 none, 1 positive, 2 negative. Ruffle TriangleCulling::cull on
+// the twips orientation (b-a)x(c-a): positive culls >= 0, negative <= 0.
+// avm2/graphics_draw_triangles' Flash golden agrees (cases 5/6, smoke rows).
+static int gfx_culling_mode(const Avm2String* c)
+{
+	if (gfx_str_is(c, "positive")) return 1;
+	if (gfx_str_is(c, "negative")) return 2;
+	return 0;
+}
+
 static void gfx_append_triangles(Avm2GraphicsExt* g, Avm2Context* ctx,
-                                 Avm2VectorExt* verts, Avm2VectorExt* indices)
+                                 Avm2VectorExt* verts, Avm2VectorExt* indices,
+                                 int culling)
 {
 	uint32_t nvp = verts->length / 2;
 	if (nvp < 3) return;
@@ -10463,6 +11135,21 @@ static void gfx_append_triangles(Avm2GraphicsExt* g, Avm2Context* ctx,
 			out[vc * 2 + 1] = (float)(avm2_coerce_to_number(ctx, verts->elems[i*2+1]) * 20.0);
 			vc++;
 		}
+	}
+	if (culling != 0)
+	{
+		uint32_t kept = 0;
+		for (uint32_t t = 0; t + 3 <= vc; t += 3)
+		{
+			int64_t ax = (int64_t) out[t*2],     ay = (int64_t) out[t*2+1];
+			int64_t bx = (int64_t) out[t*2+2],   by = (int64_t) out[t*2+3];
+			int64_t cx = (int64_t) out[t*2+4],   cy = (int64_t) out[t*2+5];
+			int64_t o = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+			if (culling == 1 ? o >= 0 : o <= 0) continue;
+			memmove(&out[kept*2], &out[t*2], 6 * sizeof(float));
+			kept += 3;
+		}
+		vc = kept;
 	}
 	if (vc < 3) { free(out); return; }
 	Avm2GfxPath* p = gfx_new_fill_path(g);
@@ -10568,7 +11255,7 @@ static Avm2Value gfx_draw_triangles(Avm2Activation* act)
 	// current fill. Winding/culling honoured only as far as the fill covers.
 	Avm2GraphicsExt* g = gfx_self_ext(act);
 	if (g != NULL && g->cur_fill != 0 && verts != NULL)
-		gfx_append_triangles(g, ctx, verts, indices);
+		gfx_append_triangles(g, ctx, verts, indices, gfx_culling_mode(culling));
 	return avm2_undefined();
 }
 
@@ -10657,7 +11344,7 @@ static void gfx_apply_stroke_fill_carrier(Avm2Context* ctx, Avm2GraphicsExt* g,
 		g->clr = ((rgb >> 16) & 0xFF) / 255.0f;
 		g->clg = ((rgb >>  8) & 0xFF) / 255.0f;
 		g->clb = ( rgb        & 0xFF) / 255.0f;
-		g->cla = (float) al;
+		g->cla = (float) ((double) (uint8_t) (al * 255.0) / 255.0);  // byte, truncated (lineStyle)
 		return;
 	}
 	if (o->cls == g_graphicsgradientfill_class)
@@ -10707,6 +11394,7 @@ static void gfx_apply_stroke_carrier(Avm2Context* ctx, Avm2GraphicsExt* g,
 	g->cla = 1.0f;
 	// GraphicsStroke's own defaults differ from lineStyle's: caps = "none"
 	// (butt), joints = "round", miterLimit = 3 (see gfx_graphicsstroke_ctor).
+	g->clflags = gfx_line_flags(ctx, gfx_prop(o, "pixelHinting", 12), gfx_prop(o, "scaleMode", 9));
 	g->clcaps = gfx_caps_code(ctx, gfx_prop(o, "caps", 4));
 	g->cljoints = gfx_joints_code(ctx, gfx_prop(o, "joints", 6));
 	g->clmiter = 3.0f;
@@ -10744,7 +11432,19 @@ static Avm2Value gfx_draw_graphics_data(Avm2Activation* act)
 			Avm2VectorExt* dv = gfx_vec_prop(o, "data", 4);
 			uint32_t ncmd = cv != NULL ? cv->length : 0;
 			uint32_t ndata = dv != NULL ? dv->length : 0;
-			if (ncmd != 0 && (ndata & 1u) != 0) gfx_throw_2004(ctx);
+			if (ncmd != 0 && (ndata & 1u) != 0)
+			{
+				// FP's playerglobal routes a GraphicsPath item through
+				// drawPathObject -> drawPath, and both frames show in the
+				// #2004 trace (FP32 golden; Ruffle omits them).
+				static const Avm2MethodRef draw_path_object =
+					{ NULL, NULL, "flash.display::Graphics/drawPathObject", 0, 0 };
+				static const Avm2MethodRef draw_path =
+					{ NULL, NULL, "flash.display::Graphics/drawPath", 0, 0 };
+				avm2_callstack_push(ctx, &draw_path_object, NULL);
+				avm2_callstack_push(ctx, &draw_path, NULL);
+				gfx_throw_2004(ctx);
+			}
 			if (g == NULL || cv == NULL || dv == NULL || ncmd == 0) continue;
 			gfx_finalize_path(g);
 			const Avm2String* ws =
@@ -10760,7 +11460,8 @@ static Avm2Value gfx_draw_graphics_data(Avm2Activation* act)
 			Avm2VectorExt* iv = gfx_vec_prop(o, "indices", 7);
 			gfx_validate_triangles(ctx, vv, iv);
 			if (g != NULL && g->cur_fill != 0 && vv != NULL)
-				gfx_append_triangles(g, ctx, vv, iv);
+				gfx_append_triangles(g, ctx, vv, iv, gfx_culling_mode(
+					avm2_coerce_to_string(ctx, gfx_prop(o, "culling", 7))));
 		}
 		else if (o->cls == g_graphicsstroke_class)
 		{
@@ -11248,7 +11949,7 @@ static Avm2Value geom_matrix_init(Avm2Activation* act)
 }
 
 // ---------------------------------------------------------------------------
-// flash.geom.Matrix method surface (ported from Ruffle avm1/globals/matrix.rs +
+// flash.geom.Matrix method surface (ported from Ruffle core/src/avm1/globals/matrix.rs +
 // render/src/matrix.rs, in pure f64 pixel space to match Flash's own doubles —
 // NOT Ruffle's twips-quantized f32 render Matrix). Point transform semantics:
 //   x' = a*x + c*y + tx ,  y' = b*x + d*y + ty .
@@ -11497,7 +12198,7 @@ static Avm2Value geom_matrix_copy_column_from(Avm2Activation* act)
 	return geom_matrix_copy_row_from(act);
 }
 
-// copyRowTo / copyColumnTo (Ruffle geom/Matrix.as:57-71, 97-111). These two do
+// copyRowTo / copyColumnTo (Ruffle core/src/avm2/globals/flash/geom/Matrix.as:57-71, 97-111). These two do
 // NOT share the bug above: row2 reads (0,0,1) and column2 reads (tx,ty,1).
 // Out-of-range indices leave the vector untouched.
 static void matf_v3_put(Avm2Context* ctx, Avm2Object* v, double x, double y,
@@ -11538,7 +12239,7 @@ static Avm2Value geom_matrix_copy_column_to(Avm2Activation* act)
 }
 
 // ---------------------------------------------------------------------------
-// flash.geom.Vector3D — a direct port of Ruffle's geom/Vector3D.as
+// flash.geom.Vector3D — a direct port of Ruffle's core/src/avm2/globals/flash/geom/Vector3D.as
 // ---------------------------------------------------------------------------
 // x/y/z/w are dynamic props (Matrix3D's copyRow/copyColumnFrom and
 // setProgramConstantsFromMatrix already read them by name). Almost every
@@ -12055,7 +12756,7 @@ static Avm2Value colortransform_to_string(Avm2Activation* act)
 	return avm2_string(avm2_string_new(act->ctx, buf, (uint32_t) off));
 }
 
-// ColorTransform.color (Ruffle geom/ColorTransform.as:47-58): reads the three
+// ColorTransform.color (Ruffle core/src/avm2/globals/flash/geom/ColorTransform.as:47-58): reads the three
 // offsets packed as RGB; writing it zeroes the RGB multipliers and rewrites the
 // offsets, so the object becomes a flat tint. The class is SEALED, so without
 // the accessor `ct.color = n` raised #1056 instead.
@@ -12085,7 +12786,7 @@ static Avm2Value colortransform_set_color(Avm2Activation* act)
 	return avm2_undefined();
 }
 
-// concat(second): Ruffle geom/ColorTransform.as:60 — offsets pick up the
+// concat(second): Ruffle core/src/avm2/globals/flash/geom/ColorTransform.as:60 — offsets pick up the
 // receiver's multiplier scaling first, then the multipliers compose.
 static Avm2Value colortransform_concat(Avm2Activation* act)
 {
@@ -12779,9 +13480,15 @@ static Avm2Value transform_get_pixel_bounds(Avm2Activation* act)
 	bounds_with_transform(ctx, text->target, &m, &r);
 	avm2_text_lazy_restore(ctx, text->target, saved);
 	if (!r.valid) return avm2_text_new_rectangle(ctx, 0, 0, 0, 0);
-	return avm2_text_new_rectangle(ctx, r.xmin / 20.0, r.ymin / 20.0,
-	                               (r.xmax - r.xmin) / 20.0,
-	                               (r.ymax - r.ymin) / 20.0);
+	// s30 w2-rm-avm2-land (FP32 fixture regression/avm2_pixelbounds_offlist,
+	// corpus from_shumway/.../transform/pixelBounds): an object that is not
+	// on the stage reports its transformed bounds x 5 on every component
+	// (x=5,y=7 rect (0,0,100,100) -> (25,35,500,500)); empty stays 0.
+	// Ruffle reports the plain bounds.
+	double k = is_on_stage(ctx, text->target) ? 1.0 / 20.0 : 5.0 / 20.0;
+	return avm2_text_new_rectangle(ctx, r.xmin * k, r.ymin * k,
+	                               (r.xmax - r.xmin) * k,
+	                               (r.ymax - r.ymin) * k);
 }
 
 static Avm2Value do_get_transform(Avm2Activation* act)
@@ -13047,15 +13754,22 @@ static Avm2Value do_blendmode_set(Avm2Activation* act)
 		// derived (from the matched table entry, so it cannot disagree).
 		Avm2DisplayObjectExt* bext = avm2_display_ext_of(ctx, self);
 		if (bext != NULL)
+		{
 			bext->blend_mode_id = blend_mode_id_from_name(known[matched]);
+			// blendShader survives a blendMode change: switching back to
+			// "shader" re-arms the stored Shader (display_object.rs keeps
+			// it in `blend_shader`).
+			Avm2Value* bs = avm2_object_find_dynamic(self, "__blendShader", 13);
+			bext->blend_shader_on = strcmp(known[matched], "shader") == 0
+				&& bs != NULL && bs->kind == AVM2_VALUE_OBJECT;
+		}
 	}
 	return avm2_undefined();
 }
 
 // blendShader is write-only in DisplayObject.as. Assigning a usable Shader
 // also flips blendMode to "shader" (display_object.rs:2108-2111), and that
-// survives a later blendMode change — we only have to model the flip, since
-// nothing reads the shader back.
+// survives a later blendMode change.
 static Avm2Value do_blendshader_set(Avm2Activation* act)
 {
 	Avm2Context* ctx = act->ctx;
@@ -13075,9 +13789,17 @@ static Avm2Value do_blendshader_set(Avm2Activation* act)
 	{
 		avm2_object_set_dynamic(ctx, self, "__blendMode", 11,
 			avm2_string(avm2_string_from_literal(ctx, "shader")))->dont_enum = 1;
-		// No shader-blend backend: the render walk treats "shader" as normal.
+		// The Shader itself rides in a dont_enum dyn slot (GC-traced); the
+		// render walk runs it through the CPU PixelBender evaluator
+		// (avm2_render_blend_shader). blend_mode_id stays 0 so the GPU blend
+		// arm never sees "shader".
+		avm2_object_set_dynamic(ctx, self, "__blendShader", 13, v)->dont_enum = 1;
 		Avm2DisplayObjectExt* bext = avm2_display_ext_of(ctx, self);
-		if (bext != NULL) bext->blend_mode_id = 0;
+		if (bext != NULL)
+		{
+			bext->blend_mode_id = 0;
+			bext->blend_shader_on = 1;
+		}
 	}
 	return avm2_undefined();
 }
@@ -14958,7 +15680,7 @@ static int shape_contains_local(Avm2DisplayObjectExt* ext, double lx, double ly)
 	if (med == NULL) med = (const float (*)[2]) morph_end_shape_data;
 	if (ext->shape_vert_count > 0 && ext->is_morph_shape)
 	{
-		// Ruffle morph_shape.rs: b weights END, a weights START (a + b = 1),
+		// Ruffle core/src/display_object/morph_shape.rs: b weights END, a weights START (a + b = 1),
 		// and lerp_twips rounds the interpolated coordinate to whole twips.
 		double b_w = (double) ext->ratio / 65535.0;
 		if (b_w < 0.0) b_w = 0.0; else if (b_w > 1.0) b_w = 1.0;
@@ -15405,6 +16127,31 @@ static Avm2Object* run_mouse_pick(Avm2Context* ctx)
 	return NULL;
 }
 
+// s30 w2-rm-avm2-land (FP32 golden from_shumway/timeline/nav/clipDepth, 4
+// ticks): getObjectsUnderPoint never reports a timeline clip layer
+// (clipDepth > 0) or anything it masks (depth in (clip.depth,
+// clip.clipDepth]), with their subtrees, wherever the point lies: FP returns
+// [] both with the point outside the clip shape (frame 1) and inside it
+// (frame 2). Ruffle reports the masked shape.
+static int goup_clip_layer_hidden(Avm2Context* ctx, Avm2DisplayObjectExt* pext,
+                                  uint32_t idx)
+{
+	Avm2DisplayObjectExt* cext =
+		avm2_display_ext_of(ctx, pext->render_list[idx]);
+	if (cext == NULL) return 0;
+	if (cext->clip_depth > 0) return 1;
+	for (uint32_t j = 0; j < idx; j++)
+	{
+		Avm2DisplayObjectExt* clext =
+			avm2_display_ext_of(ctx, pext->render_list[j]);
+		if (clext != NULL && clext->clip_depth > 0
+		    && clext->depth < cext->depth
+		    && cext->depth <= clext->clip_depth)
+			return 1;
+	}
+	return 0;
+}
+
 // DisplayObjectContainer.getObjectsUnderPoint (Ruffle
 // display_object_container.rs). A depth-first pre-order walk from the receiver:
 // children are pushed in REVERSE render order so they pop front-to-back, and
@@ -15458,6 +16205,7 @@ static Avm2Value doc_get_objects_under_point(Avm2Activation* act)
 		}
 		for (uint32_t i = next->render_len; i > 0; i--)
 		{
+			if (goup_clip_layer_hidden(ctx, next, i - 1)) continue;
 			GOUP_PUSH(stack, stack_n, stack_cap, next->render_list[i - 1],
 			          Avm2Object*);
 		}
@@ -17872,7 +18620,7 @@ void avm2_register_display(Avm2Context* ctx)
 	                        gfx_draw_round_rect_complex);
 	avm2_builtin_add_method(ctx, graphics, "drawEllipse", gfx_draw_ellipse);
 	avm2_builtin_add_method(ctx, graphics, "drawCircle", gfx_draw_circle);
-	avm2_builtin_add_method(ctx, graphics, "copyFrom", gfx_noop);
+	avm2_builtin_add_method(ctx, graphics, "copyFrom", gfx_copy_from);
 	g_graphics_class = graphics;
 	// T4: drawPath/drawTriangles/drawGraphicsData + the Graphics* data classes.
 	avm2_graphics_register(ctx, graphics, b->object_class);
@@ -18458,12 +19206,22 @@ static void avm2_cpu_composite_bitmap(Avm2Context* ctx, Avm2Object* obj,
 	}
 }
 
+// Stop-at-node mode for avm2_cpu_walk (s26 w2-blendshader-cpu-pbj): when
+// g_cpu_walk_stop_at is set, the walk paints everything BELOW that object in
+// paint order and stops on reaching it (its subtree and everything above it
+// are skipped) — the CPU backdrop of a blendShader node. g_cpu_walk_stopped
+// latches once the node is reached. Both are NULL/0 for the debug dump.
+static Avm2Object* g_cpu_walk_stop_at = NULL;
+static int g_cpu_walk_stopped = 0;
+
 // Depth-ordered CPU composite walk (back-to-front paint order), accumulating
 // world matrix + concatenated alpha — the CPU twin of avm2_render_node.
 static void avm2_cpu_walk(Avm2Context* ctx, Avm2Object* obj,
                           const Mat* parent_world, double parent_alpha,
                           uint32_t* fb, int fbw, int fbh)
 {
+	if (g_cpu_walk_stopped) return;
+	if (obj == g_cpu_walk_stop_at && obj != NULL) { g_cpu_walk_stopped = 1; return; }
 	Avm2DisplayObjectExt* ext = avm2_display_ext_of(ctx, obj);
 	if (ext == NULL) return;
 	if (!ext->is_stage && !ext->visible) return;
@@ -18924,6 +19682,27 @@ static void avm2_render_video(Avm2Context* ctx, Avm2Object* obj,
 // matrix maps local twips -> stage twips (Y-down), then stage_to_ndc; no
 // coordinate flip is applied because shape_data already stores shape-local
 // Y-down coordinates (the recompiler's FRAME_HEIGHT round-trip cancels).
+#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+// s29 w2b-lowq-stroke: the shift TSNAP (avm2_lowq_tsnap, below) added to this
+// shape's world translation, own + ancestors (twips), rides the slot's free
+// z-column x / y (m[8], m[9]; the column multiplies z = 0). hairline_restage
+// (render_webgpu.c) strokes a 1-px noScale hairline under a non-axis matrix
+// at the UNSNAPPED translation (from_shumway/acid/acid-stroke-0). Not inside
+// a cached / filtered subtree (no TSNAP there).
+static int g_avm2_tsnap_off;
+static double g_avm2_tsnap_acc[2];
+static int g_avm2_filter_active;
+static void avm2_lowq_tsnap_slot(float m16[16])
+{
+	if (g_avm2_tsnap_off > 0 || g_avm2_filter_active) return;
+	m16[8] = (float) g_avm2_tsnap_acc[0];
+	m16[9] = (float) g_avm2_tsnap_acc[1];
+}
+#define AVM2_LOWQ_TSNAP_SLOT(m) avm2_lowq_tsnap_slot(m)
+#else
+#define AVM2_LOWQ_TSNAP_SLOT(m) ((void) 0)
+#endif
+
 static void avm2_render_shape(Avm2Context* ctx, Avm2Object* obj,
                               const Mat* world, double alpha)
 {
@@ -18936,6 +19715,7 @@ static void avm2_render_shape(Avm2Context* ctx, Avm2Object* obj,
 	{
 		float m16[16];
 		avm2_world_to_mat16(world, m16);
+		AVM2_LOWQ_TSNAP_SLOT(m16);   // s29 w2b-lowq-stroke
 		xid = g_avm2_xform_next++;
 		renderer_write_transform(context, xid, m16);
 	}
@@ -19003,7 +19783,7 @@ static void avm2_render_morph(Avm2Context* ctx, Avm2Object* obj,
 		double sys = (double) avm2_bits_to_f(sd[si][1]);
 		double sxe = (double) med[ei][0];
 		double sye = (double) med[ei][1];
-		// Ruffle lerp_twips: round(start*a + end*b) to integer twips.
+		// Ruffle core/src/display_object/morph_shape.rs lerp_twips: round(start*a + end*b) to integer twips.
 		verts[i * 2]     = (float) floor(sxs * a_w + sxe * b_w + 0.5);
 		verts[i * 2 + 1] = (float) floor(sys * a_w + sye * b_w + 0.5);
 	}
@@ -19105,12 +19885,32 @@ static void avm2_render_graphics(Avm2Context* ctx, Avm2Object* obj,
 			                          xid, cxid);
 		if (p->has_line && p->line_vert_count >= 3)
 		{
+			// s28 n-drawapi-stroke-snap: Flash's device-space stroke rule
+			// (stroke_snap.h); NULL keeps the stroke as built.
+			const float* lv = p->line_verts;
+			uint32_t ln = p->line_vert_count;
+			if (p->soup != NULL && p->soup_n > 0)
+			{
+				StrokeSnapSrc src;
+				memset(&src, 0, sizeof(src));
+				src.xy = p->soup;
+				src.cen = p->soup_cen;
+				src.sf = p->soup_sf;
+				src.n = p->soup_n;
+				src.decl_twips = p->ldecl_twips;
+				src.emitted_twips = p->lemit_twips;
+				src.flags = p->lflags;
+				src.gen = p->soup_gen;
+				src.post = gfx_stroke_translucent(p) ? gfx_union_tris : NULL;
+				uint32_t sn = 0;
+				const float* sv = renderer_stroke_snap(context, &src, xid, &sn);
+				if (sv != NULL && sn > 0) { lv = sv; ln = sn; }
+			}
 			// The stroke's own fill style (lineGradientStyle / lineBitmapStyle
 			// / a GraphicsStroke carrying an IGraphicsFill). kind 0 is the
 			// legacy solid path.
 			if (p->lsty.kind == 2)
-				renderer_draw_gradient_tris(context, p->line_verts,
-				                            p->line_vert_count,
+				renderer_draw_gradient_tris(context, lv, ln,
 				                            p->lsty.grad_type, p->lsty.grad_spread,
 				                            p->lsty.grad_interp, p->lsty.grad_focal,
 				                            p->lsty.grad_ramp, p->lsty.grad_fwd16,
@@ -19118,13 +19918,12 @@ static void avm2_render_graphics(Avm2Context* ctx, Avm2Object* obj,
 			else if (p->lsty.kind == 3 && p->lsty.bmp_px != NULL
 			         && renderer_fit_dynamic_bitmap(context, p->lsty.bmp_w,
 			                                        p->lsty.bmp_h))
-				renderer_draw_bitmap_tris(context, p->line_verts,
-				                          p->line_vert_count, p->lsty.bmp_px,
+				renderer_draw_bitmap_tris(context, lv, ln, p->lsty.bmp_px,
 				                          p->lsty.bmp_w, p->lsty.bmp_h,
 				                          p->lsty.bmp_matrix, p->lsty.bmp_repeat,
 				                          p->lsty.bmp_smooth, xid, cxid);
 			else
-				renderer_draw_tris(context, p->line_verts, p->line_vert_count,
+				renderer_draw_tris(context, lv, ln,
 				                   p->lr, p->lg, p->lb, p->la, xid, cxid);
 		}
 	}
@@ -19134,6 +19933,8 @@ static void avm2_render_graphics(Avm2Context* ctx, Avm2Object* obj,
 uint32_t avm2_edittext_collect_glyphs(Avm2Context* ctx, Avm2Object* tf_obj,
                                       Avm2GlyphPlacement** out,
                                       int32_t out_clip[4]);
+float avm2_edittext_device_layout_sx(Avm2Context* ctx, Avm2Object* tf_obj,
+                                     int32_t* out_off_x);
 uint32_t avm2_statictext_collect_glyphs(Avm2Context* ctx,
                                         const Avm2StaticTextData* st,
                                         Avm2GlyphPlacement** out);
@@ -19199,7 +20000,8 @@ static void avm2_text_slots(const Mat* world, double alpha,
 #define MSAA_SAMPLES 4
 #endif
 
-// Twips rounding helpers mirroring Ruffle's Twips methods. The stage-pixel
+// Twips rounding helpers mirroring Ruffle's Twips methods
+// (swf/src/types/twips.rs). The stage-pixel
 // forms (`trunc(t/20)*20`, `nearbyint(t/20)*20`) were correct only while the
 // viewport matched the stage; they are superseded by the DEVICE-pixel forms
 // below, which reduce to them exactly at dscale == 1.
@@ -19241,7 +20043,7 @@ static void avm2_draw_quad(const double p[8], uint32_t rgb, double alpha)
 		v[i * 2]     = (float) p[idx[i] * 2];
 		v[i * 2 + 1] = (float) p[idx[i] * 2 + 1];
 	}
-	renderer_draw_tris(context, v, 6,
+	renderer_draw_text_tris(context, v, 6,
 	                   (float) ((rgb >> 16) & 0xFF) / 255.0f,
 	                   (float) ((rgb >> 8) & 0xFF) / 255.0f,
 	                   (float) (rgb & 0xFF) / 255.0f,
@@ -19361,12 +20163,37 @@ static void avm2_render_caret(const int32_t c[4], const Mat* world)
 	avm2_draw_border_line(ax, ay, ax + sa, ay + sb, rgb, 1.0);
 }
 
+// s27 w1-text-glyph-fidelity: Ruffle draw_text_box / draw_device_text_box
+// tint the background and border with `transform.color_transform * color`
+// (edit_text.rs:2887/2895/2970/2975). The box goes through cxform slot 0
+// (its geometry is stage twips on the identity slot), so the concatenated
+// node cx (g_avm2_cur_cx, published by avm2_render_node) is applied to the
+// RGB here on the CPU, the AVM1 tf_cx_rgb twin. Alpha keeps riding `alpha`.
+static uint32_t avm2_textbox_cx_rgb(uint32_t rgb)
+{
+	rgb &= 0x00FFFFFFu;
+	if (avm2_cx_is_identity(&g_avm2_cur_cx)) return rgb;
+	uint32_t out = 0;
+	for (int i = 0; i < 3; i++)
+	{
+		int sh = 16 - 8 * i;
+		float v = (float) ((rgb >> sh) & 0xFF) / 255.0f * g_avm2_cur_cx.mult[i]
+		          + g_avm2_cur_cx.add[i];
+		if (v < 0.0f) v = 0.0f;
+		if (v > 1.0f) v = 1.0f;
+		out |= (uint32_t) (v * 255.0f + 0.5f) << sh;
+	}
+	return out;
+}
+
 static void avm2_render_textbox(struct Avm2EditTextExt* et, const Mat* world,
                                 double alpha)
 {
 	int32_t bb[4];
 	uint32_t flags = 0, bg = 0, bc = 0;
 	if (!avm2_text_box_info(et, bb, &flags, &bg, &bc)) return;
+	bg = avm2_textbox_cx_rgb(bg);
+	bc = avm2_textbox_cx_rgb(bc);
 	int has_bg = (flags & 1u) != 0, has_border = (flags & 2u) != 0;
 	double wpx = (double) bb[2] / 20.0, hpx = (double) bb[3] / 20.0;
 	// s18 w2-gfx-text (H1): every "1px" below is one DEVICE pixel — Ruffle's
@@ -19556,6 +20383,16 @@ static void avm2_render_textbox(struct Avm2EditTextExt* et, const Mat* world,
 		// .01-.03) are untouched.
 		double corner_ext = dtw / 2.0;
 #endif
+		if (bw == 0.0 && bh > 0.0)
+		{
+			// s25 w1-pixel-text: a ZERO-WIDTH box degenerates the strip
+			// [0,1,2,3,0] to one vertical segment drawn down and back up. A
+			// line segment inks its start pixel but not its end pixel, so the
+			// ink is rows y .. y+h-1 only (visual/edittext/edittext_gutter's
+			// width-0 fields: row y+h white in the golden; ours inked it).
+			avm2_border_rect(bx, by, dtw, bh, bc, alpha);
+			return;
+		}
 		avm2_border_rect(bx, by, bw + dtw, dtw, bc, alpha);          // top
 		avm2_border_rect(bx, by + bh, corner_missing ? bw : bw + corner_ext,
 		                 dtw, bc, alpha);                            // bottom
@@ -19596,7 +20433,7 @@ static void avm2_flush_glyph_batch(const float* v, uint32_t nfloats,
                                    uint32_t color, uint32_t xid, uint32_t cxid)
 {
 	if (v == NULL || nfloats < 6) return;
-	renderer_draw_tris(context, v, nfloats / 2,
+	renderer_draw_text_tris(context, v, nfloats / 2,
 	                   (float) ((color >> 16) & 0xFF) / 255.0f,
 	                   (float) ((color >> 8) & 0xFF) / 255.0f,
 	                   (float) (color & 0xFF) / 255.0f,
@@ -19740,6 +20577,18 @@ static void avm2_render_text(Avm2Context* ctx, Avm2Object* obj,
 		// glyph placements use, so it rides the same transform slot; the box and
 		// border were already drawn ABOVE, outside the mask, which is also the
 		// order Ruffle uses.
+		// s25 w1-pixel-text: a field narrower than 2*GUTTER makes Ruffle's
+		// bounds.grow_x(-GUTTER) an INVERTED rect (x_min > x_max; grow_x does
+		// not normalise), and create_box_from_rectangle draws it reflected, so
+		// the mask covers [x_max, x_min]. A zero-width mask shows nothing.
+		// The old `clip[2] > 0` test dropped the mask for both and drew the
+		// glyphs unclipped (visual/edittext/edittext_gutter widths 0..3).
+		if (clip[2] < 0)
+		{
+			clip[0] += clip[2];
+			clip[2] = -clip[2];
+		}
+		int clip_empty = (n > 0 && (clip[2] == 0 || clip[3] <= 0));
 		int has_clip = (n > 0 && clip[2] > 0 && clip[3] > 0);
 #if defined(USE_WEBGPU)
 		// ...but never while some OUTER clip is already active. Each mask owns
@@ -19770,13 +20619,30 @@ static void avm2_render_text(Avm2Context* ctx, Avm2Object* obj,
 			                   (float) ((sel_color >> 8) & 0xFF) / 255.0f,
 			                   (float) (sel_color & 0xFF) / 255.0f,
 			                   1.0f, xid, cxid);
-		avm2_render_glyphs(ctx, gl, n, xid, cxid);
+		// Device text: glyphs (and their underlines) live in layout space,
+		// which carries scale(d/a, 1) about the layout x origin; the box, the
+		// clip and the selection rects stay in local space.
+		int32_t dev_off_x = 0;
+		float dev_sx = avm2_edittext_device_layout_sx(ctx, obj, &dev_off_x);
+		Mat gworld = *world;
+		uint32_t gxid = xid;
+		if (dev_sx != 1.0f)
+		{
+			double s = (double) dev_sx, ox = (double) dev_off_x;
+			gworld.a = world->a * s;
+			gworld.b = world->b * s;
+			gworld.tx = world->tx + world->a * ox * (1.0 - s);
+			gworld.ty = world->ty + world->b * ox * (1.0 - s);
+			uint32_t gcx = 0;
+			avm2_text_slots(&gworld, alpha, &gxid, &gcx);
+		}
+		if (!clip_empty) avm2_render_glyphs(ctx, gl, n, gxid, cxid);
 		// Underlines last, still inside the field mask (Ruffle draws them at the
 		// end of render_layout_box, under the same transform stack as the
 		// glyphs). They go through the IDENTITY slot because the geometry is
 		// already stage twips — like the border, their thickness must not be
 		// transformed by the field matrix.
-		if (un > 0) avm2_render_underlines(ul, un, world, alpha);
+		if (un > 0) avm2_render_underlines(ul, un, &gworld, alpha);
 		if (has_clip) renderer_end_clip(context);
 	}
 	// Caret last, outside the field mask (Ruffle replays draw_caret_command
@@ -19804,8 +20670,19 @@ static void avm2_render_statictext(Avm2Context* ctx, Avm2Object* obj,
 		if (gl != NULL) heap_free(ctx->app, gl);
 		return;
 	}
+	// A scaled/rotated DefineText TextMatrix (has_matrix): the placements are
+	// text-space pen, so the glyph slot is world * T (Ruffle text.rs
+	// render_self pushes text_transform under the node's world matrix).
+	const Avm2StaticTextData* st = ext->statictext;
+	Mat tw = *world;
+	if (st->has_matrix)
+	{
+		Mat t = { st->m_a, st->m_b, st->m_c, st->m_d,
+		          (double) st->m_tx, (double) st->m_ty };
+		tw = mat_mul(world, &t);
+	}
 	uint32_t xid = 0, cxid = 0;
-	avm2_text_slots(world, alpha, &xid, &cxid);
+	avm2_text_slots(&tw, alpha, &xid, &cxid);
 	avm2_render_glyphs(ctx, gl, n, xid, cxid);
 	heap_free(ctx->app, gl);
 }
@@ -19951,6 +20828,13 @@ static float avm2_filter_fixed8(int16_t v)  { return (float) v / 256.0f; }
 //
 // quality == 0 skips for every kind: Flash runs zero blur passes, and
 // glow_pass_scaling's quality-0 tile is unfiltered in the golden.
+static int avm2_filter_cm_is_identity(const Avm2FilterVal* f)
+{
+	for (int i = 0; i < 20; i++)
+		if (f->cm[i] != ((i % 6 == 0) ? 1.0f : 0.0f)) return 0;
+	return 1;
+}
+
 static int avm2_filter_renderable(const Avm2FilterVal* f)
 {
 	// DisplacementMapFilter (cut 2) is checked FIRST and does not go through
@@ -19961,6 +20845,10 @@ static int avm2_filter_renderable(const Avm2FilterVal* f)
 	// with no map returns None, which leaves the source untouched.
 	if (f->kind == AVM2_FILTER_DISPLACEMENT_MAP)
 		return f->map_bitmap.kind == AVM2_VALUE_OBJECT;
+	// ColorMatrixFilter (s25): no quality property either, and its only
+	// impotence rule is swf::ColorMatrixFilter::impotent() — the identity.
+	if (f->kind == AVM2_FILTER_COLOR_MATRIX)
+		return !avm2_filter_cm_is_identity(f);
 	if (f->kind != AVM2_FILTER_BLUR && f->kind != AVM2_FILTER_DROP_SHADOW
 	    && f->kind != AVM2_FILTER_GLOW && f->kind != AVM2_FILTER_BEVEL)
 		return 0;
@@ -20163,6 +21051,12 @@ static double avm2_filter_reach_px(const Avm2FilterVal* const* list,
 // must be suspended.
 static void avm2_filter_one_in_place(Avm2Context* ctx, const Avm2FilterVal* f)
 {
+	if (f->kind == AVM2_FILTER_COLOR_MATRIX)
+	{
+		(void) ctx;
+		renderer_run_color_matrix(context, f->cm);
+		return;
+	}
 	int is_blur = (f->kind == AVM2_FILTER_BLUR);
 	int is_shadow = (f->kind == AVM2_FILTER_DROP_SHADOW);
 	int is_glow = (f->kind == AVM2_FILTER_GLOW);
@@ -20173,6 +21067,7 @@ static void avm2_filter_one_in_place(Avm2Context* ctx, const Avm2FilterVal* f)
 	float cg = (float) ((f->color >> 8) & 0xFF) / 255.0f;
 	float cb = (float) (f->color & 0xFF) / 255.0f;
 	float ca = (float) f->alpha / 255.0f;
+	renderer_set_blur_exact(context, is_blur);   // s27 prototype
 	renderer_run_blur(context,
 		avm2_filter_fixed16(f->blur_x), avm2_filter_fixed16(f->blur_y),
 		f->quality, 1.0f, cr, cg, cb, ca, 0);
@@ -20193,7 +21088,7 @@ static void avm2_filter_one_in_place(Avm2Context* ctx, const Avm2FilterVal* f)
 	float uvy = fit_y / ((float) context->height * vs);
 	float du, dv;
 	if (is_bevel) { du = floorf(xd + 0.5f) * uvx; dv = floorf(yd + 0.5f) * uvy; }
-	else { du = -floorf(-xd + 0.5f) * uvx; dv = -floorf(-yd + 0.5f) * uvy; }
+	else { du = xd * uvx; dv = yd * uvy; }   // s28: fractional, bilinear (Flash)
 	float strength = avm2_filter_fixed8(f->strength);
 	if (is_bevel)
 		renderer_compose_filter_to_layer(context, 1, du, dv,
@@ -20223,6 +21118,10 @@ static void avm2_filter_layer_in_place(Avm2Context* ctx,
 	}
 }
 
+// s27 w2b: the transparency-group split (defined with the LAYER arm below).
+static Avm2Object* g_avm2_lga_strip;
+static int avm2_lga_split(const Avm2Cx* parent_cx, const Avm2DisplayObjectExt* ext,
+                          Avm2Cx* stripped_parent, float* ga, float* go);
 static void avm2_render_filtered(Avm2Context* ctx, Avm2Object* obj,
                                  Avm2DisplayObjectExt* ext,
                                  const Mat* parent_world, double parent_alpha,
@@ -20269,10 +21168,59 @@ static void avm2_render_filtered(Avm2Context* ctx, Avm2Object* obj,
 	if (n == 0)
 	{
 		// Every filter is impotent or unsupported: render normally.
+		// s27 w2b: but Flash still bitmap-caches a node with ANY filter, so
+		// it is a transparency group (n3g_filter_cm: an identity ColorMatrix
+		// + 50% shows only the top child, (128,128,255)). With an alpha row
+		// to split, render it into a LAYER-shaped group (premultiplied over,
+		// the row applied once at the composite); else as before.
+		Avm2Cx fsp;
+		float fm = 1.0f, fo = 0.0f;
+		if (avm2_lga_split(parent_cx, ext, &fsp, &fm, &fo))
+		{
+			int root_layer = renderer_blend_mode_is_layered(context, 2);
+			int child_layer = !root_layer && renderer_begin_child_layer(context);
+			if (root_layer || child_layer)
+			{
+				if (root_layer)
+				{
+					renderer_suspend_pass(context);
+					renderer_begin_offscreen_pass(context);
+				}
+				Avm2Object* saved_strip = g_avm2_lga_strip;
+				g_avm2_lga_strip = obj;
+				avm2_render_node(ctx, obj, parent_world, 1.0, &fsp);
+				g_avm2_lga_strip = saved_strip;
+				if (root_layer)
+				{
+					renderer_end_offscreen_pass(context);
+					renderer_resume_pass(context);
+				}
+				renderer_set_group_alpha_row(context, fm, fo);
+				if (root_layer)
+					renderer_composite_blend(context, 2,
+						renderer_clip_ref(context) > 0 ? 1 : 0);
+				else
+					renderer_end_child_layer(context, 2);
+				g_avm2_filter_active = saved_active;
+				return;
+			}
+		}
 		avm2_render_node(ctx, obj, parent_world, parent_alpha, parent_cx);
 		g_avm2_filter_active = saved_active;
 		return;
 	}
+
+	// s27 w2b-group-alpha-triggers: a filtered node is a TRANSPARENCY GROUP
+	// in Flash (Flash Player 32, n3g_filter_cm: identity ColorMatrix + 50%
+	// shows only the top child at the overlap). Its concatenated alpha row is
+	// stripped from the source render, every filter composes INTO the layer
+	// (avm2_filter_one_in_place, the tag.c render_filtered_core group arm) and
+	// the row is applied once at the composite.
+	Avm2Cx lga_sp;
+	float lga_m = 1.0f, lga_o = 0.0f;
+	int group = avm2_lga_split(parent_cx, ext, &lga_sp, &lga_m, &lga_o);
+	Avm2Object* lga_saved = g_avm2_lga_strip;
+	if (group) { parent_cx = &lga_sp; parent_alpha = 1.0; }
 
 	// Only the LAST filter's composition flags reach the framebuffer; the
 	// earlier ones fold into the ping-pong (see the chaining note below).
@@ -20315,6 +21263,10 @@ static void avm2_render_filtered(Avm2Context* ctx, Avm2Object* obj,
 	// Plain blur has no composition flags and keeps the legacy blit-back.
 	int legacy = !(is_shadow || is_glow || is_bevel);
 
+	// s26 w1-pixel-layer-colour (N1, AVM2 twin of tag.c render_filtered_core):
+	// inside an open layered offscreen, capture into parked textures and
+	// composite back into the group (render_webgpu_begin_nested_filter).
+	int nested_filter = renderer_begin_nested_filter(context);
 	renderer_suspend_pass(context);
 	// s23 padded filter layer (render_webgpu.h "PADDED filter layer"): when the
 	// last filter's input can cross the stage edge, capture into a layer
@@ -20340,7 +21292,9 @@ static void avm2_render_filtered(Avm2Context* ctx, Avm2Object* obj,
 		if (pad) renderer_set_filter_pad(context, avm2_filter_reach_px(list, n, vs, 1));
 	}
 	renderer_begin_offscreen_pass(context);
+	if (group) g_avm2_lga_strip = obj;   // the node's OWN alpha too
 	avm2_render_node(ctx, obj, parent_world, parent_alpha, parent_cx);
+	if (group) g_avm2_lga_strip = lga_saved;
 	renderer_end_offscreen_pass(context);
 	if (needs_source_tex && !chained)
 		renderer_snapshot_filter_source(context);
@@ -20350,14 +21304,21 @@ static void avm2_render_filtered(Avm2Context* ctx, Avm2Object* obj,
 	// blur tail past the stage edge, so reading the BLUR at +offset cut a
 	// shadow thrown back onto the stage; shifting the blur's INPUT read is exact.
 	int shadow_pre_shifted = 0;
-	if (is_shadow && n == 1)
+	float shadow_frac_x = 0.0f, shadow_frac_y = 0.0f;
+	if (is_shadow && n == 1 && !group)
 	{
 		float vs = context->stage_scale > 0.0f ? context->stage_scale : 1.0f;
 		float a_ = avm2_filter_fixed16(last->angle);
 		float d_ = avm2_filter_fixed16(last->distance);
-		int sx = (int) floorf(-cosf(a_) * d_ * vs + 0.5f);
-		int sy = (int) floorf(-sinf(a_) * d_ * vs + 0.5f);
-		if (sx != 0 || sy != 0)
+		// s28 w2-filter-residuals-land (tag.c filter_shadow_offset_px): the
+		// whole part is folded into the blur, the sub-texel remainder read
+		// bilinearly by the composite (Flash; Ruffle snaps to the nearest texel).
+		float ox = roundf(-cosf(a_) * d_ * vs * 256.0f) / 256.0f;
+		float oy = roundf(-sinf(a_) * d_ * vs * 256.0f) / 256.0f;
+		int sx = (int) floorf(ox);
+		int sy = (int) floorf(oy);
+		shadow_frac_x = ox - (float) sx; shadow_frac_y = oy - (float) sy;
+		if (sx != 0 || sy != 0 || shadow_frac_x != 0.0f || shadow_frac_y != 0.0f)
 		{
 			renderer_set_blur_shift(context, sx, sy);
 			shadow_pre_shifted = 1;
@@ -20379,13 +21340,21 @@ static void avm2_render_filtered(Avm2Context* ctx, Avm2Object* obj,
 			avm2_run_displacement_filter(ctx, obj, ext, parent_world, f);
 			continue;
 		}
+		// ColorMatrixFilter: a per-texel pass, in place on the layer, at any
+		// position in the chain. As the LAST filter it composites through the
+		// legacy blit-back (no composition flags), like a blur.
+		if (f->kind == AVM2_FILTER_COLOR_MATRIX)
+		{
+			renderer_run_color_matrix(context, f->cm);
+			continue;
+		}
 		int f_is_blur = (f->kind == AVM2_FILTER_BLUR);
-		if (chained && !f_last && !f_is_blur)
+		if ((group || (chained && !f_last)) && !f_is_blur)
 		{
 			avm2_filter_one_in_place(ctx, f);
 			continue;
 		}
-		if (chained && f_last)
+		if (chained && f_last && !group)
 			renderer_snapshot_filter_source(context);
 		// AS3 BlurFilter has no `strength` property, so Avm2FilterVal.strength
 		// stays 0 for it - passing that through would multiply the layer by
@@ -20394,6 +21363,7 @@ static void avm2_render_filtered(Avm2Context* ctx, Avm2Object* obj,
 		// composition shader instead (inner needs the RAW blurred alpha).
 		// (Non-final composed filters never reach here: they took the
 		// in-place arm above.)
+		renderer_set_blur_exact(context, f_is_blur);   // s27 prototype
 		renderer_run_blur(context,
 			avm2_filter_fixed16(f->blur_x), avm2_filter_fixed16(f->blur_y),
 			f->quality, 1.0f,
@@ -20405,9 +21375,18 @@ static void avm2_render_filtered(Avm2Context* ctx, Avm2Object* obj,
 
 	renderer_resume_pass(context);
 
+	if (group)
+	{
+		renderer_set_group_alpha_row(context, lga_m, lga_o);
+		renderer_composite_filtered_group(context);
+		if (nested_filter) renderer_end_nested_filter(context);
+		g_avm2_filter_active = saved_active;
+		return;
+	}
 	if (legacy)
 	{
 		renderer_composite_filtered(context, 0.0f, 0.0f, 0, 0, 0, 0);
+		if (nested_filter) renderer_end_nested_filter(context);
 		g_avm2_filter_active = saved_active;
 		return;
 	}
@@ -20432,9 +21411,8 @@ static void avm2_render_filtered(Avm2Context* ctx, Avm2Object* obj,
 		float uvx = fit_x / ((float) context->width * vs);
 		float uvy = fit_y / ((float) context->height * vs);
 		if (is_bevel) { du = floorf(xd + 0.5f) * uvx; dv = floorf(yd + 0.5f) * uvy; }
-		else { du = -floorf(-xd + 0.5f) * uvx; dv = -floorf(-yd + 0.5f) * uvy; }
-		// Already applied inside the blur (shadow_pre_shifted above).
-		if (shadow_pre_shifted) { du = 0.0f; dv = 0.0f; }
+		else { du = xd * uvx; dv = yd * uvy; }   // s28: fractional, bilinear (Flash)
+		if (shadow_pre_shifted) { du = -shadow_frac_x * uvx; dv = -shadow_frac_y * uvy; }
 	}
 	float strength = avm2_filter_fixed8(last->strength);
 	float hi_r = (float) ((last->color2 >> 16) & 0xFF) / 255.0f;
@@ -20467,6 +21445,7 @@ static void avm2_render_filtered(Avm2Context* ctx, Avm2Object* obj,
 	if (draw_source_after)
 		avm2_render_node(ctx, obj, parent_world, parent_alpha, parent_cx);
 
+	if (nested_filter) renderer_end_nested_filter(context);
 	g_avm2_filter_active = saved_active;
 }
 
@@ -20576,6 +21555,19 @@ static Avm2Object* g_avm2_alpha_masker = NULL;
 // is skipped exactly once, for that object only — a descendant with its own
 // blendMode is untouched by it.
 static Avm2Object* g_avm2_blend_wrapped = NULL;
+// s25 layer groups: LAYER (2) groups currently open in an offscreen; ALPHA /
+// ERASE are only honoured when > 0 (twin of tag.c g_layer_group_depth).
+static int g_avm2_layer_group_depth = 0;
+
+// blendShader backdrop root (s26 w2-blendshader-cpu-pbj). The CPU backdrop of a
+// shader-blended node is the target it is about to be composited into, i.e.
+// everything painted before it into that target. On the main pass that is the
+// stage on its opaque background colour (root NULL). The alpha-mask arm draws
+// its masker and maskee each into a freshly CLEARED offscreen layer; there the
+// root is that layer's object, drawn under `g_bs_root_world` (the world it is
+// rendered with) onto transparent black.
+static Avm2Object* g_bs_root = NULL;
+static Mat g_bs_root_world;
 
 static void avm2_render_alpha_masked(Avm2Context* ctx, Avm2Object* obj,
                                      Avm2DisplayObjectExt* ext,
@@ -20609,7 +21601,13 @@ static void avm2_render_alpha_masked(Avm2Context* ctx, Avm2Object* obj,
 	g_avm2_filter_active = 1;
 	g_avm2_alpha_masker = ext->mask;
 	g_avm2_alpha_maskee = NULL;
+	Avm2Object* saved_bs_root = g_bs_root;
+	Mat saved_bs_world = g_bs_root_world;
+	g_bs_root = ext->mask;
+	g_bs_root_world = mpw;
 	avm2_render_node(ctx, ext->mask, &mpw, 1.0, &AVM2_CX_IDENTITY);
+	g_bs_root = saved_bs_root;
+	g_bs_root_world = saved_bs_world;
 	renderer_end_offscreen_pass(context);
 	if (mext->filter_count > 0)
 		avm2_filter_layer_in_place(ctx, mext);
@@ -20623,7 +21621,11 @@ static void avm2_render_alpha_masked(Avm2Context* ctx, Avm2Object* obj,
 	g_avm2_alpha_masker = saved_masker;
 	g_avm2_alpha_maskee = obj;
 	g_avm2_filter_active = saved_filter;
+	g_bs_root = obj;
+	g_bs_root_world = *parent_world;
 	avm2_render_node(ctx, obj, parent_world, parent_alpha, parent_cx);
+	g_bs_root = saved_bs_root;
+	g_bs_root_world = saved_bs_world;
 	renderer_end_offscreen_pass(context);
 
 	renderer_resume_pass(context);
@@ -20675,6 +21677,305 @@ static int avm2_z_project(const Mat* world, double tz, Mat* out)
 	return 1;
 }
 
+// ---------------------------------------------------------------------------
+// DisplayObject.blendShader through the CPU PixelBender evaluator (s26
+// w2-blendshader-cpu-pbj, the "L6" route; Ruffle surface.rs Chunk::Blend
+// ChunkBlendMode::Shader runs the kernel on the GPU via naga-pixelbender).
+//
+// Ruffle renders the node into its own layer, then runs the kernel in
+// ShaderMode::Filter with input 0 = the parent target's blend buffer (the
+// backdrop) and input 1 = the layer, writing the result over the target. Both
+// inputs are premultiplied render targets and the kernel reads them raw.
+// Here, over the node's pixel bounds (clipped to the stage):
+//   bg = CPU walk of everything painted before the node into the same target
+//        (avm2_cpu_walk in stop-at-node mode from the backdrop root),
+//   fg = CPU walk of the node subtree onto transparent black,
+//   out = PBJ(bg, fg), drawn as a dynamic bitmap quad at the bounds origin.
+// The quad is premultiplied OVER; `out` already contains the backdrop, so
+// where it is opaque that is the replace Ruffle does.
+// Ruffle writes the WHOLE target; outside the node's bounds fg is transparent
+// black, which leaves the backdrop alone for every corpus kernel. Limitations
+// (both CPU walks): no colour transforms, masks, filters, blend modes or
+// scrollRects below/inside the node.
+// The output is cached per node on an exact content stamp (both input buffers,
+// the bounds and avm2_pixelbender_filter_stamp), so a static scene evaluates
+// the kernel once.
+// ---------------------------------------------------------------------------
+typedef struct Avm2BsCache
+{
+	const Avm2DisplayObjectExt* owner;
+	uint64_t stamp;
+	uint32_t w, h;
+	uint32_t* out;
+	struct Avm2BsCache* next;
+} Avm2BsCache;
+static Avm2BsCache* g_bs_cache = NULL;
+
+static uint64_t bs_hash_px(uint64_t h, const uint32_t* px, size_t n)
+{
+	for (size_t i = 0; i < n; i++) { h ^= px[i]; h *= 1099511628211ull; }
+	return h;
+}
+
+// Returns 1 when the node was handled (drawn, or nothing visible), 0 to fall
+// back to a NORMAL draw.
+static int avm2_render_blend_shader(Avm2Context* ctx, Avm2Object* obj,
+                                    Avm2DisplayObjectExt* ext,
+                                    const Mat* parent_world, double parent_alpha)
+{
+	Avm2Value* sv = avm2_object_find_dynamic(obj, "__blendShader", 13);
+	if (sv == NULL || sv->kind != AVM2_VALUE_OBJECT) return 0;
+	Avm2Value shader = *sv;
+
+	int fbw = (int) ((avm2_generated_stage_rect[1]
+	                  - avm2_generated_stage_rect[0]) / 20);
+	int fbh = (int) ((avm2_generated_stage_rect[3]
+	                  - avm2_generated_stage_rect[2]) / 20);
+	if (fbw <= 0 || fbh <= 0) return 0;
+
+	Mat own = ext_matrix(ext);
+	Mat world = mat_mul(parent_world, &own);
+	Rect acc = { 0, 0, 0, 0, 0 };
+	bounds_with_transform(ctx, obj, &world, &acc);
+	if (!acc.valid) return 1;
+	int x0 = (int) floor(acc.xmin / 20.0), y0 = (int) floor(acc.ymin / 20.0);
+	int x1 = (int) ceil(acc.xmax / 20.0), y1 = (int) ceil(acc.ymax / 20.0);
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 > fbw) x1 = fbw;
+	if (y1 > fbh) y1 = fbh;
+	if (x1 <= x0 || y1 <= y0) return 1;
+	uint32_t w = (uint32_t) (x1 - x0), h = (uint32_t) (y1 - y0);
+	if (!renderer_fit_dynamic_bitmap(context, w, h)) return 0;
+
+	size_t n = (size_t) w * h;
+	uint32_t* bg = (uint32_t*) malloc(n * sizeof(uint32_t));
+	uint32_t* fg = (uint32_t*) calloc(n, sizeof(uint32_t));
+	if (bg == NULL || fg == NULL) { free(bg); free(fg); return 0; }
+
+	// Shift stage pixel (x0, y0) to the buffers' origin.
+	Mat shift = mat_identity();
+	shift.tx = -(double) x0 * 20.0;
+	shift.ty = -(double) y0 * 20.0;
+
+	// bg: everything before the node in its target.
+	Avm2Object* root = g_bs_root;
+	if (root == NULL)
+	{
+		uint32_t c = 0xFF000000u | (g_stage_color & 0xFFFFFFu);
+		for (size_t i = 0; i < n; i++) bg[i] = c;
+		root = ctx->stage;
+	}
+	else
+		memset(bg, 0, n * sizeof(uint32_t));
+	if (root != NULL && root != obj)
+	{
+		Mat rw = (root == g_bs_root) ? g_bs_root_world : mat_identity();
+		// avm2_cpu_walk composes the root's OWN matrix; g_bs_root_world is
+		// its parent's world.
+		Mat rws = mat_mul(&shift, &rw);
+		Avm2Object* saved_stop = g_cpu_walk_stop_at;
+		int saved_stopped = g_cpu_walk_stopped;
+		g_cpu_walk_stop_at = obj;
+		g_cpu_walk_stopped = 0;
+		avm2_cpu_walk(ctx, root, &rws, 1.0, bg, (int) w, (int) h);
+		g_cpu_walk_stop_at = saved_stop;
+		g_cpu_walk_stopped = saved_stopped;
+	}
+
+	// fg: the node subtree alone.
+	{
+		Mat pws = mat_mul(&shift, parent_world);
+		Avm2Object* saved_stop = g_cpu_walk_stop_at;
+		int saved_stopped = g_cpu_walk_stopped;
+		g_cpu_walk_stop_at = NULL;
+		g_cpu_walk_stopped = 0;
+		avm2_cpu_walk(ctx, obj, &pws, parent_alpha, fg, (int) w, (int) h);
+		g_cpu_walk_stop_at = saved_stop;
+		g_cpu_walk_stopped = saved_stopped;
+	}
+
+	uint64_t stamp = 1469598103934665603ull;
+	{
+		uint64_t parts[5] = { avm2_pixelbender_filter_stamp(ctx, shader),
+		                      (uint64_t) (uint32_t) x0, (uint64_t) (uint32_t) y0,
+		                      w, h };
+		for (int k = 0; k < 5; k++) { stamp ^= parts[k]; stamp *= 1099511628211ull; }
+		stamp = bs_hash_px(stamp, bg, n);
+		stamp = bs_hash_px(stamp, fg, n);
+		if (parts[0] == 0) stamp = 0;   // uncacheable (ByteArray/Vector input)
+	}
+
+	Avm2BsCache* e = g_bs_cache;
+	while (e != NULL && e->owner != ext) e = e->next;
+	if (e == NULL || stamp == 0 || e->stamp != stamp || e->out == NULL
+	    || e->w != w || e->h != h)
+	{
+		if (e == NULL)
+		{
+			e = (Avm2BsCache*) calloc(1, sizeof(Avm2BsCache));
+			if (e == NULL) { free(bg); free(fg); return 0; }
+			e->owner = ext;
+			e->next = g_bs_cache;
+			g_bs_cache = e;
+		}
+		free(e->out);
+		e->out = (uint32_t*) calloc(n, sizeof(uint32_t));
+		e->stamp = 0;
+		Avm2BitmapDataExt bbd, fbd, obd;
+		memset(&bbd, 0, sizeof(bbd));
+		bbd.width = w;
+		bbd.height = h;
+		bbd.transparency = 1;
+		fbd = bbd;
+		obd = bbd;
+		bbd.pixels = bg;
+		fbd.pixels = fg;
+		obd.pixels = e->out;
+		if (e->out == NULL
+		    || !avm2_pixelbender_run_blend(ctx, shader, &bbd, &fbd, &obd))
+		{
+			free(e->out);
+			e->out = NULL;
+			free(bg);
+			free(fg);
+			return 0;
+		}
+		e->w = w;
+		e->h = h;
+		e->stamp = stamp;
+	}
+	free(bg);
+	free(fg);
+
+	// The kernel output REPLACES the target over the node's bounds (Flash:
+	// visual/blend_modes/shader_as_mask's top band is (a+b)/2 shown as-is,
+	// 422800 where an OVER draw gives Ruffle's 425d73). The bitmap quad is
+	// premultiplied OVER, so clear the rect first: on the opaque main pass a
+	// replace is indistinguishable from drawing over opaque black; in a
+	// cleared alpha-mask layer the rect ERASEs to transparent black (the
+	// per-draw dst *= 1 - src.a pipeline). Stage-space draws: identity
+	// transform slot 0, no colour transform (the node's alpha is in fg).
+	float rx = (float) x0 * 20.0f, ry = (float) y0 * 20.0f;
+	float rw = (float) w * 20.0f, rh = (float) h * 20.0f;
+	if (g_bs_root != NULL)
+	{
+		renderer_set_blend_mode(context, 12);
+		renderer_draw_rect(context, rx, ry, rw, rh, 0.0f, 0.0f, 0.0f, 1.0f, 0, 0);
+		renderer_set_blend_mode(context, 0);
+	}
+	else
+		renderer_draw_rect(context, rx, ry, rw, rh, 0.0f, 0.0f, 0.0f, 1.0f, 0, 0);
+	renderer_draw_bitmap_quad_scaled(context, e->out, w, h, w, h, rx, ry, 0, 0);
+	return 1;
+}
+
+// s27 w2-layer-alpha-group: blendMode = LAYER as a TRANSPARENCY GROUP (the
+// twin of tag.c's lga_split_entry; Flash Player 32 oracle n3_layer_alpha:
+// overlapping opaque children of a 50% LAYER clip show only the top child,
+// (128,128,255), where the per-child model gives (127,63,191)). When the
+// group is open, the node re-enters with its concatenated alpha MULTIPLIER
+// stripped (parent_cx's and its own), and the composite applies it once.
+// Only a pure multiplier in (0,1): no alpha offset on either side.
+static Avm2Object* g_avm2_lga_strip;   // the node whose OWN alpha is stripped
+
+// s27 w2b-group-alpha-triggers: the whole concatenated alpha ROW
+// a' = a*m + o (parent_cx then the node's own alpha / cx_aa), not only a
+// multiplier: Flash Player 32 groups an alpha OFFSET too (n3g_layer_aadd).
+static int avm2_lga_split(const Avm2Cx* parent_cx, const Avm2DisplayObjectExt* ext,
+                          Avm2Cx* stripped_parent, float* ga, float* go)
+{
+	float om = (float) ext->alpha_fixed8 / 256.0f;
+	float oa = (float) ext->cx_aa / 255.0f;
+	float m = parent_cx->mult[3] * om;
+	float o = parent_cx->mult[3] * oa + parent_cx->add[3];
+	if (!(m > 0.0f && m <= 1.0f) || (m == 1.0f && o == 0.0f)) return 0;
+	*stripped_parent = *parent_cx;
+	stripped_parent->mult[3] = 1.0f;
+	stripped_parent->add[3] = 0.0f;
+	*ga = m;
+	*go = o;
+	return 1;
+}
+
+// Render `obj` (blend-wrapped) into the open group, stripped when it splits;
+// returns the group alpha row for renderer_set_group_alpha_row (1, 0 = none).
+static void avm2_render_node(Avm2Context* ctx, Avm2Object* obj,
+                             const Mat* parent_world, double parent_alpha,
+                             const Avm2Cx* parent_cx);
+static float avm2_render_layer_group(Avm2Context* ctx, Avm2Object* obj,
+                                     const Avm2DisplayObjectExt* ext,
+                                     const Mat* parent_world, double parent_alpha,
+                                     const Avm2Cx* parent_cx, float* go)
+{
+	Avm2Cx sp;
+	float ga = 1.0f;
+	*go = 0.0f;
+	if (avm2_lga_split(parent_cx, ext, &sp, &ga, go))
+	{
+		Avm2Object* saved = g_avm2_lga_strip;
+		g_avm2_lga_strip = obj;
+		avm2_render_node(ctx, obj, parent_world, 1.0, &sp);
+		g_avm2_lga_strip = saved;
+		return ga;
+	}
+	avm2_render_node(ctx, obj, parent_world, parent_alpha, parent_cx);
+	return 1.0f;
+}
+
+// s29 w2-lowq-tsnap: the AVM2 twin of tag.c lowq_tsnap_delta (Flash LOW
+// per-level translation snap to whole device px, ties to even
+// (lowq_tsnap_round); the children compose under the snapped world).
+// - No snap inside a filtered or bitmap-cached subtree, nor on the cached /
+//   filtered node itself (avm2_render_filtered / the cache own that snap: no
+//   double snap). visual/filters/* x11 and the Flash-golden
+//   visual/cache_as_bitmap/scroll_rect moved away when the cached subtree's
+//   children were snapped.
+// - Text nodes take NO snap, own or inherited: they compose under the
+//   UNSNAPPED parent (avm2/sprite_with_frames, Flash golden: the "Frame N"
+//   labels sit where the unsnapped walk puts them).
+// State is per walk level (saved / restored by avm2_render_node).
+// Kill switch SWF_LOWQ_TSNAP=0.
+#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+static int g_avm2_tsnap_off;          // > 0 inside a cached / filtered subtree
+static double g_avm2_tsnap_acc[2];    // ancestors' snap shift (twips)
+#endif
+static double g_avm2_tsnap_origin[2]; // s30 prototype: parent world translation (twips)
+static void avm2_lowq_tsnap(Avm2Object* obj, const Avm2DisplayObjectExt* ext,
+                            Mat* world)
+{
+#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+	static int on = -1;
+	if (on < 0)
+	{
+		const char* e = getenv("SWF_LOWQ_TSNAP");
+		on = !(e != NULL && e[0] == '0');
+	}
+	if (!on || ext->is_stage) return;
+	if (ext->edittext != NULL || ext->statictext != NULL)
+	{
+		world->tx -= g_avm2_tsnap_acc[0];
+		world->ty -= g_avm2_tsnap_acc[1];
+		return;
+	}
+	if (g_avm2_tsnap_off > 0 || g_avm2_filter_active) return;
+	if (avm2_is_bitmap_cached(obj, ext)) { g_avm2_tsnap_off++; return; }
+	double vs = (context != NULL && context->stage_scale > 0.0f)
+	          ? (double) context->stage_scale : 1.0;
+	double tx = world->tx / 20.0 * vs, ty = world->ty / 20.0 * vs;
+	if (!isfinite(tx) || !isfinite(ty) || fabs(tx) > 1e8 || fabs(ty) > 1e8) return;
+	extern double lowq_tsnap_delta_px(double t, double o, int have_o);   // tag.c
+	double dx = lowq_tsnap_delta_px(tx, g_avm2_tsnap_origin[0] / 20.0 * vs, 1) * 20.0 / vs;
+	double dy = lowq_tsnap_delta_px(ty, g_avm2_tsnap_origin[1] / 20.0 * vs, 1) * 20.0 / vs;
+	world->tx += dx;
+	world->ty += dy;
+	g_avm2_tsnap_acc[0] += dx;
+	g_avm2_tsnap_acc[1] += dy;
+#else
+	(void) obj; (void) ext; (void) world;
+#endif
+}
+
 static void avm2_render_node(Avm2Context* ctx, Avm2Object* obj,
                              const Mat* parent_world, double parent_alpha,
                              const Avm2Cx* parent_cx)
@@ -20700,15 +22001,36 @@ static void avm2_render_node(Avm2Context* ctx, Avm2Object* obj,
 	// render_webgpu_blend_mode_is_layered already refuses to nest layers
 	// (offscreen_depth > 0 -> the inner one falls back to the per-draw
 	// pipeline).
+	// DisplayObject.blendShader (avm2_render_blend_shader). Only where the
+	// backdrop is known: the main pass, or an alpha-mask layer (g_bs_root).
+	// Inside any other offscreen (filters, layered blends, layer groups) and
+	// in a stencil mask capture the node draws as NORMAL, as before (Ruffle
+	// asserts shader blends never reach a mask). A masked or scrollRect'd
+	// shader node also keeps the old NORMAL path: the CPU walks clip neither.
+	if (ext->blend_shader_on && ext->blend_mode_id <= 1
+	    && g_avm2_mask_capture == 0 && ext->filter_count == 0
+	    && (g_bs_root != NULL
+	        || (g_avm2_filter_active == 0 && g_avm2_layer_group_depth == 0
+	            && g_avm2_blend_wrapped == NULL))
+	    && (ext->is_stage || ext->visible)
+	    && ext->mask == NULL && !ext->sr_committed
+	    && !(ext->maskee != NULL && obj != g_avm2_alpha_masker))
+	{
+		if (avm2_render_blend_shader(ctx, obj, ext, parent_world, parent_alpha))
+			return;
+	}
 	if (ext->blend_mode_id > 1 && obj != g_avm2_blend_wrapped
 	    && g_avm2_mask_capture == 0)
 	{
 		uint8_t bm = ext->blend_mode_id;
 		// Alpha (11) / Erase (12) with no Layer above them are IGNORED by
 		// Flash — the draw is dropped entirely (ruffle
-		// render/wgpu/src/surface.rs:239-244). We have no layer groups, so
-		// "no layer above" is unconditionally true, exactly as in tag.c.
-		int blend_skip = (bm == 11 || bm == 12);
+		// render/wgpu/src/surface.rs:239-244, nearest_layer: only
+		// BlendMode::Layer opens a group). Inside a LAYER group they draw
+		// per draw with the dst*=a / dst*=1-a pipelines (s25 layer groups,
+		// the twin of tag.c's g_layer_group_depth).
+		int blend_skip = (bm == 11 || bm == 12)
+			&& g_avm2_layer_group_depth == 0;
 		// Filter and blend both want filter_tex_a, so a filtered node keeps
 		// the legacy per-draw blend pipeline (tag.c's `filter_type == 0`).
 		int blend_layered = !blend_skip && ext->filter_count == 0
@@ -20724,19 +22046,51 @@ static void avm2_render_node(Avm2Context* ctx, Avm2Object* obj,
 			renderer_suspend_pass(context);
 			renderer_capture_backdrop(context, bm);
 			renderer_begin_offscreen_pass(context);
-			avm2_render_node(ctx, obj, parent_world, parent_alpha, parent_cx);
+			// s27 transparency group; w2b: every blend mode's layer is a
+			// group in Flash (n3g_multiply), and the row may carry an offset.
+			float lga_o = 0.0f;
+			if (bm == 2) g_avm2_layer_group_depth++;
+			float lga = avm2_render_layer_group(ctx, obj, ext, parent_world,
+				parent_alpha, parent_cx, &lga_o);
+			if (bm == 2) g_avm2_layer_group_depth--;
 			renderer_end_offscreen_pass(context);
 			renderer_resume_pass(context);
+			renderer_set_group_alpha_row(context, lga, lga_o);
 			// The stencil reference is read from the context inside
 			// composite_blend; the argument is the legacy boolean.
 			renderer_composite_blend(context, bm,
 				renderer_clip_ref(context) > 0 ? 1 : 0);
 		}
+		else if ((bm == 11 || bm == 12 || (bm == 2 && ext->filter_count == 0))
+		         && renderer_begin_child_layer(context))
+		{
+			// s25 w2 exact layer groups (tag.c render_display_list twin): an
+			// ALPHA / ERASE node inside a group, or a LAYER nested in a
+			// filter/blend offscreen, renders into its own child layer and
+			// composites once (alpha/erase.wgsl, or premultiplied over).
+			float lga = 1.0f, lga_o = 0.0f;
+			if (bm == 2)
+			{
+				g_avm2_layer_group_depth++;
+				lga = avm2_render_layer_group(ctx, obj, ext, parent_world,
+					parent_alpha, parent_cx, &lga_o);   // s27 transparency group
+				g_avm2_layer_group_depth--;
+			}
+			else
+				avm2_render_node(ctx, obj, parent_world, parent_alpha, parent_cx);
+			renderer_set_group_alpha_row(context, lga, lga_o);
+			renderer_end_child_layer(context, bm);
+		}
 		else
 		{
+			// Per-draw fallback. A filtered LAYER node's filter offscreen IS
+			// its group, so ALPHA / ERASE descendants are honoured in it.
+			int filtered_layer = bm == 2 && ext->filter_count > 0;
+			if (filtered_layer) g_avm2_layer_group_depth++;
 			renderer_set_blend_mode(context, bm);
 			avm2_render_node(ctx, obj, parent_world, parent_alpha, parent_cx);
 			renderer_set_blend_mode(context, 0);
+			if (filtered_layer) g_avm2_layer_group_depth--;
 		}
 		g_avm2_blend_wrapped = saved_blend;
 		return;
@@ -20784,7 +22138,18 @@ static void avm2_render_node(Avm2Context* ctx, Avm2Object* obj,
 
 	Mat local = ext_matrix(ext);
 	Mat world = mat_mul(parent_world, &local);
-	double alpha = parent_alpha * ((double) ext->alpha_fixed8 / 256.0);
+#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+	// s29 w2-lowq-tsnap: per-level snap state, restored at the end of this node.
+	int tsnap_saved_off = g_avm2_tsnap_off;
+	double tsnap_saved_acc[2] = { g_avm2_tsnap_acc[0], g_avm2_tsnap_acc[1] };
+#endif
+	g_avm2_tsnap_origin[0] = parent_world->tx;   // s30 w1-lowq-residues prototype
+	g_avm2_tsnap_origin[1] = parent_world->ty;
+	avm2_lowq_tsnap(obj, ext, &world);   // s29 w2-lowq-tsnap
+	// s27: a LAYER group's own alpha is applied at its composite instead.
+	int lga_own = (obj == g_avm2_lga_strip);
+	if (lga_own) g_avm2_lga_strip = NULL;
+	double alpha = parent_alpha * (lga_own ? 1.0 : (double) ext->alpha_fixed8 / 256.0);
 	double saved_render_tz = g_avm2_render_tz;
 	double node_tz = saved_render_tz + ext->render_tz;
 	g_avm2_render_tz = node_tz;
@@ -20797,6 +22162,7 @@ static void avm2_render_node(Avm2Context* ctx, Avm2Object* obj,
 	// and every child re-publishes on entry, so a single global is enough.
 	Avm2Cx own_cx, node_cx;
 	avm2_cx_of_ext(&own_cx, ext);
+	if (lga_own) { own_cx.mult[3] = 1.0f; own_cx.add[3] = 0.0f; }   // s27 / w2b row
 	avm2_cx_compose(&node_cx, parent_cx, &own_cx);
 	g_avm2_cur_cx = node_cx;
 
@@ -20965,6 +22331,11 @@ static void avm2_render_node(Avm2Context* ctx, Avm2Object* obj,
 	if (pushed_mask)
 		renderer_restore_clip(context, saved_clip_ref);
 	g_avm2_render_tz = saved_render_tz;
+#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+	g_avm2_tsnap_off = tsnap_saved_off;
+	g_avm2_tsnap_acc[0] = tsnap_saved_acc[0];
+	g_avm2_tsnap_acc[1] = tsnap_saved_acc[1];
+#endif
 }
 
 // Focus highlight, drawn on TOP of the whole stage (Ruffle
@@ -21106,6 +22477,23 @@ void avm2_render_init(Avm2Context* ctx)
 		? (uint32_t) (app->cxform_data_size / (20 * sizeof(float))) : 1;
 
 	renderer_init(app, context);
+	// Static bitmaps for timeline BITMAP FILLS (0x40-0x43, s26
+	// w2-tail-bitmap-draw). AVM2 never runs defineBitmap/finalizeBitmaps, so
+	// the static pools were empty and a bitmap-filled shape sampled nothing.
+	// Upload the root's embedded table in emission order (= the recompiler's
+	// fill style id; a failed decode still takes its slot, uploaded as NULL).
+	if (context->bitmap_count > 0 && context->renderer_ok)
+	{
+		for (uint32_t i = 0; i < avm2_generated_bitmap_count
+		                     && i < (uint32_t) context->bitmap_count; i++)
+		{
+			uint32_t bw = avm2_generated_bitmaps[i].width;
+			uint32_t bh = avm2_generated_bitmaps[i].height;
+			const uint8_t* px = avm2_cpu_raster_embedded_rgba(i, &bw, &bh);
+			renderer_upload_bitmap(context, px, (size_t) bw * bh * 4, bw, bh);
+		}
+		renderer_finalize_bitmaps(context);
+	}
 #ifdef OFFSCREEN_RENDER
 	// Capture triggers are a graphics-native-test concept (CAPTURE_TRIGGERS env);
 	// capture.c isn't linked in the browser build.
@@ -21142,7 +22530,7 @@ void avm2_render_finish(Avm2Context* ctx)
 // returned from main with the Vulkan driver's worker threads still running.
 // _dl_fini then tore the shared libraries down underneath them. Captured core
 // (CI run 30314779577 shard 9, avm2/edittext_align — the intermittent
-// segfault of loader-arc.md §7): the main thread sits in
+// segfault of SWFRecomp-CC-history:SWFRecompDocs/plans/loader-arc.md §7): the main thread sits in
 // __GI_exit -> __run_exit_handlers -> _dl_fini, while a lavapipe worker
 // thread faults at address 0 inside LLVM's MCJIT (LLVMGetPointerToGlobal <-
 // libvulkan_lvp.so) — a shader still being JIT-compiled after the library
@@ -21180,7 +22568,7 @@ int avm2_render_present(Avm2Context* ctx)
 #endif  // render gate
 
 // Stage view transform for the current scaleMode/align (w2-avm2-stage-view).
-// A literal port of Ruffle display_object/stage.rs build_matrices: per-mode
+// A literal port of Ruffle core/src/display_object/stage.rs build_matrices: per-mode
 // scale (NoScale = the HiDPI scale factor), then L>R>centre / T>B>centre
 // translation of the width/height delta, truncated to twips
 // (Twips::from_pixels). The harness's showAll/centred fit (wasm_wrappers/

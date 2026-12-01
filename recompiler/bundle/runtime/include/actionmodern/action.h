@@ -27,7 +27,9 @@ typedef struct Avm1TextFieldBinding {
 
 struct MovieClip {
 	float x, y;
-	float xscale, yscale;
+	// double (s27 n-l2l4-pixel-pass): Flash/Ruffle keep an AS-set _xscale/_yscale
+	// exact (82.99999999 reads back 82.99999999, floor 82); f32 read 83.
+	double xscale, yscale;
 	float rotation;
 	float alpha;
 	float width, height;
@@ -86,7 +88,8 @@ struct MovieClip {
 	// _yscale / _rotation setter writes a different value, the snapshot stops
 	// matching, and the getter self-invalidates back to recomposition.
 	double exact_m_a, exact_m_b, exact_m_c, exact_m_d;
-	float exact_m_xs, exact_m_ys, exact_m_rot, exact_m_skew;
+	double exact_m_xs, exact_m_ys;
+	float exact_m_rot, exact_m_skew;
 	u8 has_exact_matrix;
 	// Drawing API bounds tracking (updated by moveTo/lineTo calls)
 	float draw_xmin, draw_xmax, draw_ymin, draw_ymax;
@@ -99,7 +102,7 @@ struct MovieClip {
 	// NEVER store a DisplayObject* for mask pairing — MovieClip structs are
 	// immortal (tombstoned at depth == INT_MIN, never freed), display-list
 	// entries are relocatable and reclaimable. See
-	// SWFRecompDocs/plans/session13-fanout-reports/wave1-gfx-maskB.md §2/§3.
+	// SWFRecomp-CC-history:SWFRecompDocs/plans/session13-fanout-reports/wave1-gfx-maskB.md §2/§3.
 	void* maskee_mc;
 	// MovieClip.scrollRect (AVM1). Ruffle core/src/avm1/globals/movie_clip.rs
 	// set_scroll_rect: ANY object value sets has_scroll_rect, and the rect is
@@ -158,6 +161,53 @@ struct MovieClip {
 	// dynamic clip (display_obj == NULL) is rendered through tag.c's filtered
 	// Drawing-API subtree path. NULL or count == 0 = no runtime filters.
 	void* as_filters;
+	// s25 w2-dynclip-cxform: per-tick GPU cxform slot tag.c's
+	// apply_dynamic_mc_transforms mints for a DYNAMIC clip (display_obj ==
+	// NULL) whose colour transform (Color / transform.colorTransform cx_*,
+	// composed over its dynamic ancestors, plus any runtime ColorMatrixFilter)
+	// is non-identity. 0 = none (identity). fillDrawingInfos and the attached-
+	// bitmap pass draw through it. Reset every tick like dynamic_xform_slot.
+	u32 dynamic_cxform_slot;
+	float dyn_cx[20];   // that slot's 20 floats (valid while the slot != 0)
+	// Runtime ColorMatrixFilter members of `mc.filters` on a dynamic clip,
+	// composed in tag.c's 20-float cxform layout (column-major 4x4 mult +
+	// add/255), written by the filters setter. bit 0: dyn_cm (every CM member)
+	// is valid; bit 1: dyn_cm_post (only the CMs AFTER the first non-CM
+	// filter, what that filter's own colour goes through) is valid.
+	u8 dyn_cm_flags;
+	float dyn_cm[20];
+	float dyn_cm_post[20];
+	// s26 per-movie display list (phase 1): the private child list of a
+	// loaded movie's CLIP-TARGET holder that has no display_obj (a
+	// createEmptyMovieClip holder). `DisplayObject*` kept as void*; a heap
+	// shell whose sprite_display_list / sprite_max_depth / sprite_dl_capacity
+	// own the loaded movie's top-level placements, so they no longer share
+	// depth keys with the parent's global display_list. Deliberately NOT
+	// display_obj: handing a dynamic holder a display_obj is a measured
+	// corpus regression (child-timeline-advance.md section 2.2). Allocated by
+	// actionChildMovieShell, swapped in around every frame call of the movie.
+	void* loaded_dl_shell;
+	// s27 w1-exec-order: g_tick_count of this clip's last onEnterFrame
+	// dispatch (Flash/Ruffle run exactly one per clip per frame).
+	size_t ef_fired_tick;
+	// FP32 stale-matrix shape hitTest (2026-11-29; supersedes the s28 stale-bounds
+	// model, SWFRecompDocs/upstream-comparison/2026-11-hittest-shapeflag.md §3):
+	// in the frame a clip's (or an ancestor's) matrix changes, `hitTest(x, y,
+	// true)` gates on the CURRENT bounds, then tests the shape under the
+	// PREVIOUS world matrix. Owned by action.c's actionRefreshHitTestSnapshots /
+	// htPrevWorldMatrix. ht_render_*: this clip's raw AS transform fields as of
+	// the last tick boundary (= the last render), valid while ht_render_epoch ==
+	// g_ht_epoch (the clip was on stage and visible then). ht_query_*: for a clip
+	// not drawn at the last render, the world matrix at its first shape query
+	// this tick (pixels, like getConcatMatrixForMC).
+	u32 ht_render_epoch;
+	u32 ht_query_epoch;
+	double ht_r_xscale, ht_r_yscale;
+	double ht_r_exact[6];          // exact_m_a, _b, _c, _d, _xs, _ys
+	float ht_r_x, ht_r_y, ht_r_rotation, ht_r_skew;
+	float ht_r_exact_rot, ht_r_exact_skew;
+	u8 ht_r_as_set_flags, ht_r_has_exact;
+	double ht_query_world[6];
 };
 
 // s21 w2-px-b: 1 while a `transform.matrix =` assignment's exact f32 a/b/c/d
@@ -283,8 +333,30 @@ int actionGetMCVisible(SWFAppContext* app_context, const char* instance_name, Mo
 // Returns the 'enabled' property for the named button MC (1=enabled, 0=disabled; defaults to 1)
 int actionGetMCEnabled(SWFAppContext* app_context, const char* instance_name, MovieClip* parent);
 
-// VAL macro must be defined before other macros that use it
-#define VAL(type, x) *((type*) x)
+// VAL macro must be defined before other macros that use it.
+//
+// VAL(type, ptr) is the runtime's (and the generated code's) type pun: number
+// payloads live in ActionVar.data.numeric_value (a u64) and in the char-typed
+// STACK buffer, and are read/written as float/double/u32/... through VAL.
+// A plain `*((type*) x)` cast is undefined behaviour under C's strict-aliasing
+// rule, and gcc -O2 really does drop such stores (s25 w2-avm1-with-scope
+// miscompile; s26 w1-runtime-robustness §3/§4 probe). The may_alias typedefs
+// below tell gcc/clang that every VAL access may alias any object, which makes
+// all ~950 VAL sites (runtime + generated code) well-defined regardless of the
+// build's -fstrict-aliasing setting. The attribute must sit on a TYPEDEF: gcc
+// ignores it on a cast's pointee type (measured). VAL is only ever used with
+// the single-token types below; a new one needs a VAL_ma_<type> typedef.
+typedef u8     __attribute__((__may_alias__)) VAL_ma_u8;
+typedef u16    __attribute__((__may_alias__)) VAL_ma_u16;
+typedef u32    __attribute__((__may_alias__)) VAL_ma_u32;
+typedef u64    __attribute__((__may_alias__)) VAL_ma_u64;
+typedef s8     __attribute__((__may_alias__)) VAL_ma_s8;
+typedef s16    __attribute__((__may_alias__)) VAL_ma_s16;
+typedef s32    __attribute__((__may_alias__)) VAL_ma_s32;
+typedef s64    __attribute__((__may_alias__)) VAL_ma_s64;
+typedef float  __attribute__((__may_alias__)) VAL_ma_float;
+typedef double __attribute__((__may_alias__)) VAL_ma_double;
+#define VAL(type, x) (*((VAL_ma_##type*) (x)))
 
 // Stack macros - use STACK, SP, OLDSP from swf.h (app_context->stack, etc.)
 #define PUSH(t, v) \
@@ -475,6 +547,7 @@ typedef ActionVar (*Function2Ptr)(SWFAppContext* app_context, ActionVar* args, u
 
 void actionDefineFunction2(SWFAppContext* app_context, const char* name, Function2Ptr func, u32 param_count, u8 register_count, u16 flags);
 int actionWithStart(SWFAppContext* app_context);
+int actionWithStartK(SWFAppContext* app_context, int fn_kind);
 void actionWithEnd(SWFAppContext* app_context);
 
 // Exception handling (try-catch-finally)
@@ -657,6 +730,20 @@ typedef struct {
 	u8 line_joints;            // 0 round, 1 miter, 2 bevel
 	u8 line_caps;              // 0 round, 1 none (butt), 2 square
 	float line_miter;          // miter limit; <1 degrades to bevel (lyon rule)
+	// s28 n-drawapi-stroke-snap: the stroke soup BEFORE the translucent
+	// union, with each vertex's centre (a stroke_poly vertex, twips) and that
+	// vertex's axis flags (stroke_snap.h), so the renderer can apply Flash's
+	// device-space stroke rule. gen changes on every rebuild (cache key).
+	float* stroke_soup;
+	float* stroke_soup_cen;
+	u8* stroke_soup_sf;
+	u32 stroke_soup_n;
+	unsigned long long stroke_soup_gen;
+	u8 line_flags;             // STROKE_FLAG_* (pixelHinting, noHScale, noVScale)
+	// s29 w3-interim3-residuals: build closed seams as the old JOIN, not two
+	// caps: the device width is too wide for any seam-splitting snap
+	// (action.c drawing_seam_join_wanted). 0 (memset) = seam caps.
+	u8 stroke_seam_join;
 } DrawPath;
 
 typedef struct {
@@ -686,6 +773,7 @@ typedef struct {
 	u8 line_joints;
 	u8 line_caps;
 	float line_miter;
+	u8 line_flags;             // STROKE_FLAG_* of the current line style
 	// Line gradient state (set by lineGradientStyle)
 	int has_line_gradient;
 	u8 line_gradient_type;
@@ -737,7 +825,28 @@ typedef struct {
 	const float* line_gradient_matrix;
 	u32 transform_id;         // MC's transform slot
 	u32 cxform_id;            // MC's cxform slot
+	// GPU copies of gradient_matrix / line_gradient_matrix with a-d stored as
+	// Fixed16 (Ruffle keeps the Drawing-API fill as an swf::Matrix); the
+	// *_matrix pointers above point here when a gradient is present.
+	float gradient_matrix_fx[16];
+	float line_gradient_matrix_fx[16];
+	// s28 n-drawapi-stroke-snap: the stroke soup + what the renderer needs to
+	// apply Flash's device-space stroke rule (stroke_snap.h StrokeSnapSrc).
+	// line_soup NULL = draw line_verts as built.
+	const float* line_soup;
+	const float* line_soup_cen;
+	const u8* line_soup_sf;
+	u32 line_soup_n;
+	unsigned long long line_soup_gen;
+	float line_decl_twips;     // declared width, AVM1 rule (whole px, truncated)
+	float line_emitted_twips;  // full width the soup was built at
+	u32 line_snap_flags;
+	int line_translucent;      // the soup needs the union post-pass
 } DrawingRenderInfo;
+
+// Non-zero union of a stroke triangle soup (translucent drawing-API strokes);
+// the renderer's StrokeSnapSrc.post for AVM1 (s28 n-drawapi-stroke-snap).
+void actionDrawingUnionTris(float** verts, unsigned* count);
 
 typedef void (*DrawingRenderCallback)(const DrawingRenderInfo* info, void* user_data);
 int actionIterateDrawings(DrawingRenderCallback cb, void* user_data);
@@ -812,10 +921,18 @@ typedef struct AttachedBitmapInfo {
 	// _xscale = -100 and friends have no effect at all on the render.
 	u32 xform_slot;
 	float alpha;              // 0..100, for the cxform slot
+	// s25 w2-dynclip-cxform: the MC's per-tick dynamic cxform slot (0 =
+	// identity) and its 20 floats (NULL when the slot is 0), so the bitmap
+	// pass can fold its own _alpha on top without double-applying.
+	u32 cxform_slot;
+	const float* cxform;
 } AttachedBitmapInfo;
 
 typedef void (*AttachedBitmapCallback)(const AttachedBitmapInfo* info, void* user_data);
 int actionIterateAttachedBitmaps(AttachedBitmapCallback cb, void* user_data);
+// The attachBitmap bitmaps of one AVM1 dynamic filter root's subtree (drawn
+// into its filter layer; the global pass then skips them).
+int actionIterateDynamicSubtreeBitmaps(void* root_mc, AttachedBitmapCallback cb, void* user_data);
 
 // Video frame access for headless rendering (decoded FLV frames).
 // Returns 1 if a decoded frame is available. Caller must free *out_argb.
@@ -867,6 +984,9 @@ typedef struct TextFieldRenderInfo {
 // For each text field, calls callback with the render info and user data.
 typedef void (*TextFieldRenderCallback)(const TextFieldRenderInfo* info, void* user_data);
 int actionIterateTextFields(TextFieldRenderCallback cb, void* user_data);
+// s26 w2-text-cx-jpeg3: the app context whose baked cxform table the AVM1/
+// timeline text iterators read for the EditText colour transform (swfStart).
+void actionTextFieldCxSetApp(SWFAppContext* app_context);
 
 // EditText z-order window (s17 w2-gfx-edittext-bg). Ruffle paints a field's
 // background/border/glyphs from render_self, i.e. at the field's own display
@@ -876,7 +996,12 @@ int actionIterateTextFields(TextFieldRenderCallback cb, void* user_data);
 #define TF_WINDOW_ALL      0   // no filtering (default)
 #define TF_WINDOW_AT_DEPTH 1   // only root-timeline fields at exactly this depth
 #define TF_WINDOW_REST     2   // everything the root walk could not place
+#define TF_WINDOW_ANCHOR   3   // only fields anchored to one attached-pass clip
 void actionSetTextFieldDepthWindow(int mode, int swf_depth, int swf_max_depth);
+// s27 w2-holder-drawing-full: attached-pass text anchors (action.c).
+void actionTextFieldAnchorsBuild(void** units, int n);
+int actionTextFieldAnchorHas(void* unit);
+void actionSetTextFieldAnchorWindow(void* unit);
 void actionBeginTextFieldDepthPass(int swf_max_depth);
 int actionHasTextFieldAtDepth(int swf_depth);
 
@@ -892,6 +1017,7 @@ typedef struct TextFieldGlyphRun {
     u8 align;        // 0=left, 1=right, 2=center, 3=justify
     u8 bullet;       // non-zero when the run is inside <li>
     u16 font_id;     // s24 w2-text-pitch: per-run EMBEDDED face (<b>/<i>/<font face>), 0 = info->font_id
+    u8 kerning;      // s25 w2-acid-text-kerning: TextFormat.kerning; applies the font's kern pairs
 } TextFieldGlyphRun;
 
 // Text field glyph rendering info (used by tag.c for headless glyph rendering)
@@ -942,6 +1068,32 @@ typedef struct TextFieldGlyphInfo {
     // Ruffle rounds each device-font glyph advance to a whole pixel
     // (font_like.rs FontLike::evaluate, FontType::Device). 0 otherwise.
     int device_font;
+    // s27 w1-text-wordwrap (landed s27 w2-avm1-text-layout): 1 when the field has wordWrap set (the
+    // AS `wordWrap` property, or DefineEditText WordWrap for orphan fields).
+    // The painter then soft-wraps each hard line (tag.c tf_soft_wrap_breaks,
+    // Ruffle html/layout.rs lay_out_span + line_wrapping.rs wrap_line).
+    int word_wrap;
+    // s27 w2-avm1-text-layout: the field's WORLD matrix, when its linear part
+    // is not the identity (scale / rotation / shear on the field or on any
+    // ancestor). has_matrix == 0 keeps the historical translation-only
+    // contract (x/y = world translation in pixels, glyphs drawn in stage
+    // twips). has_matrix != 0: x/y are FIELD-LOCAL pixels (the createTextField
+    // visual offset, 0 for timeline fields), m_tx/m_ty are the world
+    // translation in TWIPS, and the painter composes every glyph, the mask,
+    // the selection and the caret through this matrix (Ruffle edit_text.rs
+    // render_self: world * layout_to_local * lbox origin * glyph, each
+    // Matrix*Matrix rounding its translation to whole twips).
+    // device_xform: Ruffle's device-font rules apply (embedFonts false):
+    // layout_to_local gains scale(d/a, 1) (device_font_scale_x); the
+    // producers cull a rotated/sheared/reflected device field outright.
+    int has_matrix;
+    int device_xform;
+    float m_a, m_b, m_c, m_d;
+    float m_tx, m_ty;
+    // s29 w2-pixel-gaps-land (tag.c tf_glyph_quarter_snap LOW arm): 1 when the field's CSMTextSettings
+    // say antiAliasType "advanced" (FlashType). Flash anti-aliases those even
+    // at quality LOW; plain ("normal") fields are aliased and pen-snapped there.
+    int csm_advanced;
 } TextFieldGlyphInfo;
 
 typedef void (*TextFieldGlyphCallback)(const TextFieldGlyphInfo* info, void* user_data);

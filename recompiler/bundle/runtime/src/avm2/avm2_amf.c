@@ -7,7 +7,8 @@
 // timestamp off the wire.)
 //
 // The wire format is a byte-exact port of the flash-lso crate
-// (amf3/write.rs + length.rs + element_cache.rs, amf0/write.rs, read.rs)
+// (ruffle-rs/rust-flash-lso @11a0836, the rev Ruffle's core/Cargo.toml pins; MIT;
+// flash-lso/src/amf3/write.rs + length.rs + element_cache.rs, amf0/write.rs, read.rs)
 // as DRIVEN BY Ruffle's bridge (core/src/avm2/amf.rs), quirks included:
 //
 // - EXCEPTION (deliberate divergence from flash-lso/Ruffle, see
@@ -846,7 +847,7 @@ static void w3_value(Amf3Wr* w, Avm2Value v)
 // AMF0 writer — Flash Player's behaviour, not flash-lso's
 // ---------------------------------------------------------------------------
 //
-// Ported from the AVM1 implementation (avm1_amf.c, net-socket-arc.md §7.2,
+// Ported from the AVM1 implementation (avm1_amf.c, SWFRecomp-CC-history:SWFRecompDocs/plans/net-socket-arc.md §7.2,
 // pinned against Flash-recorded bytes). It differs from flash-lso/Ruffle in
 // four ways, each of which some `known_failure` test in the corpus grades:
 //
@@ -2295,6 +2296,9 @@ static Avm2Value so_get_local(Avm2Activation* act)
 	    && act->args[1].kind != AVM2_VALUE_UNDEFINED)
 		local_path = avm2_coerce_to_string(ctx, act->args[1]);
 	int secure = act->argc > 2 && avm2_coerce_to_boolean(act->args[2]);
+	// allowNetworking none (Ruffle 50f28249e shared_object.rs get_local):
+	// after the arguments are read, before the key is built.
+	avm2_networking_gate(ctx, AVM2_NET_NONE, "SharedObject.getLocal", 0);
 	char key[1024];
 	if (!so_full_key(avm2_string_cstr(ctx, name),
 	                 local_path != NULL ? avm2_string_cstr(ctx, local_path) : NULL,

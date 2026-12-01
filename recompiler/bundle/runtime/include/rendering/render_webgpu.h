@@ -230,7 +230,7 @@ typedef struct WebGPURenderContext
 	// texels the innermost mask raised and puts them back to N-1 (so a mask
 	// leaves NO residue behind for the next one, which the old Replace model
 	// relied on a fresh reference to survive). Ports ruffle
-	// render/wgpu/src/pipelines.rs:376-414 + surface/commands.rs:399-433.
+	// render/wgpu/src/pipelines.rs:376-414 + render/wgpu/src/surface/commands.rs:399-433.
 	// Pops must be LIFO — every caller restores monotonically downward.
 	u32 mask_ref;             // nesting level of the ACTIVE clip (0 = none)
 	u32 mask_capture_depth;   // >0 while writing mask geometry (nested sprite masks)
@@ -390,6 +390,19 @@ typedef struct WebGPURenderContext
 		WGPUBuffer stage_buf;          // padded stage_to_ndc
 		WGPUBindGroup vertex_uniform_bg; // vertex_uniform_bg twin over stage_buf
 	} pad_sets[8];
+	// s25 layer groups: per-draw ALPHA (11) / ERASE (12) inside a LAYER group
+	WGPURenderPipeline blend_alpha_pipeline;
+	WGPURenderPipeline blend_erase_pipeline;
+	// s25 w2 exact layer groups: a LIFO stack of child layers nested in the
+	// open offscreen (render_webgpu_begin/end_child_layer) and their
+	// composites (0 = ALPHA, 1 = ERASE, 2 = LAYER premultiplied over).
+	struct WebGPUChildLayerSet
+	{
+		WGPUTexture tex, msaa, ds;
+		WGPUTextureView view, msaa_view, ds_view;
+	} child_layers[4];
+	WGPURenderPipeline child_layer_pipeline[3];
+	int child_layer_open;              // levels currently open
 } WebGPURenderContext;
 
 // SWF fill-style byte for a bitmap fill, and the ONLY place a caller should
@@ -431,8 +444,20 @@ void render_webgpu_upload_extra_transform(WebGPURenderContext* context, float* t
 void render_webgpu_upload_cxform_id(WebGPURenderContext* context, u32 cxform_id);
 void render_webgpu_upload_cxform(WebGPURenderContext* context, float* cxform);
 void render_webgpu_draw_shape(WebGPURenderContext* context, size_t offset, size_t num_verts, u32 transform_id, u32 cxform_id);
+void render_webgpu_draw_morph(WebGPURenderContext* context, size_t start_offset, size_t num_verts, const u32* start_verts, const float* end_xy, float t, u32 color_start, u32 color_count, const float* interp_colors, u32 transform_id, u32 cxform_id);
 void render_webgpu_draw_rect(WebGPURenderContext* context, float x, float y, float w, float h, float r, float g, float b, float a, u32 transform_id, u32 cxform_id);
+// style_flags OR into the vertices' style word: 0x1000u = no LOWQ vertex
+// y rule; 0x8000u = Flash LOW outward rect fill (render_webgpu.c LOWQ notes).
+void render_webgpu_draw_rect_ex(WebGPURenderContext* context, float x, float y, float w, float h, float r, float g, float b, float a, u32 transform_id, u32 cxform_id, u32 style_flags);
 void render_webgpu_draw_tris(WebGPURenderContext* context, const float* xy_pairs, u32 vertex_count, float r, float g, float b, float a, u32 transform_id, u32 cxform_id);
+// s30 w2-lowq-land: glyph / text soups (LOW: exempt from the vertex tie bias).
+void render_webgpu_draw_text_tris(WebGPURenderContext* context, const float* xy_pairs, u32 vertex_count, float r, float g, float b, float a, u32 transform_id, u32 cxform_id);
+// s29 w2-text-coverage-land: one draw of pixel-aligned coverage runs with
+// per-run colour slots (tag.c tf_cpu_cov_fill); 0 = pools full, nothing drawn.
+int render_webgpu_draw_cov_runs(WebGPURenderContext* context, const float* xywh, const u16* pal_idx, u32 n_runs, const float* pal_rgba, u32 n_pal, u32 transform_id, u32 cxform_id);
+void render_webgpu_dyn_room(WebGPURenderContext* context, u32* verts_left, u32* colors_left);
+struct StrokeSnapSrc;
+const float* render_webgpu_stroke_snap(WebGPURenderContext* context, const struct StrokeSnapSrc* src, u32 transform_id, u32* out_n);
 void render_webgpu_draw_gradient_tris(WebGPURenderContext* context, const float* xy_pairs, u32 vertex_count, u8 gradient_type, u8 spread_mode, u8 interpolation, float focal_ratio, const u8* gradient_ramp, const float* gradient_matrix, u32 transform_id, u32 cxform_id);
 void render_webgpu_draw_bitmap_quad(WebGPURenderContext* context, const uint32_t* argb_pixels, u32 bmp_width, u32 bmp_height, float x_twips, float y_twips, u32 transform_id, u32 cxform_id);
 // Raise the dynamic-source limit to fit (src_w x src_h); 0 when the device
@@ -468,6 +493,7 @@ void render_webgpu_run_blur(WebGPURenderContext* context, float blur_x, float bl
 // from the source layer (whose content ends on-stage) rather than from the
 // blurred layer (whose tail past the stage edge was never stored).
 void render_webgpu_set_blur_shift(WebGPURenderContext* context, int sx, int sy);
+void render_webgpu_set_blur_exact(WebGPURenderContext* context, int on);
 // Request a padded layer for the NEXT (outermost) filter capture. growth_px is
 // the filter list's reach past the object bounds in device px; the pad P is
 // derived from it (bucketed, capped; render_webgpu.c). <= 0: no pad.
@@ -520,6 +546,16 @@ void render_webgpu_run_displacement(WebGPURenderContext* context,
 	float scale_x, float scale_y, float viewscale,
 	int comp_x, int comp_y, int mode,
 	float cr, float cg, float cb, float ca);
+
+// One ColorMatrixFilter pass over the offscreen layer, in place in
+// filter_tex_a (ruffle render/wgpu/shaders/filter/color_matrix.wgsl: unpremultiply, 4x5, clamp,
+// premultiply). m20 is the AS3 ColorMatrixFilter.matrix, row-major 4x5,
+// bias column in 0..255 units.
+void render_webgpu_run_color_matrix(WebGPURenderContext* context, const float* m20);
+void render_webgpu_set_cm_keep_empty(WebGPURenderContext* context, int on);
+// s27 w2b-avm1-applyfilter-flash: one-shot bias rect (device px, inclusive)
+// for the NEXT run_color_matrix; see render_webgpu.c.
+void render_webgpu_set_cm_bias_rect(WebGPURenderContext* context, int x0, int y0, int x1, int y1);
 // Blend-mode layer compositing: 1 when this mode must be rendered to its own
 // layer and composited once, 0 when the caller should keep the legacy per-draw
 // pipeline (nested layers, or a backdrop we cannot sample).
@@ -528,6 +564,28 @@ int  render_webgpu_blend_mode_is_layered(WebGPURenderContext* context, u8 blend_
 void render_webgpu_capture_backdrop(WebGPURenderContext* context, u8 blend_mode);
 // Composite the layer in filter_tex_a into the resumed main pass.
 void render_webgpu_composite_blend(WebGPURenderContext* context, u8 blend_mode, u32 stencil_ref);
+// s25 w2: open a child layer nested in the current offscreen (returns 0 and
+// changes nothing when it cannot: the open offscreen is neither the outermost
+// one nor our innermost child layer, a padded filter capture, or the stack is
+// full); end_child_layer composites the innermost one into its parent
+// offscreen as ALPHA (11), ERASE (12) or premultiplied over (anything else).
+int  render_webgpu_begin_child_layer(WebGPURenderContext* context);
+void render_webgpu_end_child_layer(WebGPURenderContext* context, u8 blend_mode);
+// s27 w2-layer-alpha-group: a LAYER (2) group's alpha multiplier, applied ONCE
+// to the group texture by the NEXT render_webgpu_composite_blend(.., 2, ..) or
+// render_webgpu_end_child_layer(.., 2) (Flash's transparency group). The value
+// is consumed (reset to 1) by that call, whatever its mode.
+void render_webgpu_set_group_alpha(WebGPURenderContext* context, float group_alpha);
+// s27 w2b-group-alpha-triggers: the general group ALPHA ROW a' = a*m + o
+// (o in 0..1 units, m in (0,1]; o == 0 is exactly set_group_alpha(m)). Also
+// consumed by every blend composite (trivial and complex modes, not only
+// LAYER) and by render_webgpu_composite_filtered_group.
+void render_webgpu_set_group_alpha_row(WebGPURenderContext* context, float m, float o);
+// The filter layer blitted (premultiplied over) with the pending group alpha
+// row applied once (a filtered clip is a transparency group in Flash).
+void render_webgpu_composite_filtered_group(WebGPURenderContext* context);
+int  render_webgpu_begin_nested_filter(WebGPURenderContext* context);   // s26 N1
+void render_webgpu_end_nested_filter(WebGPURenderContext* context);
 void render_webgpu_free(SWFAppContext* app_context, WebGPURenderContext* context);
 
 #ifdef OFFSCREEN_RENDER

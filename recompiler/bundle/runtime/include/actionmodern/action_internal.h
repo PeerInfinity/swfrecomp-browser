@@ -4,7 +4,7 @@
 // ($PROJECT/src/actionmodern/*.c). Not a public API.
 //
 // Added as part of the action.c carve-out effort (see
-// SWFRecompDocs/plans/split-action-c-math-first.md). Grows with each new
+// SWFRecomp-CC-history:SWFRecompDocs/plans/split-action-c-math-first.md). Grows with each new
 // subsystem that moves out of action.c.
 
 #include <actionmodern/action.h>     // MovieClip, Function2Ptr, g_swf_version, VAL

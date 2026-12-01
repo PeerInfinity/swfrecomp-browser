@@ -97,7 +97,7 @@ typedef struct ASObject
 	u8 native_type;
 
 	// --- Memory-reclamation instrumentation (Stage 0 of
-	// SWFRecompDocs/plans/memory-reclamation-plan.md). Also the sweep
+	// SWFRecomp-CC-history:SWFRecompDocs/plans/memory-reclamation-plan.md). Also the sweep
 	// infrastructure for the (measurement-gated) Stage 3 collector. ---
 	u8 mt_kind;             // MT_KIND_* allocation-site tag (leak attribution)
 	u8 mt_mark;             // scratch mark bit (report classifier / future sweep)

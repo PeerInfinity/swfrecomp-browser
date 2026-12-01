@@ -112,17 +112,21 @@ A **page-only release** keeps the built files byte for byte (sha256-checked agai
 previous release) and keeps `source.commit`. `source.buildInputsUnchanged` records the
 measured `git diff --name-only` of the build inputs between the two commits. It may name
 only files that are not build inputs, each listed literally with the reason.
-[Archipelago-CC](https://github.com/PeerInfinity/Archipelago-CC) pins `source.commit`
-against the recompiler of the Seedling wasm build it ships, so a release that needs new
-binaries is a rebuild, and a rebuild moves that pin.
+A release that needs new binaries is a rebuild, which moves `source.commit`. Until
+release 4, [Archipelago-CC](https://github.com/PeerInfinity/Archipelago-CC) required
+`source.commit` to equal the recompiler of the Seedling wasm build it ships. Since
+2026-11-30 it no longer does: this repository releases on its own schedule, and each
+release still records its own full SWFRecomp-CC commit.
 
 Both kinds are written by SWFRecomp-CC's `tools/browser-release/make_release.py`, which
 refuses a page-only release whose built files or build inputs moved. The recipe for the
 built files is in `release.json` (`source.recipe`). In short:
 1. Export the commit's `SWFRecomp`, `SWFModernRuntime` and `docs/recompiler` trees.
 2. Run `SWFRecomp/scripts/deploy_wasm_demo.sh --build` with emsdk 5.0.0. From release 4 on, with
-   `EMCC_CFLAGS='-ffile-prefix-map=$HOME=~'`, so the `__FILE__` strings in the `.wasm` files hold no
-   absolute build path.
+   `EMCC_CFLAGS="-ffile-prefix-map=$HOME=~"`, so the `__FILE__` strings in the `.wasm` files hold no
+   absolute build path. The shell must expand `$HOME`, so use double quotes: with single quotes
+   emcc receives a literal `$HOME`, matches nothing, and the host `.wasm` files keep the build path.
+   `release.json` records the flag unexpanded.
 3. Pass the result as `--rebuild --built-dir`.
 
 ## History
@@ -140,14 +144,16 @@ deliberately and never as part of a routine release.
 [`7819368b1`](https://github.com/PeerInfinity/SWFRecomp-CC/commit/7819368b16aacddc4895aa8dcfa2018439f309ef):
 SWFRecomp and SWFModernRuntime (Copyright (c) 2024 LittleCube) and the SWFRecomp-CC fork's
 additions (Copyright (c) 2025-2026 PeerInfinity). `LICENSE` is byte-identical at the build
-commit `746c39489`. Its `THIRD_PARTY_NOTICES.md` at that commit, the source of the table below,
-missed one piece: code **ported from Ruffle** and two ruffle-rs crates (h263-rs, rust-flash-lso),
-which the build commit already contains. SWFRecomp-CC credited it later, on `master`, in
-[`THIRD_PARTY_NOTICES.md`](https://github.com/PeerInfinity/SWFRecomp-CC/blob/master/THIRD_PARTY_NOTICES.md)
-and a per-function attribution table,
-[`SWFModernRuntime/third_party/ruffle/README.md`](https://github.com/PeerInfinity/SWFRecomp-CC/blob/master/SWFModernRuntime/third_party/ruffle/README.md);
-its three rows are added below. The JPEG-XR decoder's jxrlib is behind `SWF_HAVE_LIBJXR`, which
-no shipped build defines.
+commit `a82ae9151`. The table below follows that commit's
+[`THIRD_PARTY_NOTICES.md`](https://github.com/PeerInfinity/SWFRecomp-CC/blob/a82ae91518487662b27253beb1a2ab0b47995f38/THIRD_PARTY_NOTICES.md),
+which credits the code **ported from Ruffle** and two ruffle-rs crates (h263-rs, rust-flash-lso)
+with a per-function attribution table,
+[`SWFModernRuntime/third_party/ruffle/README.md`](https://github.com/PeerInfinity/SWFRecomp-CC/blob/a82ae91518487662b27253beb1a2ab0b47995f38/SWFModernRuntime/third_party/ruffle/README.md).
+Release 5 adds three rows for pieces that earlier releases already shipped but did not
+credit: the W3C feTurbulence reference code and lyon_geom (both named in that attribution
+table) and Emscripten's Dawn WebGPU bindings (emdawnwebgpu, linked by `--use-port=emdawnwebgpu`).
+No third-party piece was added or removed between release 4 (`746c39489`) and release 5. The
+JPEG-XR decoder's jxrlib is behind `SWF_HAVE_LIBJXR`, which no shipped build defines.
 
 Third-party pieces compiled into the `.wasm` files or shipped as source in
 `recompiler/bundle/` and `recompiler/host/`, each with its licence text in `licenses/`:
@@ -164,6 +170,7 @@ Third-party pieces compiled into the `.wasm` files or shipped as source in
 | o1heap | hosts, `bundle/` | MIT |
 | QuickJS libregexp/libunicode | AVM2 host, `bundle/` | MIT |
 | LZMA SDK 18.05 (subset) | AVM2 host, `bundle/` | public domain |
+| emdawnwebgpu (Emscripten's Dawn WebGPU bindings, from the emsdk 5.0.0 port, Dawn `v20251002`) | hosts (`--use-port=emdawnwebgpu`; `bundle/build.sh` links it too) | BSD-3-Clause (The Dawn & Tint Authors) |
 | Emscripten runtime and system libraries (musl, libc++, compiler-rt, dlmalloc) | `SWFRecomp.{js,wasm}`, hosts | MIT / University of Illinois NCSA (Emscripten); the system libraries under their own MIT / Apache-2.0-with-LLVM-exception terms |
 | coi-serviceworker 0.1.7 | `recompiler/coi-serviceworker.js` (plus a `Document-Isolation-Policy` line) | MIT |
 | `@wasmer/sdk` 0.8.0-beta.1 | `recompiler/vendor/wasmer-sdk/` | MIT (Wasmer, Inc.) |
@@ -171,6 +178,8 @@ Third-party pieces compiled into the `.wasm` files or shipped as source in
 | Ruffle (ported functions, tables and shaders; each names its Ruffle source file in a comment) | `SWFRecomp.wasm`, hosts, `bundle/` | MIT (Ruffle is MIT OR Apache-2.0, used under MIT) |
 | h263-rs (Spark deblock filter, BT.601 conversion, picture header layout, in `video_codec.c`) | hosts, `bundle/` | MIT (MIT OR Apache-2.0, used under MIT) |
 | rust-flash-lso (the AMF0/AMF3 wire format in `avm2_amf.c`) | AVM2 host, `bundle/` | MIT |
+| W3C SVG 1.1 feTurbulence reference code, via Ruffle (the Perlin noise in `action.c`) | hosts, `bundle/` | W3C Software and Document License (2015) |
+| lyon_geom 1.0.6 (the quadratic Bézier flattening in `include/curve_flatten.h`) | hosts, `bundle/` | MIT (MIT OR Apache-2.0, used under MIT) |
 
 Fetched at run time, not redistributed here: the wasmer registry package `clang/clang`
 (LLVM/clang and lld, Apache-2.0 WITH LLVM-exception, plus a WASIX libc sysroot; the registry

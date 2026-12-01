@@ -45,7 +45,7 @@
  * MEASURED 2026-07-21 (real-GPU Windows Chrome): rwk 512 MiB before Start ->
  * 2117 MiB the first frame after, resident RSS ~2121 MiB (not just reserved).
  * This is why the browser arena must be sized to real demand, not to
- * comfortable headroom. See SWFRecompDocs/plans/avm2-browser-footprint.md.
+ * comfortable headroom. See SWFRecomp-CC-history:SWFRecompDocs/plans/avm2-browser-footprint.md.
  * ****************************************************************************
  */
 
@@ -62,7 +62,7 @@
 // no title's post-intrinsic demand approaches 512 MB. 512 gives ~2x margin
 // under o1heap's 7/8 eager-sweep valve (448 MB) and the watermark self-clamps
 // to ~(512-live)/4, keeping the GC sawtooth well below the valve.
-//   FINAL GATE (per SWFRecompDocs/plans/avm2-browser-footprint.md §6.3): a
+//   FINAL GATE (per SWFRecomp-CC-history:SWFRecompDocs/plans/avm2-browser-footprint.md §6.3): a
 //   browser soak (zero OOM, HEAPU8 flat at 512+base) and a real-GPU rig FPS
 //   check (all-frames mean + >250ms stall count, NOT p50; every title >=30fps)
 //   on the Windows Playwright rig. If GC cadence bites, raise via SWF_HEAP_MB

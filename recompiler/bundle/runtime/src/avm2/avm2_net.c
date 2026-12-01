@@ -5,7 +5,7 @@
 // lives in avm2_globals.c::register_net and avm2_display.c; this file owns the
 // classes that model a *connection*.
 //
-// Tranche 1 of the net/socket arc (SWFRecompDocs/plans/net-socket-arc.md)
+// Tranche 1 of the net/socket arc (SWFRecomp-CC-history:SWFRecompDocs/plans/net-socket-arc.md)
 // deliberately implements the surface with NO transport behind it, because
 // that is what the corpus grades:
 //
@@ -270,6 +270,8 @@ static Avm2Value socket_connect(Avm2Activation* act)
 		avm2_throw_error(ctx, ctx->builtins.range_error_class,
 		                 "Error #2003: Invalid socket port number specified.");
 	}
+	// allowNetworking none (Ruffle socket.rs connect): after the port check.
+	avm2_networking_gate(ctx, AVM2_NET_NONE, "Socket.connect", 0);
 
 	socket_root(e->self);
 
@@ -445,7 +447,7 @@ static void register_socket(Avm2Context* ctx)
 // flash.net.XMLSocket
 // ---------------------------------------------------------------------------
 //
-// In Ruffle this is playerglobal AS3 (XMLSocket.as) wrapping a private
+// In Ruffle this is playerglobal AS3 (core/src/avm2/globals/flash/net/XMLSocket.as) wrapping a private
 // flash.net.Socket; here it is the same wrapper written in C. Everything
 // script-visible delegates to the inner Socket — including its errors, which
 // is why close()/send() on an unconnected XMLSocket surface as IOError #2002
@@ -1431,7 +1433,7 @@ void avm2_net_flush_connections(Avm2Context* ctx)
 // ---------------------------------------------------------------------------
 //
 // Ruffle's model (core/src/local_connection.rs +
-// avm2/object/local_connection_object.rs), which is a per-PLAYER channel map,
+// core/src/avm2/object/local_connection_object.rs), which is a per-PLAYER channel map,
 // not any kind of IPC: every endpoint the corpus exercises lives in the same
 // player (the main movie plus the child SWFs the Loader arc executes), so a
 // send is a queued in-process message.
@@ -1630,6 +1632,9 @@ static Avm2Value lc_connect(Avm2Activation* act)
 	Avm2LocalConnectionExt* e = lc_ext(act);
 	const Avm2String* name = lc_arg_string(act, 0, "connectionName");
 	if (name->len == 0) lc_throw_2085(ctx, "connectionName");
+	// allowNetworking none (Ruffle local_connection.rs connect): after the
+	// name's null/empty checks, before the ':' check.
+	avm2_networking_gate(ctx, AVM2_NET_NONE, "LocalConnection.connect", 0);
 	if (memchr(name->utf8, ':', name->len) != NULL) lc_throw_2004(ctx, 0);
 	if (e == NULL || self == NULL) return avm2_undefined();
 
@@ -1687,6 +1692,8 @@ static Avm2Value lc_send(Avm2Activation* act)
 {
 	Avm2Context* ctx = act->ctx;
 	Avm2Object* self = net2_this(act);
+	// allowNetworking none (Ruffle local_connection.rs send): first of all.
+	avm2_networking_gate(ctx, AVM2_NET_NONE, "LocalConnection.send", 0);
 	const Avm2String* cname = lc_arg_string(act, 0, "connectionName");
 	const Avm2String* method = lc_arg_string(act, 1, "methodName");
 	if (cname->len == 0) lc_throw_2085(ctx, "connectionName");
@@ -1904,7 +1911,7 @@ static void register_local_connection(Avm2Context* ctx)
 // ---------------------------------------------------------------------------
 //
 // No media pipeline (no demuxer, no A/V decoder): the corpus tests that need
-// one are dispositioned out of this arc (net-socket-arc.md bucket M). What IS
+// one are dispositioned out of this arc (SWFRecomp-CC-history:SWFRecompDocs/plans/net-socket-arc.md bucket M). What IS
 // graded is the `client` property, whose setter rejects every non-object with
 // TypeError #2004 — including null and undefined, which is why it cannot be a
 // plain slot — plus the SCRIPT-DATA half of playback, below.
@@ -3385,7 +3392,8 @@ static Avm2Value fileref_save(Avm2Activation* act)
 
 // --- FileReferenceList -----------------------------------------------------
 //
-// Ruffle implements this in AS as an EventDispatcher wrapping one private
+// Ruffle implements this in AS (core/src/avm2/globals/flash/net/FileReferenceList.as)
+// as an EventDispatcher wrapping one private
 // FileReference whose select/cancel it re-broadcasts; the list therefore uses
 // the SINGLE-file dialog, so `fileList` holds exactly one entry named
 // test.txt (the three-file mock belongs to AVM1's FileReferenceList, which

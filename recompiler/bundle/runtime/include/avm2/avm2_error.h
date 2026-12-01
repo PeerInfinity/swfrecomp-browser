@@ -118,6 +118,13 @@ void avm2_stack_check(Avm2Context* ctx);
 // Debug call stack (avm2_class.c pushes/pops around every invocation).
 void avm2_callstack_push(Avm2Context* ctx, const Avm2MethodRef* m, Avm2Class* bound_class);
 void avm2_callstack_pop(Avm2Context* ctx);
+// DebugFile / DebugLine (debug SWFs): record the current method's source
+// position in its call frame; "[file:line]" then follows the frame's name in
+// stack traces, as in the FP debug player. Ignored unless the top frame IS the
+// emitted method `method_index` of act->file (a body run without its own
+// frame must never relabel its caller).
+void avm2_debug_file(Avm2Activation* act, uint32_t method_index, uint32_t str_idx);
+void avm2_debug_line(Avm2Activation* act, uint32_t method_index, uint32_t line);
 // FP's playerglobal is AS3 code that raises through Error.throwError, so an
 // "Error$/throwError()" frame sits atop the trace; its C++-implemented core
 // does NOT. Call this immediately before avm2_throw_error at the sites whose
@@ -164,12 +171,33 @@ Avm2Value avm2_error_new(Avm2Context* ctx, Avm2Class* error_class, const char* m
 _Noreturn void avm2_throw_error(Avm2Context* ctx, Avm2Class* error_class,
                                 const char* fmt, ...);
 
-// Common error constructors (exact FP strings ported from Ruffle error.rs).
+// Common error constructors (exact FP strings ported from Ruffle core/src/avm2/error.rs).
 _Noreturn void avm2_throw_null_or_undefined(Avm2Context* ctx, Avm2Value v,
                                             const char* name, uint32_t name_len);
 _Noreturn void avm2_throw_1006(Avm2Context* ctx, const char* name, uint32_t name_len);
 _Noreturn void avm2_throw_1069(Avm2Context* ctx, const char* name, uint32_t name_len,
                                Avm2Class* cls);
 _Noreturn void avm2_throw_1065(Avm2Context* ctx, const char* name, uint32_t name_len);
+
+// allowNetworking (s27 w2-allow-networking-subtests). The HTML/container
+// parameter is a build-time knob, like MOCK_PLATFORM: verify_output.py passes
+// -DALLOW_NETWORKING=1 (internal) or 2 (none) for a test.toml
+// `[subtests.X].player_options.allow_networking` row; unset = 0 = "all",
+// which every gate below treats as a no-op.
+#ifndef ALLOW_NETWORKING
+#define ALLOW_NETWORKING 0
+#endif
+#define AVM2_NET_INTERNAL 1  // blocked under "internal" and "none"
+#define AVM2_NET_NONE     2  // blocked under "none" only
+// When the mode blocks `api` (ALLOW_NETWORKING >= min_level), throw
+// SecurityError #2146 ("<SWF URL> cannot call <api> because ... value
+// internal|none"), Ruffle error.rs make_error_2146. `n_frames` native frame
+// names follow, OUTERMOST first, each pushed before the throw so the stack
+// trace carries FP's playerglobal frames (new URLLoader(r) -> "URLLoader/
+// load()" above "URLLoader()"). Returns normally when allowed.
+void avm2_networking_gate(Avm2Context* ctx, int min_level, const char* api,
+                          int n_frames, ...);
+// flash.system.fscommand under internal|none: SecurityError #2149.
+void avm2_fscommand_gate(Avm2Context* ctx);
 
 #endif // AVM2_ERROR_H

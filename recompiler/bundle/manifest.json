@@ -5,7 +5,7 @@
 },
 {
 "path": "build.sh",
-"size": 7766
+"size": 8454
 },
 {
 "path": "runtime/display_bridge.c",
@@ -13,23 +13,23 @@
 },
 {
 "path": "runtime/include/actionmodern/action.h",
-"size": 55452
+"size": 64621
 },
 {
 "path": "runtime/include/actionmodern/action_internal.h",
-"size": 19710
+"size": 19731
 },
 {
 "path": "runtime/include/actionmodern/action_queue.h",
-"size": 15268
+"size": 16009
 },
 {
 "path": "runtime/include/actionmodern/actiondate.h",
-"size": 1820
+"size": 1866
 },
 {
 "path": "runtime/include/actionmodern/actionmath.h",
-"size": 1835
+"size": 1856
 },
 {
 "path": "runtime/include/actionmodern/actionrando.h",
@@ -37,19 +37,27 @@
 },
 {
 "path": "runtime/include/actionmodern/actionregclass.h",
-"size": 3380
+"size": 3401
 },
 {
 "path": "runtime/include/actionmodern/actiontimer.h",
-"size": 2214
+"size": 2235
 },
 {
 "path": "runtime/include/actionmodern/avm1_amf.h",
 "size": 4855
 },
 {
+"path": "runtime/include/actionmodern/avm1_filter_kernels.h",
+"size": 2114
+},
+{
+"path": "runtime/include/actionmodern/avm1_native_table.inc",
+"size": 87869
+},
+{
 "path": "runtime/include/actionmodern/object.h",
-"size": 17794
+"size": 17815
 },
 {
 "path": "runtime/include/actionmodern/rando_ap.h",
@@ -85,23 +93,23 @@
 },
 {
 "path": "runtime/include/avm2/avm2_abc.h",
-"size": 33778
+"size": 35119
 },
 {
 "path": "runtime/include/avm2/avm2_class.h",
-"size": 18419
+"size": 18433
 },
 {
 "path": "runtime/include/avm2/avm2_cpu_raster.h",
-"size": 5331
+"size": 6748
 },
 {
 "path": "runtime/include/avm2/avm2_e4x.h",
-"size": 13327
+"size": 13372
 },
 {
 "path": "runtime/include/avm2/avm2_error.h",
-"size": 8705
+"size": 10418
 },
 {
 "path": "runtime/include/avm2/avm2_external.h",
@@ -113,7 +121,7 @@
 },
 {
 "path": "runtime/include/avm2/avm2_flixel.h",
-"size": 4437
+"size": 4458
 },
 {
 "path": "runtime/include/avm2/avm2_gc.h",
@@ -121,27 +129,27 @@
 },
 {
 "path": "runtime/include/avm2/avm2_globals.h",
-"size": 65724
+"size": 67209
 },
 {
 "path": "runtime/include/avm2/avm2_jpegxr.h",
-"size": 1978
+"size": 1997
 },
 {
 "path": "runtime/include/avm2/avm2_main.h",
-"size": 4458
+"size": 4731
 },
 {
 "path": "runtime/include/avm2/avm2_object.h",
-"size": 10346
+"size": 10367
 },
 {
 "path": "runtime/include/avm2/avm2_ops.h",
-"size": 44417
+"size": 44438
 },
 {
 "path": "runtime/include/avm2/avm2_value.h",
-"size": 7380
+"size": 8039
 },
 {
 "path": "runtime/include/common.h",
@@ -149,7 +157,7 @@
 },
 {
 "path": "runtime/include/curve_flatten.h",
-"size": 4174
+"size": 4195
 },
 {
 "path": "runtime/include/dialog_events.h",
@@ -161,7 +169,7 @@
 },
 {
 "path": "runtime/include/gradient_ramp.h",
-"size": 6457
+"size": 6571
 },
 {
 "path": "runtime/include/html_img.h",
@@ -185,11 +193,11 @@
 },
 {
 "path": "runtime/include/libswf/swf.h",
-"size": 31652
+"size": 32146
 },
 {
 "path": "runtime/include/libswf/tag.h",
-"size": 43823
+"size": 45000
 },
 {
 "path": "runtime/include/memory/heap.h",
@@ -197,19 +205,23 @@
 },
 {
 "path": "runtime/include/rendering/render_webgpu.h",
-"size": 34217
+"size": 38660
 },
 {
 "path": "runtime/include/rendering/renderer.h",
-"size": 10465
+"size": 13649
 },
 {
 "path": "runtime/include/socket_events.h",
 "size": 3943
 },
 {
+"path": "runtime/include/stroke_snap.h",
+"size": 4545
+},
+{
 "path": "runtime/include/utils.h",
-"size": 5292
+"size": 5385
 },
 {
 "path": "runtime/index_template_graphics.html",
@@ -245,19 +257,23 @@
 },
 {
 "path": "runtime/src/actionmodern/action.c",
-"size": 3442947
+"size": 3809744
 },
 {
 "path": "runtime/src/actionmodern/action_queue.c",
-"size": 30800
+"size": 38802
 },
 {
 "path": "runtime/src/actionmodern/avm1_amf.c",
-"size": 61883
+"size": 62267
+},
+{
+"path": "runtime/src/actionmodern/avm1_filter_kernels.c",
+"size": 6806
 },
 {
 "path": "runtime/src/actionmodern/date.c",
-"size": 45286
+"size": 46717
 },
 {
 "path": "runtime/src/actionmodern/image_decode.c",
@@ -265,35 +281,35 @@
 },
 {
 "path": "runtime/src/actionmodern/math.c",
-"size": 18431
+"size": 18976
 },
 {
 "path": "runtime/src/actionmodern/object.c",
-"size": 74280
+"size": 74395
 },
 {
 "path": "runtime/src/actionmodern/registered_class.c",
-"size": 17843
+"size": 18400
 },
 {
 "path": "runtime/src/actionmodern/sprite_frame_scripts.c",
-"size": 3203
+"size": 3737
 },
 {
 "path": "runtime/src/actionmodern/timer.c",
-"size": 20682
+"size": 37535
 },
 {
 "path": "runtime/src/actionmodern/unicode_case_tables.h",
-"size": 45189
+"size": 45239
 },
 {
 "path": "runtime/src/actionmodern/variables.c",
-"size": 9715
+"size": 9747
 },
 {
 "path": "runtime/src/actionmodern/video_codec.c",
-"size": 33598
+"size": 33922
 },
 {
 "path": "runtime/src/amf_packet.c",
@@ -309,51 +325,51 @@
 },
 {
 "path": "runtime/src/avm2/avm2_amf.c",
-"size": 81907
+"size": 82246
 },
 {
 "path": "runtime/src/avm2/avm2_array.c",
-"size": 49101
+"size": 49157
 },
 {
 "path": "runtime/src/avm2/avm2_bitmap.c",
-"size": 175553
+"size": 224609
 },
 {
 "path": "runtime/src/avm2/avm2_bytearray.c",
-"size": 51731
+"size": 51779
 },
 {
 "path": "runtime/src/avm2/avm2_class.c",
-"size": 79469
+"size": 79795
 },
 {
 "path": "runtime/src/avm2/avm2_cpu_raster.c",
-"size": 31843
+"size": 46559
 },
 {
 "path": "runtime/src/avm2/avm2_date.c",
-"size": 35928
+"size": 38606
 },
 {
 "path": "runtime/src/avm2/avm2_dictionary.c",
-"size": 1782
+"size": 1796
 },
 {
 "path": "runtime/src/avm2/avm2_display.c",
-"size": 842519
+"size": 902199
 },
 {
 "path": "runtime/src/avm2/avm2_e4x.c",
-"size": 70148
+"size": 70555
 },
 {
 "path": "runtime/src/avm2/avm2_error.c",
-"size": 94102
+"size": 98294
 },
 {
 "path": "runtime/src/avm2/avm2_events.c",
-"size": 100367
+"size": 101445
 },
 {
 "path": "runtime/src/avm2/avm2_external.c",
@@ -361,7 +377,7 @@
 },
 {
 "path": "runtime/src/avm2/avm2_filters.c",
-"size": 48015
+"size": 48029
 },
 {
 "path": "runtime/src/avm2/avm2_flixel.c",
@@ -369,23 +385,23 @@
 },
 {
 "path": "runtime/src/avm2/avm2_function.c",
-"size": 15902
+"size": 15930
 },
 {
 "path": "runtime/src/avm2/avm2_gc.c",
-"size": 46923
+"size": 46944
 },
 {
 "path": "runtime/src/avm2/avm2_globals.c",
-"size": 424301
+"size": 427755
 },
 {
 "path": "runtime/src/avm2/avm2_jpegxr.c",
-"size": 14052
+"size": 14109
 },
 {
 "path": "runtime/src/avm2/avm2_json.c",
-"size": 34367
+"size": 35489
 },
 {
 "path": "runtime/src/avm2/avm2_main.c",
@@ -393,7 +409,7 @@
 },
 {
 "path": "runtime/src/avm2/avm2_media.c",
-"size": 77625
+"size": 77929
 },
 {
 "path": "runtime/src/avm2/avm2_mops.c",
@@ -401,63 +417,63 @@
 },
 {
 "path": "runtime/src/avm2/avm2_net.c",
-"size": 133565
+"size": 134207
 },
 {
 "path": "runtime/src/avm2/avm2_nsqname.c",
-"size": 14637
+"size": 14668
 },
 {
 "path": "runtime/src/avm2/avm2_number.c",
-"size": 39850
+"size": 59646
 },
 {
 "path": "runtime/src/avm2/avm2_object.c",
-"size": 19226
+"size": 19241
 },
 {
 "path": "runtime/src/avm2/avm2_ops.c",
-"size": 184521
+"size": 187736
 },
 {
 "path": "runtime/src/avm2/avm2_pixelbender.c",
-"size": 78079
+"size": 79859
 },
 {
 "path": "runtime/src/avm2/avm2_proxy.c",
-"size": 8006
+"size": 8020
 },
 {
 "path": "runtime/src/avm2/avm2_regexp.c",
-"size": 40186
+"size": 40772
 },
 {
 "path": "runtime/src/avm2/avm2_stage3d.c",
-"size": 201683
+"size": 203105
 },
 {
 "path": "runtime/src/avm2/avm2_string.c",
-"size": 25829
+"size": 25857
 },
 {
 "path": "runtime/src/avm2/avm2_text.c",
-"size": 392260
+"size": 403708
 },
 {
 "path": "runtime/src/avm2/avm2_value.c",
-"size": 41605
+"size": 36129
 },
 {
 "path": "runtime/src/avm2/avm2_vector.c",
-"size": 48354
+"size": 49765
 },
 {
 "path": "runtime/src/avm2/avm2_xml.c",
-"size": 117640
+"size": 121850
 },
 {
 "path": "runtime/src/libswf/graphics_stubs.c",
-"size": 23997
+"size": 6243
 },
 {
 "path": "runtime/src/libswf/hit_test.c",
@@ -465,11 +481,11 @@
 },
 {
 "path": "runtime/src/libswf/ng_shared.c",
-"size": 113657
+"size": 127644
 },
 {
 "path": "runtime/src/libswf/shape_hit_test.c",
-"size": 31577
+"size": 33332
 },
 {
 "path": "runtime/src/libswf/stb_image_impl.c",
@@ -477,27 +493,27 @@
 },
 {
 "path": "runtime/src/libswf/swf.c",
-"size": 86859
+"size": 100024
 },
 {
 "path": "runtime/src/libswf/tag.c",
-"size": 653742
+"size": 799145
 },
 {
 "path": "runtime/src/libswf/tag_stubs.c",
-"size": 141578
+"size": 156733
 },
 {
 "path": "runtime/src/memory/heap.c",
-"size": 18236
+"size": 18278
 },
 {
 "path": "runtime/src/rendering/render_webgpu.c",
-"size": 304309
+"size": 409221
 },
 {
 "path": "runtime/src/utils.c",
-"size": 109611
+"size": 110101
 },
 {
 "path": "runtime/swf_bridge.js",
@@ -625,7 +641,7 @@
 },
 {
 "path": "runtime/third_party/quickjs-libregexp/libregexp.c",
-"size": 114630
+"size": 114953
 },
 {
 "path": "runtime/third_party/quickjs-libregexp/libregexp.h",

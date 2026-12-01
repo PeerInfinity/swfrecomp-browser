@@ -17,7 +17,7 @@
 #include <avm2/avm2_main.h>
 #include <avm2/avm2_value.h>
 
-// INLINE SLOTS WERE TRIED HERE AND RULED OUT — see RWK_AB_STATUS.md. Carving
+// INLINE SLOTS WERE TRIED HERE AND RULED OUT — see RWK_AB_LOG_2026-07.md (lever 6). Carving
 // the slot array out of the object's own allocation removed one alloc + one
 // free per construction (o1heapAllocate 2.60% -> 1.48% Ir, -489M) but grew the
 // live heap 22% (138 -> 169 MB at 1560 ticks) and cut GC=0 headroom ~17%.

@@ -7,7 +7,7 @@
 // path.
 //
 // The Math object and its builtins were carved out of action.c per
-// SWFRecompDocs/plans/split-action-c-math-first.md. All Math state lives
+// SWFRecomp-CC-history:SWFRecompDocs/plans/split-action-c-math-first.md. All Math state lives
 // in math.c; this header exposes only the accessors action.c (and future
 // subsystems) need.
 

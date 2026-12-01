@@ -1,6 +1,6 @@
 // Typed exceptions (avm2_error.h): try-frame stack, throw dispatch, and
 // the Error class family. Dispatch semantics per Ruffle activation.rs
-// handle_err; error message strings per Ruffle error.rs (exact FP text —
+// handle_err; error message strings per Ruffle core/src/avm2/error.rs (exact FP text —
 // many tests assert them).
 
 #include <stdarg.h>
@@ -101,7 +101,64 @@ void avm2_callstack_push(Avm2Context* ctx, const Avm2MethodRef* m, Avm2Class* bo
 	}
 	ctx->call_frames[ctx->call_depth].method = *m;
 	ctx->call_frames[ctx->call_depth].bound_class = bound_class;
+	ctx->call_frames[ctx->call_depth].debug_file = NULL;
+	ctx->call_frames[ctx->call_depth].debug_line = 0;
 	ctx->call_depth++;
+}
+
+static Avm2CallFrame* debug_frame_of(Avm2Activation* act, uint32_t method_index)
+{
+	Avm2Context* ctx = act->ctx;
+	if (ctx == NULL || ctx->call_depth == 0 || act->file == NULL) return NULL;
+	Avm2CallFrame* f = &ctx->call_frames[ctx->call_depth - 1];
+	if (f->method.file != act->file || f->method.method_index != method_index) return NULL;
+	return f;
+}
+
+void avm2_debug_file(Avm2Activation* act, uint32_t method_index, uint32_t str_idx)
+{
+	Avm2CallFrame* f = debug_frame_of(act, method_index);
+	if (f != NULL) f->debug_file = &act->file->data->strings[str_idx];
+}
+
+void avm2_debug_line(Avm2Activation* act, uint32_t method_index, uint32_t line)
+{
+	Avm2CallFrame* f = debug_frame_of(act, method_index);
+	if (f != NULL) f->debug_line = line;
+}
+
+// FP debug-player frame suffix "[file:line]". The Flash-IDE DebugFile string
+// is "<dir>;;<file>" (FP prints "<dir>\<file>"); frame scripts carry a bare
+// "test_fla.MainTimeline::frame1" (printed as-is).
+static uint32_t debug_suffix(const Avm2CallFrame* f, char* out, uint32_t cap)
+{
+	if (f->debug_file == NULL || cap < 4) return 0;
+	const char* s = f->debug_file->utf8;
+	uint32_t len = f->debug_file->len, n = 0;
+	// avmplus StackTrace::dumpFilename: the DebugFile string is
+	// "root;package/path;file" in the COMPILING host's path format. Each ';'
+	// becomes '\' if the string holds any backslash, else '/', and a ';'
+	// right after a separator (incl. a replaced one) is dropped -- so
+	// "Z:\dir;;Test.as" -> "Z:\dir\Test.as", "/Users/x;;Test.as" ->
+	// "/Users/x/Test.as" (avm2/swz's FP32 capture).
+	char sep = memchr(s, '\\', len) ? '\\' : '/';
+	int prev_slash = 0;
+	out[n++] = '[';
+	for (uint32_t i = 0; i < len && n + 16 < cap; i++)
+	{
+		char ch = s[i];
+		if (ch == ';')
+		{
+			if (prev_slash) continue;
+			ch = sep;
+			prev_slash = 1;
+		}
+		else
+			prev_slash = (ch == '/' || ch == '\\');
+		out[n++] = ch;
+	}
+	n += (uint32_t) snprintf(out + n, cap - n, ":%u]", f->debug_line);
+	return n;
 }
 
 void avm2_callstack_pop(Avm2Context* ctx)
@@ -313,7 +370,7 @@ static int class_is_error_family(Avm2Context* ctx, Avm2Class* cls)
 // skipping the error-constructor frames on top.
 static const Avm2String* callstack_snapshot(Avm2Context* ctx)
 {
-	char buf[4096];
+	char buf[16384];
 	uint32_t n = 0;
 	int64_t top = (int64_t) ctx->call_depth - 1;
 	while (top >= 0)
@@ -331,15 +388,24 @@ static const Avm2String* callstack_snapshot(Avm2Context* ctx)
 	// from the first frame below the Error-family constructors skipped above.
 	int64_t bottom = top - 63;
 	if (bottom < 0) bottom = 0;
-	for (int64_t i = top; i >= bottom && n + 200 < sizeof(buf); i--)
+	for (int64_t i = top; i >= bottom && n + 400 < sizeof(buf); i--)
 	{
 		char name[176];
+		char where[192];
 		avm2_callstack_frame_name(ctx, &ctx->call_frames[i], name, sizeof(name));
+		where[debug_suffix(&ctx->call_frames[i], where, sizeof(where))] = '\0';
 		n += (uint32_t) (name[0] == '\0'
 			? snprintf(buf + n, sizeof(buf) - n, "\n")
-			: snprintf(buf + n, sizeof(buf) - n, "\n\tat %s", name));
+			: snprintf(buf + n, sizeof(buf) - n, "\n\tat %s%s", name, where));
 	}
 	return avm2_string_new(ctx, buf, n);
+}
+
+// The "\n\tat X()" tail of the current stack, for C-side reports that FP's
+// debug player prints with a stack (unhandled ErrorEvents; s29).
+const Avm2String* avm2_error_callstack_tail(Avm2Context* ctx)
+{
+	return callstack_snapshot(ctx);
 }
 
 // ---------------------------------------------------------------------------
@@ -1759,4 +1825,51 @@ void avm2_register_error(Avm2Context* ctx)
 		avm2_builtin_add_getter(ctx, cls, "subErrorID", drm_get_sub_error_id);
 		avm2_builtin_add_method(ctx, cls, "toString", drm_error_to_string);
 	}
+}
+
+// ---------------------------------------------------------------------------
+// allowNetworking gates (see avm2_error.h). Ruffle error.rs make_error_2146 /
+// make_error_2149; the URL is the caller movie's, "file:///test.swf" under the
+// harness (SWF_URL), as Flash's own output.none.txt prints it.
+// ---------------------------------------------------------------------------
+
+static const char* networking_swf_url(void)
+{
+#ifdef SWF_URL
+	return SWF_URL;
+#else
+	return "";
+#endif
+}
+
+void avm2_networking_gate(Avm2Context* ctx, int min_level, const char* api,
+                          int n_frames, ...)
+{
+	if (ALLOW_NETWORKING < min_level) return;
+	va_list ap;
+	va_start(ap, n_frames);
+	for (int i = 0; i < n_frames; i++)
+	{
+		Avm2MethodRef ref;
+		memset(&ref, 0, sizeof(ref));
+		ref.debug_name = va_arg(ap, const char*);  // literals: outlive the frame
+		avm2_callstack_push(ctx, &ref, NULL);
+	}
+	va_end(ap);
+	avm2_throw_error(ctx, ctx->builtins.security_error_class,
+	                 "Error #2146: Security sandbox violation: %s cannot call %s "
+	                 "because the HTML/container parameter allowNetworking has "
+	                 "the value %s.", networking_swf_url(), api,
+	                 ALLOW_NETWORKING >= AVM2_NET_NONE ? "none" : "internal");
+}
+
+void avm2_fscommand_gate(Avm2Context* ctx)
+{
+	if (ALLOW_NETWORKING < AVM2_NET_INTERNAL) return;
+	// Ruffle passes page_url (None under the harness -> "") and a hardcoded
+	// "always" allowScriptAccess; Flash's output.{internal,none}.txt agree.
+	avm2_throw_error(ctx, ctx->builtins.security_error_class,
+	                 "Error #2149: Security sandbox violation: %s cannot make "
+	                 "fscommand calls to %s (allowScriptAccess is %s).",
+	                 networking_swf_url(), "", "always");
 }

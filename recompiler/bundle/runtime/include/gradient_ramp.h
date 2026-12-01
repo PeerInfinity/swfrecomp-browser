@@ -32,9 +32,11 @@
 // strictly-increasing ratio list every builder is byte-for-byte unchanged. The
 // two known per-channel divergences from Ruffle (the recompiler quantising
 // linearRGB back to sRGB, and the runtime's +0.5 rounding / u8-quantised linear
-// endpoints) are separate legs with their own blast radius.
+// endpoints) are left for separate changes, because each one changes the output
+// of every gradient that uses that path.
 //
-// See SWFRecompDocs/plans/session16-fanout-reports/w2-gfx-gradient-report.md.
+// Investigation and measurements:
+// SWFRecomp-CC-history:SWFRecompDocs/plans/session16-fanout-reports/w2-gfx-gradient-report.md.
 
 #include <math.h>
 #include <string.h>

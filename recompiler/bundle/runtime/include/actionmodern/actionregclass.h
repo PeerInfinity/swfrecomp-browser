@@ -3,7 +3,7 @@
 // actionregclass.h — public API for the Object.registerClass subsystem.
 //
 // Carved out of action.c per
-// SWFRecompDocs/plans/split-action-c-math-first.md (third subsystem,
+// SWFRecomp-CC-history:SWFRecompDocs/plans/split-action-c-math-first.md (third subsystem,
 // after Math and Date). Registry data and the timeline-placement +
 // attachMovie invocation paths all live in registered_class.c.
 //

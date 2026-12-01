@@ -1,7 +1,7 @@
-// Vector builtin (__AS3__.vec::Vector) — port of Ruffle vector.rs
-// (VectorStorage), object/vector_object.rs (index access + error
-// semantics), object/class_object.rs apply/parametrize, and
-// globals/vector.rs + VectorObject.as (method family).
+// Vector builtin (__AS3__.vec::Vector) — port of Ruffle core/src/avm2/vector.rs
+// (VectorStorage), core/src/avm2/object/vector_object.rs (index access + error
+// semantics), core/src/avm2/object/class_object.rs apply/parametrize, and
+// core/src/avm2/globals/vector.rs + core/src/avm2/globals/VectorObject.as (method family).
 //
 // Model: one Avm2Class per distinct type parameter T (identity matters for
 // is/as/coercion), cached in an application list keyed by the param class.
@@ -177,8 +177,28 @@ static int vec_name_as_f64(const char* name, uint32_t len, double* out)
 	return 1;
 }
 
+static int vec_name_access_impl(Avm2Context* ctx, Avm2Object* obj, const char* name,
+                                uint32_t name_len, Avm2Value* out, Avm2Value set_value,
+                                int numeric_src);
+
 int avm2_vector_name_access(Avm2Context* ctx, Avm2Object* obj, const char* name,
                             uint32_t name_len, Avm2Value* out, Avm2Value set_value)
+{
+	return vec_name_access_impl(ctx, obj, name, name_len, out, set_value, 0);
+}
+
+// Runtime-name form: `numeric_src` says the name came from a Number/int
+// value rather than a String.
+int avm2_vector_name_access_rt(Avm2Context* ctx, Avm2Object* obj, const char* name,
+                               uint32_t name_len, Avm2Value* out, Avm2Value set_value,
+                               int numeric_src)
+{
+	return vec_name_access_impl(ctx, obj, name, name_len, out, set_value, numeric_src);
+}
+
+static int vec_name_access_impl(Avm2Context* ctx, Avm2Object* obj, const char* name,
+                                uint32_t name_len, Avm2Value* out, Avm2Value set_value,
+                                int numeric_src)
 {
 	double d;
 	if (!vec_name_as_f64(name, name_len, &d)) return 0;
@@ -191,7 +211,12 @@ int avm2_vector_name_access(Avm2Context* ctx, Avm2Object* obj, const char* name,
 	else if (d >= 4294967295.0) u = 0xFFFFFFFFu;
 	else u = (uint32_t) d;
 
-	if ((double) u == d)
+	// A STRING name is an index only up to 2^32-2 (avmplus
+	// getIndexFromString / the ECMA array-index range); "4294967295" is an
+	// ordinary non-index name (#1069 in v10). A NUMBER 4294967295 still
+	// reaches the uint index path and range-checks (#1125).
+	// avm2/vector_indexing_cutoffs, FP32 golden.
+	if ((double) u == d && !(u == 0xFFFFFFFFu && !numeric_src))
 	{
 		if (out != NULL)
 		{
@@ -486,7 +511,7 @@ static Avm2Value vector_call(Avm2Context* ctx, Avm2Class* cls,
 }
 
 // ---------------------------------------------------------------------------
-// Methods (Ruffle globals/vector.rs + VectorObject.as)
+// Methods (Ruffle core/src/avm2/globals/vector.rs + core/src/avm2/globals/VectorObject.as)
 // ---------------------------------------------------------------------------
 
 static Avm2Object* this_vector(Avm2Activation* act)
@@ -1192,7 +1217,7 @@ static Avm2Value vec_map(Avm2Activation* act)
 }
 
 // ---------------------------------------------------------------------------
-// sort (Ruffle globals/vector.rs sort — always the slow numeric compare, no
+// sort (Ruffle core/src/avm2/globals/vector.rs sort — always the slow numeric compare, no
 // SWF-version quirks; UNIQUESORT discards on violation, RETURNINDEXEDARRAY
 // discards the result entirely)
 // ---------------------------------------------------------------------------

@@ -101,7 +101,7 @@ async function recompileSWF(swfBytes) {
     // toolchain here cannot lower setjmp/longjmp at all — a plain setjmp in
     // generated code silently links the WASIX libc's stack_checkpoint version,
     // which the loader stubs — so without this a throw inside `try` kills the
-    // movie. See SWFRecompDocs/plans/avm2-in-browser-assessment.md §4.1.
+    // movie. See SWFRecomp-CC-history:SWFRecompDocs/plans/avm2-in-browser-assessment.md §4.1.
     const configToml = [
         "[input]",
         'path_to_swf = "input.swf"',
@@ -113,7 +113,7 @@ async function recompileSWF(swfBytes) {
         // with TU size — Seedling's 12.9 MB abc1_methods.c is 399 s as one TU
         // and 182 s as nine chunks in the same clang call, at half the peak
         // memory; Snailiad's 29.7 MB TU never finished at all. §1.1/§1.3 of
-        // SWFRecompDocs/plans/avm2-in-browser-assessment.md.
+        // SWFRecomp-CC-history:SWFRecompDocs/plans/avm2-in-browser-assessment.md.
         "tu_split = 1500000",
         // skip_avm1_payload: an AS3 SWF stops emitting bitmap_data /
         // sound_data / video_data into draws.c. Those arrays are read only by
@@ -123,7 +123,7 @@ async function recompileSWF(swfBytes) {
         // RecompiledABC/abc_timeline.c. For the original Seedling that is
         // 142.1 MB of C down to 3.4 MB, and 22.0 MB of static data down to
         // 1.3 MB. An AVM1 SWF is unaffected at any setting. §2.2 of
-        // SWFRecompDocs/plans/avm2-in-browser-assessment.md.
+        // SWFRecomp-CC-history:SWFRecompDocs/plans/avm2-in-browser-assessment.md.
         "skip_avm1_payload = true",
         "",
     ].join("\n");

@@ -153,6 +153,12 @@ EM_JS(int, swf_perf_report, (double elapsed_ms, double budget_ms, double present
 
 int quit_swf;
 int is_playing = 1;
+#ifndef OFFSCREEN_RENDER
+// This tick's mouse edges, latched before swf.c clears mouse.clicked/released
+// (read + consumed by tagShowFrame's button pass).
+int g_tick_mouse_clicked = 0;
+int g_tick_mouse_released = 0;
+#endif
 int bad_poll;
 size_t current_frame;
 size_t next_frame;
@@ -208,6 +214,20 @@ static int g_pending_natural_wrap_promote = 0;
 static int g_wrap_promote_active = 0;
 #endif
 
+#ifndef OFFSCREEN_RENDER
+// Browser root-DoAction entry marker (see the frame-entry gate in tagMain).
+// File scope since s28 browser-root-goto: an inline root goto
+// (ng_executeGotoCatchUp / ng_runPendingRootGoto) runs the target frame's
+// DoAction outside that gate, so it records the target here. Otherwise a
+// gotoAndPlay back to frame N-1 from frame N's script left the marker on N, and
+// the next tick's entry into N looked like a re-entry: its DoAction was
+// suppressed (regression/avm1_goto_backward_enterframe_once skipped "Frame 3").
+static long s_wasm_last_doaction_frame = -1;
+#define NG_NOTE_ROOT_DOACTION_RAN(f) (s_wasm_last_doaction_frame = (long)(f))
+#else
+#define NG_NOTE_ROOT_DOACTION_RAN(f) ((void)0)
+#endif
+
 extern void ng_display_clear_after(SWFAppContext* app_context, size_t target_frame);
 extern void ng_display_cleanup_unplaced_after(SWFAppContext* app_context, size_t target_frame);
 extern void actionRewindCleanup(SWFAppContext* app_context);
@@ -225,6 +245,87 @@ extern size_t g_place_gen;
 extern int catch_up_backward;
 extern size_t catch_up_target;
 #include <actionmodern/action_queue.h>
+
+// s27 w2-timers-land: the per-tick root goto retry loop, factored out of
+// tagMain so it can run a second time after the event pumps (timers, LoadVars,
+// LocalConnection, ...). A root goto issued by such a callback through the
+// method form (`_root.gotoAndStop(3)` -> actionCallMethod ->
+// ng_executeGotoTagsOnly) runs only the skipped frames' tags and leaves the
+// target frame to this loop; when the callback fires after the loop has run,
+// the request survived only as next_frame, and a STOPPED root (gotoAndStop,
+// nextFrame) never ran the target frame's DoAction at all (the interval that
+// was meant to be cleared there repeated forever). Flash (and Ruffle) run the
+// goto inside the callback and the target frame's actions right after it.
+// Key tests: regression/avm1_timer_root_goto_stopped_{gs,nf}.
+static void ng_runPendingRootGoto(SWFAppContext* app_context)
+{
+	frame_func* frame_funcs = app_context->frame_funcs;
+	{
+		int _goto_retry_limit = 16;
+		while (goto_from_action && manual_next_frame && _goto_retry_limit-- > 0)
+		{
+			size_t original_frame = current_frame;
+			size_t target = next_frame;
+			manual_next_frame = 0;
+			goto_from_action = 0;
+
+			ng_display_clear_after(app_context, target);
+
+			catch_up_mode = 1;
+			tagGotoInitCapture(1);
+			if (target <= original_frame)
+			{
+#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
+				actionRewindCleanup(app_context);  // defined only in the CI arms (browser twin: see the main-loop goto)
+#endif
+				catch_up_backward = 1;
+				catch_up_target = target;
+				for (size_t f = 0; f < target && f < g_frame_count; f++)
+				{
+					current_frame = f;
+					if (frame_funcs[f]) frame_funcs[f](app_context);
+				}
+				catch_up_mode = 0;
+				tagGotoInitCapture(0);
+				tagDrainGotoInitActions(app_context, 0);
+				if (target < g_frame_count)
+				{
+					current_frame = target;
+					if (frame_funcs[target]) frame_funcs[target](app_context);
+					NG_NOTE_ROOT_DOACTION_RAN(target);
+				}
+				catch_up_backward = 0;
+				ng_display_cleanup_unplaced_after(app_context, target);
+			}
+			else
+			{
+				for (size_t f = original_frame + 1; f < target && f < g_frame_count; f++)
+				{
+					current_frame = f;
+					if (frame_funcs[f]) frame_funcs[f](app_context);
+				}
+				catch_up_mode = 0;
+				tagGotoInitCapture(0);
+				tagDrainGotoInitActions(app_context, 0);
+				if (target < g_frame_count)
+				{
+					current_frame = target;
+					if (frame_funcs[target]) frame_funcs[target](app_context);
+					NG_NOTE_ROOT_DOACTION_RAN(target);
+				}
+			}
+			current_frame = target;
+			g_deferred_root_goto = 0;
+		}
+	}
+}
+
+// Event-callback entry (timer.c processTimers, after each batch of timers due
+// at the same instant): see ng_runPendingRootGoto.
+void ng_runPendingRootGotoFromEvent(SWFAppContext* app_context)
+{
+	ng_runPendingRootGoto(app_context);
+}
 
 void ng_executeGotoCatchUp(SWFAppContext* app_context)
 {
@@ -274,6 +375,7 @@ void ng_executeGotoCatchUp(SWFAppContext* app_context)
 	g_defer_sprite_init = 1;
 	catch_up_mode = 1;
 	actionGotoCatchupEnter();
+	tagGotoInitCapture(1);
 	if (target <= original_frame)
 	{
 		actionRewindCleanup(app_context);
@@ -296,8 +398,10 @@ void ng_executeGotoCatchUp(SWFAppContext* app_context)
 		}
 	}
 	actionGotoCatchupLeave();
+	tagGotoInitCapture(0);
 	catch_up_mode = 0;
 	g_tag_skip_mode = saved_tag_skip;
+	tagDrainGotoInitActions(app_context, 0);
 	(void)saved_defer_sprite;
 	current_frame = target;
 
@@ -320,8 +424,13 @@ void ng_executeGotoCatchUp(SWFAppContext* app_context)
 		int saved_tag_skip_phase_e = g_tag_skip_mode;
 		g_tag_skip_mode = 1;
 		actionDrainSuppressEnter();
-		funcs[target](app_context);
+		{ extern int g_goto_inline_tagorder; extern size_t g_goto_inline_target;
+		  int _sv_to = g_goto_inline_tagorder; size_t _sv_tt = g_goto_inline_target;
+		  g_goto_inline_tagorder = 1; g_goto_inline_target = target;
+		  funcs[target](app_context);
+		  g_goto_inline_tagorder = _sv_to; g_goto_inline_target = _sv_tt; }
 		actionDrainSuppressLeave();
+		NG_NOTE_ROOT_DOACTION_RAN(target);
 		g_tag_skip_mode = saved_tag_skip_phase_e;
 		ng_run_deferred_sprite_init_on_or_after(app_context, target);
 		g_defer_sprite_init = saved_defer_phase_f;
@@ -346,6 +455,7 @@ void ng_executeGotoTagsOnly(SWFAppContext* app_context)
 	g_tag_skip_mode = 0;
 	g_defer_sprite_init = 1;
 	catch_up_mode = 1;
+	tagGotoInitCapture(1);
 	if (target <= original_frame)
 	{
 		actionRewindCleanup(app_context);
@@ -368,7 +478,9 @@ void ng_executeGotoTagsOnly(SWFAppContext* app_context)
 		}
 	}
 	catch_up_mode = 0;
+	tagGotoInitCapture(0);
 	g_tag_skip_mode = saved_tag_skip;
+	tagDrainGotoInitActions(app_context, 0);
 	g_defer_sprite_init = saved_defer_sprite;
 
 	current_frame = original_frame;
@@ -381,15 +493,26 @@ Character* dictionary = NULL;
 DisplayObject* display_list = NULL;
 size_t max_depth = 0;
 
-// Dummy sprite object pointer for the wasm browser graphics build only —
-// in --mode=graphics native (OFFSCREEN_RENDER), tag.c's widened
-// (NO_GRAPHICS || OFFSCREEN_RENDER) arm provides the real one and defining
-// it here would conflict.
-#ifndef OFFSCREEN_RENDER
-DisplayObject* g_current_sprite_obj = NULL;
-#endif
+// g_current_sprite_obj is defined in tag.c for every build (s27
+// browser-eager-init removed the browser-only dummy that lived here).
 
 RenderContext* context;
+
+// s27 w2-exec-order-land: nested-sprite frame order (Phase 3 early). Same rule
+// and kill switch (SWF_EXEC_ORDER_NESTED_EARLY=0) as swf_core.c
+// exec_order_nested_early: a sprite nested in a root-level sprite is newer than
+// its parent and _root in the Flash/Ruffle exec list, so its frame script runs
+// before theirs and before _root.onEnterFrame. Every swf.c build since s27
+// browser-advance-order (the browser runs the same per-tick advance order).
+static int exec_order_nested_early(void)
+{
+	static int s_v = -1;
+	if (s_v < 0) {
+		const char* ev = getenv("SWF_EXEC_ORDER_NESTED_EARLY");
+		s_v = (ev != NULL && ev[0] == '0') ? 0 : 1;
+	}
+	return s_v;
+}
 
 void tagMain(SWFAppContext* app_context)
 {
@@ -603,7 +726,7 @@ void tagMain(SWFAppContext* app_context)
 		// order untouched. Graded by
 		// regression/avm1_root_identity_and_playhead's `cf:` column, which only
 		// a browser build can flip (see
-		// SWFRecompDocs/status/browser-root-side-gaps.md).
+		// SWFRecomp-CC-history:SWFRecompDocs/status/browser-root-side-gaps.md).
 		//
 		// Keep root _currentframe in sync with the natural advance. Mirrors
 		// swf_core.c lines ~1425/1431 (which update at the END of each tick).
@@ -688,6 +811,11 @@ void tagMain(SWFAppContext* app_context)
 #endif
 
 #if defined(__EMSCRIPTEN__) && !defined(OFFSCREEN_RENDER)
+		// Tick boundary: clear g_defer_sprite_init, which ng_executeGotoCatchUp
+		// leaves set for the rest of the calling tick (see the OFFSCREEN block
+		// above). The browser reaches the catch-up since s28 browser-root-goto.
+		{ extern int g_defer_sprite_init; g_defer_sprite_init = 0; }
+
 		// Browser-WASM: run the same pending-removal finalize + dead-child cascade
 		// the OFFSCREEN block above runs. Without it, nested timeline-placed
 		// children (auto-named "instanceN") of clips removed via removeMovieClip
@@ -925,17 +1053,61 @@ void tagMain(SWFAppContext* app_context)
 			actionFlushDeferredRollEvents(app_context);
 		}
 
+		// Latch this tick's edges for tagShowFrame's DefineButton state
+		// machine before clearing them (s27 browser-parked-frame, goal 3):
+		// it samples the button_down LEVEL, so a press and release that both
+		// land between two ticks (Playwright mouse.click, a fast tap) never
+		// showed it a down state and on(release) never fired.
+		g_tick_mouse_clicked = app_context->mouse.clicked;
+		g_tick_mouse_released = app_context->mouse.released;
 		app_context->mouse.clicked = 0;
 		app_context->mouse.released = 0;
+
+		// s28 browser-root-goto: a root goto from one of the input handlers
+		// above (a clip's on(release) `_root.gotoAndStop(n)` ->
+		// ng_executeGotoTagsOnly) runs its target frame now. OFFSCREEN runs it
+		// right after its input pump (ng_runPendingRootGoto after
+		// input_events_pump_tick); here the input is dispatched at the top of the
+		// tick, so without this the frame-func gate below saw manual_next_frame=1
+		// and re-ran the ORIGINAL frame first (Doodle Jump's menu showed for one
+		// tick under the sub-screen's first entries).
+		ng_runPendingRootGoto(app_context);
 #endif
 
-#ifdef OFFSCREEN_RENDER
 		// Advance root-level sprites BEFORE root frame_func runs, mirroring
 		// swf_core.c's two-phase order. Each sprite's frame_func queues its
 		// script via actionQueueSpriteScript; the recompiler-emitted
 		// actionDrainAllInPriorityOrder at the top of root frame_funcs[current_frame]
 		// drains those scripts before the root's own DoAction. Without this
 		// call, sprite frame_funcs (frame > 0) never run.
+		// Every swf.c build (s27 browser-advance-order): browser-WASM and the
+		// native windowed player used to advance timeline sprites inside
+		// tagShowFrame, i.e. AFTER the root DoAction, so from tick 2 a root
+		// frame script read its sprites' previous playheads and their frame
+		// scripts ran after the root's (Flash/Ruffle/CI run them before).
+		// Fixture: regression/avm1_browser_eager_init (root f2/f3 rows). This is
+		// the one per-tick advance in every build, whether or not the root frame
+		// func runs this tick.
+		// Phase 3, early (s27 w2-exec-order-land, see exec_order_nested_early):
+		// nested sprites first, then their root-level parents (Phase 1).
+		// s29 w2-timers-goto-land: the timer check deferred by a busy stretch
+		// that overran the previous frame runs here, after the root playhead
+		// advance and before this tick's sprite advance / enterFrame /
+		// DoActions (FP32 regression/avm1_timer_late_frame_check). No-op
+		// unless processTimers deferred one.
+		{ extern void timerRunLatePass(SWFAppContext*); timerRunLatePass(app_context); }
+		{ extern void actionSnapshotEnterFrameCandidates(void); actionSnapshotEnterFrameCandidates(); }  // s28 w2-test12-land
+		// s29 browser-attach-order: the nested / timeline / attached passes
+		// below queue their frame scripts as one exec list (place_seq desc;
+		// action_queue.c actionAQOrderSortSince).
+		ActionQueueOrderMark exec_mark;
+		actionAQOrderMark(&exec_mark);
+		const int nested_early = exec_order_nested_early();
+		if (nested_early)
+		{
+			extern void advance_nested_sprite_frames(SWFAppContext* app_context);
+			advance_nested_sprite_frames(app_context);
+		}
 		{
 			extern void advance_sprite_frames(SWFAppContext* app_context);
 			extern int g_advance_defer_nested;
@@ -947,37 +1119,27 @@ void tagMain(SWFAppContext* app_context)
 		// Auto-advance attachMovie'd multi-frame clips (PROGRESS #15). Phase 1,
 		// before the root frame func reads _currentframe. Skips clips attached
 		// this tick (not yet promoted) and stopped clips. Mirrors swf_core.c.
+		// Browser-WASM: the same pump (s24 browser follow-up; before it these
+		// clips froze on frame 1 there). Clips attached this tick are skipped
+		// until ng_promote_attached_playheads at the end of the tick, and a
+		// pending manual nav is left to ng_apply_pending_sprite_self_gotos.
 		{
 			extern void ng_advance_attached_clip_playheads(SWFAppContext* app_context);
 			ng_advance_attached_clip_playheads(app_context);
 		}
+		actionAQOrderSortSince(&exec_mark);
 
 		// Pre-sync the AS-visible _currentframe of deferred nested sprites
 		// (advanced in Phase 3 below) so a clip whose onEnterFrame fires in the
 		// flush reads their post-advance value, matching Ruffle's
 		// instantiation-ordered exec list (#10a). Writes only mc->currentframe;
 		// the playhead + frame scripts stay in Phase 3 (advance_nested_sprite_frames).
+		// Skipped when Phase 3 already ran early.
+		if (!nested_early)
 		{
 			extern void presync_nested_sprite_currentframe(SWFAppContext* app_context);
 			presync_nested_sprite_currentframe(app_context);
 		}
-#else
-		// Browser-WASM (and the native windowed player): run attachMovie'd clips'
-		// natural timelines — frame tags, DoActions and nested children — with the
-		// pump the CI modes run just above (s24 browser follow-up; before it these
-		// clips froze on frame 1 here, and only gotoAndPlay'd ones stepped forward,
-		// placement tags only). Same slot as OFFSCREEN: BEFORE the root frame
-		// func, so the scripts it queues drain in the frame func's
-		// actionDrainAllInPriorityOrder ahead of the root DoAction (Ruffle's
-		// newest-first exec list runs root last). Timeline sprites still advance
-		// later, inside tagShowFrame, in this build. Clips attached this tick are
-		// skipped until ng_promote_attached_playheads at the end of the tick, and a
-		// pending manual nav is left to advance_attached_clip_frames (tagShowFrame).
-		{
-			extern void ng_advance_attached_clip_playheads(SWFAppContext* app_context);
-			ng_advance_attached_clip_playheads(app_context);
-		}
-#endif
 
 		// Mark ENTER_FRAME dispatch pending. tagFlushPendingEnterFrame is
 		// called by the recompiler-emitted code right before each DoAction
@@ -991,21 +1153,30 @@ void tagMain(SWFAppContext* app_context)
 			g_enterframe_flush_pending = 1;
 		}
 
+		// Every swf.c build gates the root frame func on the playhead (s27
+		// browser-parked-frame): the browser used to re-run
+		// frame_funcs[current_frame] every tick while the root was stopped, so
+		// the parked frame's PlaceObject/RemoveObject tags re-executed each tick
+		// (a clip the script had moved away was placed again, with a second
+		// onClipEvent(load)) -- see the parked tail after this block.
+		// Fixture: regression/avm1_browser_parked_frame (Flash 32 golden).
+		// The browser's "or the playhead ENTERED an un-run frame" term is gone
+		// (s28 browser-root-goto): it existed because the browser root-goto arms
+		// only moved current_frame and left the target frame to this call. They
+		// are the CI arms now (inline ng_executeGotoCatchUp, or
+		// ng_executeGotoTagsOnly + ng_runPendingRootGoto below), so the gate is
+		// the same in every swf.c build.
 		if (current_frame < g_frame_count && frame_funcs[current_frame] != NULL
-#ifdef OFFSCREEN_RENDER
-		    && (is_playing || manual_next_frame)
-#endif
-		    )
+		    && (is_playing || manual_next_frame))
 		{
 			g_loopback_replay = g_loopback_replay_armed;
 			g_loopback_replay_armed = 0;
 #ifndef OFFSCREEN_RENDER
-			// Browser-WASM Flash-accurate frame-entry gate. This loop re-runs
-			// frame_funcs[current_frame] every tick (no is_playing gate — that
-			// gate is OFFSCREEN_RENDER-only) because tagShowFrame, which pumps
-			// rendering + sprite advance + button hover, lives inside the
-			// frame_func body. But a frame's root DoAction must run only ONCE,
-			// when the playhead ENTERS the frame — not on every parked re-run.
+			// Browser-WASM frame-entry gate. A parked root no longer re-runs its
+			// frame func (gate above, s27 browser-parked-frame), but a PLAYING
+			// root can still re-enter the frame it is on (a 1-frame root loops
+			// onto itself every tick). A frame's root DoAction must run only
+			// ONCE, when the playhead ENTERS the frame.
 			// Otherwise a Stop() on a stopped frame re-fires each tick and
 			// clobbers a sprite-driven _root.play() (Pong court sprite_54's
 			// script_11 _root.play() vs frame_3's script_10 Stop; identical to
@@ -1018,7 +1189,6 @@ void tagMain(SWFAppContext* app_context)
 			// frame_func at all while parked. See [[browser-wasm-frame-func-rerun]].
 			{
 				extern int g_suppress_root_doaction;
-				static long s_wasm_last_doaction_frame = -1;
 				g_suppress_root_doaction =
 				    ((long)current_frame == s_wasm_last_doaction_frame) ? 1 : 0;
 				s_wasm_last_doaction_frame = (long)current_frame;
@@ -1040,7 +1210,8 @@ void tagMain(SWFAppContext* app_context)
 				ng_display_cleanup_unplaced_after(app_context, current_frame);
 			}
 #endif
-#ifdef OFFSCREEN_RENDER
+			// Every swf.c build (s28 browser-root-goto: the browser's root gotos
+			// inline the target frame too).
 			// If a goto inside the script inlined the target frame's body
 			// AND the recompiler-emitted last-frame wrap-back fired
 			// afterward (signature: next_frame=0; manual_next_frame=1),
@@ -1069,9 +1240,25 @@ void tagMain(SWFAppContext* app_context)
 					next_frame = current_frame;
 				}
 			}
-#endif
 		}
 
+#ifndef OFFSCREEN_RENDER
+		else if (current_frame < g_frame_count && frame_funcs[current_frame] != NULL)
+		{
+			// Parked root (s27 browser-parked-frame): the frame's tags and root
+			// DoAction ran when the playhead entered it. Run only the per-tick
+			// tail the frame func carries after them -- the ENTER_FRAME flush,
+			// the queue drain (sprite scripts, clip events) and tagShowFrame
+			// (Phase-2 init, attached pump, button states, render) -- which the
+			// browser needs every tick to keep drawing. OFFSCREEN runs the
+			// flush and drains below but no tagShowFrame (no per-tick present).
+			extern void tagFlushPendingEnterFrame(SWFAppContext*);
+			extern void tagShowFrame(SWFAppContext*);
+			tagFlushPendingEnterFrame(app_context);
+			actionDrainAllInPriorityOrder(app_context);
+			tagShowFrame(app_context);
+		}
+#endif
 #ifdef OFFSCREEN_RENDER
 		// Safety net: if the frame_func gate above declined to run (root
 		// stopped / past-last-frame), the deferred promotion's close-out
@@ -1092,6 +1279,7 @@ void tagMain(SWFAppContext* app_context)
 			if (g_enterframe_flush_pending)
 				tagFlushPendingEnterFrame(app_context);
 		}
+#endif  // OFFSCREEN_RENDER — the eligibility mark below runs in every swf.c build
 
 		// Mark dynamic MCs (createEmptyMovieClip, etc. — no display_obj)
 		// as eligible for the NEXT tick's enterFrame dispatch. Mirrors
@@ -1103,22 +1291,65 @@ void tagMain(SWFAppContext* app_context)
 		// mc2.onEnterFrame never fires from the main loop, was only
 		// firing via the post-quit drain (and firing too many times
 		// there). Key test: avm1/create_empty_movie_clip.
+		//
+		// NOT gated on OFFSCREEN_RENDER (s26 n-pixel-pass): browser-WASM used
+		// to skip this mark, so a clip created by root frame 1's DoAction
+		// (which runs AFTER that tick's pre-DoAction flush) only became
+		// eligible at the end of tick 2's dispatch: its first onEnterFrame
+		// came one frame after the root's, a constant off-by-one (N's
+		// injected probe reached "startgame" at frame 27 vs native/Ruffle 28).
+		// Probe: SWFRecomp/tests/wasm_probes/enterframe_count_injected_clip.
+		//
+		// s27 w1-exec-order: browser-WASM only HERE. OFFSCREEN marks at the END
+		// of its post-frame-func block below (after the Phase-3 advance, the
+		// SCRIPT drain that fires a stopped root's deferred onEnterFrame, the
+		// attach-init drain and the promote), the same slot as swf_core.c. Marked
+		// here, a clip created by any of those scripts missed the mark and first
+		// fired onEnterFrame one tick late in graphics only (Ruffle: the tick
+		// after creation, since createEmptyMovieClip runs its load frame at once
+		// -- construct_as_avm1_object(run_frame=true)). Fixture:
+		// regression/avm1_exec_order_dynamic_eligible.
+#ifndef OFFSCREEN_RENDER
+		// Phase 3 (s27 browser-advance-order): nested sprite children deferred
+		// from the pre-frame-func advance above, unless they ran early, then the
+		// SCRIPT drain -- the OFFSCREEN slot below. Before the eligibility mark,
+		// so a clip a Phase-3 script creates is marked this tick (the OFFSCREEN
+		// order). tagShowFrame no longer advances anything in this build.
+		if (!nested_early)
+		{
+			extern void advance_nested_sprite_frames(SWFAppContext* app_context);
+			advance_nested_sprite_frames(app_context);
+		}
+		actionDrainActionQueueByKind(app_context, AQ_KIND_SCRIPT);
+		// s28 browser-attached-goto: the OFFSCREEN slot's self-goto apply pass,
+		// for attachMovie'd roots and (s30 browser-timeline-self-goto) timeline
+		// sprites, as in CI: a sprite's own frame-script gotoAndPlay lands this
+		// tick instead of stuttering through the deferred path next tick.
+		{
+			extern void ng_apply_pending_sprite_self_gotos(SWFAppContext* app_context);
+			ng_apply_pending_sprite_self_gotos(app_context);
+		}
 		{
 			extern void actionMarkDynamicMCsEnterFrameEligible(void);
 			actionMarkDynamicMCsEnterFrameEligible();
 		}
+		// s28 browser-root-goto: a root goto left pending by this tick's scripts
+		// (a sprite script's `_root.gotoAndStop(n)` -> ng_executeGotoTagsOnly, or
+		// a deferred-goto arm) runs its target frame now -- OFFSCREEN's slot
+		// further down, after its input/socket pumps (the browser dispatches
+		// input at the top of the tick). processTimers runs it again after each
+		// batch of timer callbacks (timer.c).
+		ng_runPendingRootGoto(app_context);
+#endif
+#ifdef OFFSCREEN_RENDER
 
-		// Promote this tick's freshly-attached multi-frame clips to active so the
-		// pump advances them STARTING NEXT tick (PROGRESS #15). After the deferred
-		// attach-init drain (inside frame_func) so a clip's frame-1 this.stop()
-		// has applied before it is ever advanced. Mirrors swf_core.c.
-		{
-			extern void ng_promote_attached_playheads(void);
-			ng_promote_attached_playheads();
-		}
+		// (Attached-clip promotion moved below the SCRIPT drain, s26 n-levels.)
 
 		// Phase 3: advance nested sprite children (deferred from Phase 1
-		// via g_advance_defer_nested above).
+		// via g_advance_defer_nested above), unless it ran early (OFFSCREEN).
+#ifdef OFFSCREEN_RENDER
+		if (!nested_early)
+#endif
 		{
 			extern void advance_nested_sprite_frames(SWFAppContext* app_context);
 			advance_nested_sprite_frames(app_context);
@@ -1127,18 +1358,50 @@ void tagMain(SWFAppContext* app_context)
 		// that the recompiler-emitted in-frame drain didn't cover.
 		actionDrainActionQueueByKind(app_context, AQ_KIND_SCRIPT);
 
+#ifdef OFFSCREEN_RENDER
+		// s26 n-levels: run attachMovie frame-1 (attach-init) scripts queued
+		// after this tick's tagShowFrame drain -- by the drain just above, which
+		// is also where a stopped root's deferred _root.onEnterFrame fires
+		// (n-exec-order root-last). Only tagShowFrame drained AQ_KIND_ATTACH_INIT,
+		// so on a stopped root (no frame func; N's whole game) a clip attached
+		// from onEnterFrame never ran its frame-1 script. Ruffle runs it the
+		// same frame, after the attaching handler. Mirrors swf_core.c.
+		{
+			extern void ng_fire_pending_attach_inits(SWFAppContext*);
+			ng_fire_pending_attach_inits(app_context);
+		}
+
+		// Promote this tick's freshly-attached multi-frame clips to active so the
+		// pump advances them STARTING NEXT tick (PROGRESS #15). After the
+		// attach-init drains (tagShowFrame's and the one above) so a clip's
+		// frame-1 this.stop() has applied before it is ever advanced, and after
+		// the SCRIPT drain that fires a stopped root's deferred onEnterFrame: a
+		// clip that handler attached is promoted THIS tick and advances next
+		// frame, like Ruffle (promoted before it, N's particles ran one frame
+		// late in graphics only). Same slot as swf_core.c.
+		{
+			extern void ng_promote_attached_playheads(void);
+			ng_promote_attached_playheads();
+		}
+#endif
+
 		// Apply any sprite-frame-script gotoAndPlay that targeted its OWN sprite
 		// WITHIN this tick (#10). Sprite scripts only run in the drain above, so
 		// the manual flag is set too late for the advance passes; applying it here
 		// (rebuild to target, resume at target+1) avoids the one-tick-late goto +
 		// stutter the deferred top-of-loop path produces. Mirrors swf_core.c.
-		// OFFSCREEN_RENDER only (the graphics-native test mode); browser-WASM keeps
-		// the established deferred path — it is not covered by the CI suites and
-		// has its own delicate sprite-timing paths.
+		// OFFSCREEN_RENDER slot; browser-WASM calls the same pass earlier, after
+		// its own post-frame-func SCRIPT drain (above).
 #if defined(OFFSCREEN_RENDER)
 		{
 			extern void ng_apply_pending_sprite_self_gotos(SWFAppContext* app_context);
 			ng_apply_pending_sprite_self_gotos(app_context);
+		}
+		// Dynamic-MC enterFrame eligibility, OFFSCREEN slot (see the browser
+		// mark above): last of the post-frame-func steps, like swf_core.c.
+		{
+			extern void actionMarkDynamicMCsEnterFrameEligible(void);
+			actionMarkDynamicMCsEnterFrameEligible();
 		}
 #endif
 
@@ -1182,6 +1445,18 @@ void tagMain(SWFAppContext* app_context)
 		// the next tick sees is_playing=0 (from gotoAndStop), so funcs[target]
 		// never runs. Mirrors swf_core.c outer catch-up loop (line ~1195+).
 		// Key test: avm1/goto_frame_number.
+#ifdef SWF_BYTES_LOADED
+		// Truncated root SWF (verify_output SWF_BYTES_LOADED < header length):
+		// FP32 never wraps a root that has not finished loading; the playhead
+		// holds past the last loaded frame while onEnterFrame keeps ticking
+		// (swf/lzma_length_too_long). Cancel the recompiler-emitted natural wrap.
+		if (manual_next_frame && !goto_from_action && next_frame < current_frame
+		    && current_frame + 1 == g_frame_count)
+		{
+			manual_next_frame = 0;
+			next_frame = current_frame;
+		}
+#endif
 #ifdef OFFSCREEN_RENDER
 		// Phase 4 (TRANSFORMED_BY_SCRIPT_WRAP_BACK), ported from swf_core.c
 		// (~line 1257): promote a natural backward wrap that leaves stale
@@ -1227,55 +1502,7 @@ void tagMain(SWFAppContext* app_context)
 			}
 		}
 #endif
-		{
-			int _goto_retry_limit = 16;
-			while (goto_from_action && manual_next_frame && _goto_retry_limit-- > 0)
-			{
-				size_t original_frame = current_frame;
-				size_t target = next_frame;
-				manual_next_frame = 0;
-				goto_from_action = 0;
-
-				ng_display_clear_after(app_context, target);
-
-				catch_up_mode = 1;
-				if (target <= original_frame)
-				{
-					actionRewindCleanup(app_context);
-					catch_up_backward = 1;
-					catch_up_target = target;
-					for (size_t f = 0; f < target && f < g_frame_count; f++)
-					{
-						current_frame = f;
-						if (frame_funcs[f]) frame_funcs[f](app_context);
-					}
-					catch_up_mode = 0;
-					if (target < g_frame_count)
-					{
-						current_frame = target;
-						if (frame_funcs[target]) frame_funcs[target](app_context);
-					}
-					catch_up_backward = 0;
-					ng_display_cleanup_unplaced_after(app_context, target);
-				}
-				else
-				{
-					for (size_t f = original_frame + 1; f < target && f < g_frame_count; f++)
-					{
-						current_frame = f;
-						if (frame_funcs[f]) frame_funcs[f](app_context);
-					}
-					catch_up_mode = 0;
-					if (target < g_frame_count)
-					{
-						current_frame = target;
-						if (frame_funcs[target]) frame_funcs[target](app_context);
-					}
-				}
-				current_frame = target;
-				g_deferred_root_goto = 0;
-			}
-		}
+		ng_runPendingRootGoto(app_context);
 
 		// Process deferred failed-load state and direct loadMovie inits
 		// queued by this tick's frame/sprite scripts. Mirrors swf_core.c
@@ -1335,6 +1562,10 @@ void tagMain(SWFAppContext* app_context)
 			processLocalConnectionMessages(app_context);
 			actionFlushPendingOnLoads(app_context);
 		}
+		// s27 w2-timers-land: a root goto issued by one of the callbacks above
+		// (timer, LoadVars onData, LocalConnection, ...) runs its target frame
+		// now, as Flash does, instead of being dropped when the root is stopped.
+		ng_runPendingRootGoto(app_context);
 
 		// Drain MCL pending loads queued during frame scripts / timers /
 		// onLoadInit chains. Mirrors swf_core.c lines ~1336-1345.
@@ -1459,6 +1690,12 @@ void tagMain(SWFAppContext* app_context)
 			extern size_t actionActionQueuePending(void);
 			if (actionActionQueuePending() > 0)
 				actionDrainAllInPriorityOrder(app_context);
+		}
+		// s26 n-exec-order: never carry a deferred root onEnterFrame across
+		// the tick boundary (tick with no drain at all after the flush).
+		{
+			extern void actionFireDeferredRootEnterFrame(SWFAppContext*);
+			actionFireDeferredRootEnterFrame(app_context);
 		}
 #ifndef OFFSCREEN_RENDER
 		// Browser-WASM: promote this tick's attachMovie'd clips so the pump above
@@ -1708,6 +1945,7 @@ void ng_predeclareChildBitmaps(void)
 
 void swfStart(SWFAppContext* app_context)
 {
+	ng_setStubAppContext(app_context);
 	// Multi-SWF render slice: fold every linked child movie's geometry and
 	// style arrays into the root's, so what the renderer uploads below covers
 	// all of them. No-op unless a child movie carries render tables.
@@ -1745,6 +1983,7 @@ void swfStart(SWFAppContext* app_context)
 	context->bitmap_data_size = app_context->bitmap_data_size;
 	context->cxform_data = app_context->cxform_data;
 	context->cxform_data_size = app_context->cxform_data_size;
+	actionTextFieldCxSetApp(app_context);  // s26 w2-text-cx-jpeg3: EditText colour transform
 
 	// Allocate stack into app_context (use system malloc, not heap - stack is allocated before heap_init)
 	app_context->stack = (char*) malloc(INITIAL_STACK_SIZE);
@@ -1879,16 +2118,22 @@ void swfStart(SWFAppContext* app_context)
 
 	tagInit(app_context);
 
-#ifdef OFFSCREEN_RENDER
 	// Set root movieclip as default execution context (for 'this' resolution).
 	// Mirrors swf_core.c / swf_headless.c. Without this g_current_context is
 	// NULL when frame_0 runs, breaking actions that resolve through the
 	// current MC (e.g., DefineFunction / SetVariable inside imported SWFs).
+	// Every graphics build, not just OFFSCREEN_RENDER: in browser-WASM a NULL
+	// context made each root-frame DefineFunction capture base_clip=NULL, so
+	// the SWF6+ closure switch never fired and _root-defined functions read
+	// their free variables from the CALLER's clip. N's "play game" button
+	// (on(release) inside MenuMC) -> gui.Display(GUI_PLAYMENU) saw
+	// GUI_LAST_STRING_INDEX as undefined and took the text-bar branch.
+	// Fixtures: regression/avm1_closure_base_clip_root_frame (CI) +
+	// wasm_probes/closure_base_clip_root_frame (browser config).
 	{
 		extern MovieClip root_movieclip;
 		actionSetCurrentContext(&root_movieclip);
 	}
-#endif
 
 	tagMain(app_context);
 

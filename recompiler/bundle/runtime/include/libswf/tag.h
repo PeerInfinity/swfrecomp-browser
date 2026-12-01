@@ -125,31 +125,6 @@ void tagSetCacheAsBitmap(SWFAppContext* app_context, size_t depth, u8 on);
 void tagSetVisible(SWFAppContext* app_context, size_t depth, u8 visible);
 void tagSetFilterHighlight(SWFAppContext* app_context, size_t depth,
     double r, double g, double b, double a);
-void tagSetFilterColorMatrix(SWFAppContext* app_context, size_t depth, const float* matrix20);
-void tagSetFilterConvolution(SWFAppContext* app_context, size_t depth,
-    u8 matrixX, u8 matrixY, const float* matrix, float divisor, float bias,
-    u8 preserve_alpha, u8 clamp, u8 def_r, u8 def_g, u8 def_b, u8 def_a);
-void tagSetFilterGradient(SWFAppContext* app_context, size_t depth,
-    u8 type, u8 count, const u32* colors, const float* alphas, const u8* ratios,
-    float blur_x, float blur_y, float angle, float distance, float strength,
-    u8 quality, u8 flags);
-// Extended filter data accessor (returns pointer to static data or NULL)
-typedef struct ExtFilterData {
-    u8 type;          // 5=convolution, 6=colormatrix, 7=gradientglow, 8=gradientbevel
-    float cm_matrix[20];
-    u8 conv_mx, conv_my;
-    float conv_matrix[25];
-    float conv_divisor, conv_bias;
-    u8 conv_preserve_alpha, conv_clamp;
-    u8 conv_color_r, conv_color_g, conv_color_b, conv_color_a;
-    u8 grad_count;
-    u32 grad_colors[16];
-    float grad_alphas[16];
-    u8 grad_ratios[16];
-    float blur_x, blur_y, angle, distance, strength;
-    u8 quality, flags;
-} ExtFilterData;
-const ExtFilterData* ng_getExtFilterDataByDepth(size_t depth);
 
 // Multi-filter list: stores ALL SWF-authored filters per display entry
 typedef struct FilterListEntry {
@@ -183,6 +158,7 @@ typedef struct FilterListData {
 } FilterListData;
 
 void tagBeginFilterList(SWFAppContext* app_context, size_t depth, u8 count);
+void tagBeginFilterListAt(SWFAppContext* app_context, size_t depth, FilterListData* fl);
 void tagAddSimpleFilter(SWFAppContext* app_context, size_t depth,
     u8 type, double blur_x, double blur_y, u8 quality, u8 flags,
     double r, double g, double b, double a, double strength,
@@ -198,6 +174,8 @@ void tagAddGradientFilter(SWFAppContext* app_context, size_t depth,
     float blur_x, float blur_y, float angle, float distance, float strength,
     u8 quality, u8 flags);
 void tagEndFilterList(SWFAppContext* app_context, size_t depth);
+void tagSetColorMatrixLive(SWFAppContext* app_context, size_t depth);
+void tagSetColorMatrixFolded(SWFAppContext* app_context, size_t depth, u32 plain_cxform_id);
 const FilterListData* ng_getFilterListDataByDepth(size_t depth);
 void tagSetInstanceName(SWFAppContext* app_context, size_t depth, const char* name);
 void tagRemoveObject(SWFAppContext* app_context, size_t depth);
@@ -242,6 +220,11 @@ void tagDefineFontMetrics(SWFAppContext* app_context, u16 font_id,
     s16 ascent, s16 descent, s16 leading, int em_square,
     const u16* code_table, const s32* advance_table, size_t glyph_count);
 void tagDefineFontGlyphBase(u16 font_id, size_t glyph_base);
+// DefineFont2/3 kerning table: count triples (left_code, right_code,
+// adjustment in EM units), sorted by (left << 16 | right).
+void tagDefineFontKerning(u16 font_id, const s32* pairs, size_t count);
+// s30 w2-rm-avm1-gnash-land: DefineFont2/3 SmallText flag (textWidth ceil).
+void tagDefineFontSmallText(u16 font_id);
 // `deblocking` is the tag's VideoFlagsDeblocking field (UB[3]) — a
 // VIDEO_DEBLOCK_* value from actionmodern/video_codec.h.
 void tagDefineVideoStream(SWFAppContext* app_context, u16 char_id, u16 width, u16 height,
@@ -249,11 +232,19 @@ void tagDefineVideoStream(SWFAppContext* app_context, u16 char_id, u16 width, u1
 void tagVideoFrame(SWFAppContext* app_context, u16 char_id, u16 frame_num,
     const unsigned char* payload, size_t payload_size);
 void tagRegisterExport(SWFAppContext* app_context, const char* name, size_t char_id);
+void tagExportDeferToFrame(SWFAppContext* app_context, const char* name);
+void tagExportFrameReached(SWFAppContext* app_context, const char* name);
+size_t ng_lookupExportForMovieReached(const char* name, u8 movie_id);
 void tagImportCharacter(SWFAppContext* app_context, size_t local_char_id, const char* export_name);
 
 // Run a DoInitAction script, guarded by once-per-character-id.
 // Used for DoInitAction tags inside DefineSprite definitions.
 void tagDoInitActionGuarded(SWFAppContext* app_context, size_t char_id, frame_func action);
+void tagDoInitActionFrame(SWFAppContext* app_context, size_t char_id, frame_func action);
+void tagDoInitActionFrameLate(SWFAppContext* app_context, size_t char_id, frame_func action, size_t def_frame);
+void tagDrainGotoInitActions(SWFAppContext* app_context, int force);
+void tagGotoInitCapture(int enter);
+void tagGotoInitTimerPass(int enter);
 
 // Forward declaration (defined in actionmodern/action.h)
 typedef struct MovieClip MovieClip;
@@ -332,6 +323,10 @@ int32_t ng_getSoundDuration(u16 char_id);
 // `pixels` already has the emitting movie's base folded in.
 int ng_getBitmapMetadata(u16 char_id, const u8** out_pixels, size_t* out_size, u32* out_width, u32* out_height);
 void ng_registerBitmapMetadata(u16 char_id, const u8* pixels, size_t size, u32 width, u32 height);
+// CPU access to a timeline bitmap by its registration index (= renderer upload
+// order = the recompiler's bitmap-fill style id), root movie only. Used by the
+// CPU bitmap-fill arm in avm2_cpu_raster.c (AVM1 BitmapData.draw()).
+int ng_getBitmapByIndex(u32 idx, const u8** out_pixels, u32* out_width, u32* out_height);
 extern u8 g_current_movie_id;
 void ng_on_place_object2(SWFAppContext* app_context, size_t depth, size_t char_id);
 void ng_on_remove_object(SWFAppContext* app_context, size_t depth);
@@ -379,6 +374,7 @@ void ng_ensureDisplayListSize(SWFAppContext* app_context, size_t depth);
 // registered holder of pointers into it, then FREEs. Raw FREE() strands them.
 void ng_freeSpriteDL(SWFAppContext* app_context, DisplayObject* base, size_t cap);
 void ng_gotoFrameCurrentSprite(u16 frame);
+void ng_setStubAppContext(SWFAppContext* app_context);
 void ng_record_sprite_self_goto(DisplayObject* obj);
 void ng_apply_pending_sprite_self_gotos(SWFAppContext* app_context);
 size_t ng_getSpriteFrameCount(void);
@@ -387,8 +383,13 @@ size_t ng_findDisplayEntryByName(const char* name);
 // Returns: 0=not found, 1=non-sprite (shape/text), 2=sprite (name written to out_name)
 int ng_findRootChildAtSWFDepth(size_t swf_depth, char* out_name, size_t out_name_size);
 size_t ng_findChildEntryDepth(const char* parent_name, const char* child_name);
-void ng_updateDisplayDepth(const char* name, int new_as_depth);
+void ng_updateDisplayDepth(SWFAppContext* app_context, const char* name, int new_as_depth);
 void ng_swapDisplayDepths(const char* name1, const char* name2);
+// Non-root clips: depth move / removal in the PARENT sprite's own list (the
+// by-name functions above only see the global display_list). 1 = handled.
+DisplayObject* ng_nestedDLSlotOf(MovieClip* mc, size_t* out_idx);
+int ng_nestedUpdateDisplayDepth(SWFAppContext* app_context, MovieClip* mc, int new_as_depth);
+int ng_nestedRemoveDisplayEntry(MovieClip* mc);
 void ng_renameDisplayEntry(const char* old_name, const char* new_name);
 void ng_display_clear_after(SWFAppContext* app_context, size_t target_frame);
 int ng_isSpriteAtDepth(size_t depth);
@@ -631,6 +632,9 @@ int ng_hitTestShapeFromDL(DisplayObject* dl, size_t dl_max,
     double ma, double mb, double mc, double md, double mtx, double mty,
     double test_x, double test_y);
 void ng_record_button(size_t char_id);
+// Doubling growth for the per-definition registries (ng_shared.c). Zero-fills
+// the new tail; 0 only on OOM (the caller then drops the entry).
+int ng_table_grow(void** table, size_t* cap, size_t elem, size_t initial);
 void ng_record_textfield_props(SWFAppContext* app_context, size_t char_id,
     const char* plain_text, const char* raw_html_text, u32 text_color,
     u16 font_id, u16 font_height, s16 max_length,
@@ -644,6 +648,10 @@ void ng_record_font_metrics(SWFAppContext* app_context, u16 font_id,
     s16 ascent, s16 descent, s16 leading, int em_square,
     const u16* code_table, const s32* advance_table, size_t glyph_count);
 void ng_record_font_glyph_base(u16 font_id, size_t glyph_base);
+void ng_record_font_kerning(u16 font_id, const s32* pairs, size_t count);
+void ng_record_font_small_text(u16 font_id);
+void ng_setSmallTextCeilMode(int mode);
+s32 ng_font_kerning_by_idx(int font_idx, u16 left, u16 right);
 int ng_find_font_with_metrics(u16 font_id);
 int ng_font_find_glyph(int font_idx, u16 code_point);
 size_t ng_font_get_glyph_base(int font_idx);
@@ -651,6 +659,7 @@ int ng_font_is_builtin(int font_idx);
 int ng_font_get_metrics(int font_idx, s16* ascent, s16* descent, int* em_square);
 s32 ng_font_glyph_advance_by_idx(int font_idx, int glyph_idx);
 void ng_setTabStops(const int* stops_twips, int count, u16 font_height);
+int actionTextFieldTabStopsTwips(void* mc, int* out, int max);
 void ng_clearTabStops(void);
 // `scroll_lines` is the field's AVM1 `scroll` property minus one — the number
 // of whole lines scrolled off the top of the view. 0 for an unscrolled field.

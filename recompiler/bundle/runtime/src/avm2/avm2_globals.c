@@ -791,6 +791,26 @@ static Avm2Value object_proto_property_is_enumerable(Avm2Activation* act)
 	}
 	const Avm2String* name = avm2_coerce_to_string(ctx, act->args[0]);
 	Avm2Object* obj = act->this_val.u.obj;
+	// E4X 13.4.4.30 / 13.5.4.18: an XML reports only "0"; an XMLList reports
+	// its own indices (e4x/XML/e13_4_4_30, e4x/XMLList/e13_5_4_18; FP32).
+	if (avm2_xml_ext_of(act->this_val) != NULL)
+	{
+		return avm2_bool(name->len == 1 && name->utf8[0] == '0');
+	}
+	{
+		Avm2XmlListExt* le = avm2_xmllist_ext_of(act->this_val);
+		if (le != NULL)
+		{
+			uint64_t li = 0;
+			if (name->len == 0 || name->len > 10) return avm2_bool(false);
+			for (uint32_t i = 0; i < name->len; i++)
+			{
+				if (name->utf8[i] < '0' || name->utf8[i] > '9') return avm2_bool(false);
+				li = li * 10 + (uint64_t) (name->utf8[i] - '0');
+			}
+			return avm2_bool(li < le->count);
+		}
+	}
 	// Array index?
 	if (obj->kind == AVM2_OBJ_ARRAY && name->len > 0 && name->len <= 10)
 	{
@@ -994,7 +1014,8 @@ static Avm2Value point_to_string(Avm2Activation* act)
 // ---- flash.geom.Point full method surface -------------------------------
 // FlashPunk uses add/clone/distance/normalize/equals/length heavily; the
 // upstream `point` test covers add/subtract/distance/equals/clone/interpolate/
-// length/normalize/offset/polar. Ported from Ruffle globals/flash/geom/point.rs.
+// length/normalize/offset/polar. Ported from Ruffle globals/flash/geom/point.rs
+// (now core/src/avm2/globals/flash/geom/Point.as).
 // x/y are slots[1]/[2] on the sealed class (see point_init).
 
 static double point_num(Avm2Context* ctx, Avm2Object* o, int slot)
@@ -1376,7 +1397,7 @@ static Avm2Value global_unescape(Avm2Activation* act)
 // unreserved set is only [0-9A-Za-z], and both stop at the first NUL.
 // (globals/flash/utils.rs; graded by the avm2 `escape_multi_byte` test.)
 
-// Flash's lenient UTF-8 decode (ruffle_wstr utils.rs DecodeAvmUtf8), used on a
+// Flash's lenient UTF-8 decode (ruffle_wstr wstr/src/utils.rs DecodeAvmUtf8), used on a
 // run of decoded %XX bytes. It differs from strict UTF-8 in three ways: a
 // malformed or truncated sequence yields its LEAD BYTE as a Latin-1 code point
 // and consumes exactly one byte, sequences in the surrogate range are kept
@@ -1555,11 +1576,42 @@ static Avm2Value uri_encode(Avm2Activation* act, int keep_reserved, const char* 
 {
 	Avm2Context* ctx = act->ctx;
 	const Avm2String* s = uri_arg_string(act);
-	char* out = avm2_alloc(ctx, s->len * 3 + 1);
+	// x6: the SWF<=10 surrogate-pair arm below turns 4 bytes into up to
+	// 7 escaped octets (21 chars).
+	char* out = avm2_alloc(ctx, s->len * 6 + 1);
 	uint32_t n = 0;
 	for (uint32_t i = 0; i < s->len; i++)
 	{
 		unsigned char c = (unsigned char) s->utf8[i];
+		// FP's SWF<=10 surrogate-pair bug (avm2/encode_uri_surrogate_pair_swf10,
+		// FP32-confirmed; Ruffle #21226 does not model it): the pair (hi, lo)
+		// is encoded as the code point ((lo-0xDC00) << 16) + ((hi-0xD800) << 10)
+		// in the 1..6-byte UTF-8 form, followed by a stray %00. SWF11+ encodes
+		// the real astral code point.
+		if (c >= 0xF0 && c <= 0xF4 && i + 3 < s->len && ctx->swf_version <= 10)
+		{
+			uint32_t cp = ((uint32_t) (c & 0x07) << 18)
+			            | ((uint32_t) ((unsigned char) s->utf8[i + 1] & 0x3F) << 12)
+			            | ((uint32_t) ((unsigned char) s->utf8[i + 2] & 0x3F) << 6)
+			            | (uint32_t) ((unsigned char) s->utf8[i + 3] & 0x3F);
+			uint32_t u = cp - 0x10000;
+			uint32_t v = ((u & 0x3FF) << 16) + ((u >> 10) << 10);
+			unsigned char oct[7];
+			uint32_t on;
+			if (v < 0x80) { oct[0] = (unsigned char) v; on = 1; }
+			else
+			{
+				on = v < (1u << 11) ? 2 : v < (1u << 16) ? 3 : v < (1u << 21) ? 4
+				   : v < (1u << 26) ? 5 : 6;
+				for (uint32_t k = on - 1; k > 0; k--) { oct[k] = (unsigned char) (0x80 | (v & 0x3F)); v >>= 6; }
+				oct[0] = (unsigned char) (((0xFF00u >> on) & 0xFF) | v);
+			}
+			oct[on++] = 0;
+			for (uint32_t k = 0; k < on; k++)
+				n += (uint32_t) snprintf(out + n, 4, "%%%02X", oct[k]);
+			i += 3;
+			continue;
+		}
 		// ECMA-262 §15.1.3.1 step 8: an unpaired surrogate is not encodable
 		// and raises URIError. Our storage is WTF-8, so a lone surrogate is
 		// visible right here as ED A0..BF xx — a byte pattern strict UTF-8
@@ -1991,9 +2043,9 @@ static Avm2Value global_describe_type_utils(Avm2Activation* act)
 // ---------------------------------------------------------------------------
 //
 // Ruffle splits this in two and we mirror the split verbatim:
-//   * globals/avmplus.rs describe_type_json — a plain Object holding the
+//   * core/src/avm2/globals/avmplus.rs describe_type_json — a plain Object holding the
 //     class's traits ({name, isDynamic, isFinal, isStatic, traits{...}}),
-//   * globals/avmplus.as describeType       — pure AS that walks that object
+//   * core/src/avm2/globals/avmplus.as describeType       — pure AS that walks that object
 //     into an E4X <type>, then calls describeTypeJSON a SECOND time with
 //     USE_ITRAITS to build the nested <factory>.
 //
@@ -2005,7 +2057,7 @@ static Avm2Value global_describe_type_utils(Avm2Activation* act)
 // from_avmplus/regress/bug_539328 compares the raw toString(), and because
 // ATTRIBUTE order is never normalized by the tests' normalizeXML() helper.
 //
-// Not modelled yet (see SWFRecompDocs/plans/session13-fanout-reports/
+// Not modelled yet (see SWFRecomp-CC-history:SWFRecompDocs/plans/session13-fanout-reports/
 // wave1-t7-describetype.md): ABC trait metadata (P3) and a typed descriptor
 // for the flash.* builtin surface (P4). Builtin members therefore report
 // returnType/type "*" and no parameters, which is why the avm2/all_classes/*
@@ -6884,7 +6936,7 @@ static void register_security(Avm2Context* ctx)
 }
 
 // flash.system.Capabilities — all-static, all read-only. Every value mirrors
-// Ruffle's (globals/flash/system/Capabilities.as + capabilities.rs), which is
+// Ruffle's (core/src/avm2/globals/flash/system/Capabilities.as + capabilities.rs), which is
 // itself a fixed "Flash Player on Windows" profile; nothing here inspects the
 // host. The Tamarin tests that need this class only read `playerType` and
 // branch on it being 'AVMPlus' (the Tamarin *shell*), so any player value takes
@@ -7396,7 +7448,7 @@ static Avm2Value crypto_generate_random_bytes(Avm2Activation* act)
 }
 
 // flash.system.Worker / WorkerDomain state machine (s24 w2-avm2-small-natives),
-// a port of Ruffle avm2/object/worker_object.rs + globals/flash/system/
+// a port of Ruffle core/src/avm2/object/worker_object.rs + core/src/avm2/globals/flash/system/
 // worker.rs + worker_domain.rs. Only the primordial worker ever runs code: a
 // background worker is a state record (new -> running -> terminated) whose
 // changes are announced by avm2_worker_poll, called once per tick from
@@ -7875,6 +7927,7 @@ typedef struct Avm2UrlRequestExt
 	Avm2Value data;
 	Avm2Value content_type;
 	Avm2Value request_headers;
+	Avm2Value digest;   // URLRequest.digest (signed-RSL load; s29 disposition audit)
 } Avm2UrlRequestExt;
 
 static int str_eq_lit(const Avm2String* s, const char* lit)
@@ -7907,6 +7960,21 @@ static Avm2Value urlreq_ctor(Avm2Activation* act)
 	e->content_type = avm2_string(avm2_string_from_literal(ctx,
 		"application/x-www-form-urlencoded"));
 	e->request_headers = avm2_null();
+	e->digest = avm2_null();
+	return avm2_undefined();
+}
+
+// URLRequest.digest: stored verbatim. A load that carries one is a signed-RSL
+// (.swz) fetch; see avm2_display.c ul_start_load for what FP32 does with it.
+static Avm2Value urlreq_get_digest(Avm2Activation* act)
+{ Avm2UrlRequestExt* e = urlreq_ext(act); return e ? e->digest : avm2_null(); }
+
+static Avm2Value urlreq_set_digest(Avm2Activation* act)
+{
+	Avm2UrlRequestExt* e = urlreq_ext(act);
+	if (e && act->argc > 0)
+		e->digest = val_is_nullish(act->args[0]) ? avm2_null()
+			: avm2_string(avm2_coerce_to_string(act->ctx, act->args[0]));
 	return avm2_undefined();
 }
 
@@ -8220,6 +8288,22 @@ static Avm2Value net_navigate_to_url(Avm2Activation* act)
 #define net_navigate_to_url net_noop
 #endif
 
+// allowNetworking gates (globals/flash/net.rs): navigateToURL is refused
+// under internal AND none, sendToURL under none only. Both before any
+// argument is read.
+static Avm2Value net_navigate_to_url_gated(Avm2Activation* act)
+{
+	avm2_networking_gate(act->ctx, AVM2_NET_INTERNAL, "navigateToURL", 0);
+	return net_navigate_to_url(act);
+}
+
+static Avm2Value net_send_to_url(Avm2Activation* act)
+{
+	avm2_networking_gate(act->ctx, AVM2_NET_NONE, "sendToURL", 0);
+	return net_noop(act);
+}
+
+
 static Avm2Value net_get_zero(Avm2Activation* act){ (void)act; return avm2_integer(0); }
 static Avm2Value net_get_null(Avm2Activation* act){ (void)act; return avm2_null(); }
 static Avm2Value net_get_true(Avm2Activation* act){ (void)act; return avm2_bool(1); }
@@ -8325,7 +8409,7 @@ static void register_net(Avm2Context* ctx)
 	avm2_builtin_add_getset(ctx, req, "data", urlreq_get_data, urlreq_set_data);
 	avm2_builtin_add_getset(ctx, req, "contentType", urlreq_get_ctype, urlreq_set_ctype);
 	avm2_builtin_add_getset(ctx, req, "requestHeaders", urlreq_get_headers, urlreq_set_headers);
-	avm2_builtin_add_getset(ctx, req, "digest", net_get_null, net_noop);
+	avm2_builtin_add_getset(ctx, req, "digest", urlreq_get_digest, urlreq_set_digest);
 
 	// flash.net.URLRequestMethod / URLLoaderDataFormat / URLRequestHeader
 	Avm2Class* rm = avm2_builtin_class(ctx, "flash.net", "URLRequestMethod",
@@ -8401,8 +8485,8 @@ static void register_net(Avm2Context* ctx)
 
 	// Package-level functions.
 	builtin_add_global_fn_ns(ctx, "flash.net", "navigateToURL",
-	                         net_navigate_to_url);
-	builtin_add_global_fn_ns(ctx, "flash.net", "sendToURL", net_noop);
+	                         net_navigate_to_url_gated);
+	builtin_add_global_fn_ns(ctx, "flash.net", "sendToURL", net_send_to_url);
 }
 
 static void register_application_domain(Avm2Context* ctx)
@@ -8676,6 +8760,7 @@ void avm2_builtin_add_flash_utils_fn(Avm2Context* ctx, const char* name,
 static Avm2Value global_fscommand(Avm2Activation* act)
 {
 	Avm2Context* ctx = act->ctx;
+	avm2_fscommand_gate(ctx);  // allowNetworking internal|none: #2149
 	if (act->argc < 1) return avm2_undefined();
 	const Avm2String* cmd = avm2_coerce_to_string(ctx, act->args[0]);
 	if (cmd->len == 4 && memcmp(cmd->utf8, "quit", 4) == 0)

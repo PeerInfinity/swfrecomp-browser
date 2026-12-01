@@ -28,6 +28,10 @@
 #include <stdlib.h>
 
 #include "avm2/avm2_cpu_raster.h"
+#ifdef SWF_AVM2
+#include <avm2/avm2_abc.h>
+#include <zlib.h>
+#endif
 
 // Resident recompiler geometry tables, defined in the generated draws.c and
 // linked into every build (both graphics and no-graphics — see verify_output.py
@@ -185,7 +189,8 @@ static double grad_t(uint32_t style_type, double gu, double gv,
 		double x = gu * 2.0 - 1.0, y = gv * 2.0 - 1.0;
 		return grad_spread(sqrt(x * x + y * y), spread);
 	}
-	// focal (0x13) — Ruffle's focal formula (render_webgpu.c focal_radial_t).
+	// focal (0x13) — Ruffle's focal formula (render_webgpu.c focal_radial_t;
+	// Ruffle render/wgpu/shaders/gradient.wgsl find_t).
 	double fx = focal_z;
 	double ux = gu * 2.0 - 1.0, uy = gv * 2.0 - 1.0;
 	double dx = fx - ux, dy = 0.0 - uy;
@@ -222,7 +227,176 @@ typedef struct {
 	// sampled linear ramp back to sRGB (linearRGB interpolation).
 	const uint8_t* ramp;
 	int linear_out;
+	// Bitmap fill (0x40-0x43, s26 w2-tail-bitmap-draw). Straight RGBA8
+	// texels; (ia..ity) map shape twips -> bitmap px.
+	const uint8_t* bmp;
+	int bmp_w, bmp_h, bmp_repeat, bmp_smooth;
+	// Flash mipmap (s27 w2b-jpeg-refine): when > 0, `bmp` is the 2^bmp_mip
+	// box-reduced level (cpu_bmp_mip_level), u/v are scaled by bmp_mip_scale
+	// and the bilinear weights TRUNCATE (measured on gnash BitmapDataDraw).
+	int bmp_mip;
+	double bmp_mip_scale;
 } RasterCtx;
+
+// libswf/tag.c (declared in libswf/tag.h, which this TU does not include).
+int ng_getBitmapByIndex(uint32_t idx, const uint8_t** out_pixels,
+                        uint32_t* out_width, uint32_t* out_height);
+
+#ifdef SWF_AVM2
+// AVM2 embedded bitmap `i` (emission order = the recompiler's bitmap-fill style
+// id) as straight RGBA. A zlib-DEFLATEd table entry (z_len != 0) is inflated
+// once and cached for the run; the GPU static-bitmap upload (avm2_display.c
+// avm2_render_init) and the CPU bitmap-fill arm below share the cache.
+const uint8_t* avm2_cpu_raster_embedded_rgba(uint32_t i, uint32_t* out_w, uint32_t* out_h)
+{
+	static const uint8_t** s_px = NULL;
+	static uint32_t s_n = 0;
+	if (i >= avm2_generated_bitmap_count) return NULL;
+	const Avm2BitmapData* eb = &avm2_generated_bitmaps[i];
+	if (eb->rgba == NULL || eb->width == 0 || eb->height == 0) return NULL;
+	*out_w = eb->width; *out_h = eb->height;
+	if (eb->z_len == 0) return eb->rgba;
+	if (s_n < avm2_generated_bitmap_count)
+	{
+		const uint8_t** grown = (const uint8_t**) realloc((void*) s_px,
+			avm2_generated_bitmap_count * sizeof(*s_px));
+		if (grown == NULL) return NULL;
+		for (uint32_t k = s_n; k < avm2_generated_bitmap_count; k++) grown[k] = NULL;
+		s_px = grown; s_n = avm2_generated_bitmap_count;
+	}
+	if (s_px[i] == NULL)
+	{
+		uLongf n = (uLongf) eb->width * eb->height * 4;
+		uint8_t* d = (uint8_t*) malloc(n);
+		if (d != NULL && uncompress(d, &n, eb->rgba, eb->z_len) != Z_OK)
+		{ free(d); d = NULL; }
+		s_px[i] = d;   // a failed inflate is retried next call (rare)
+	}
+	return s_px[i];
+}
+#endif
+
+static inline uint32_t bmp_texel(const RasterCtx* R, int x, int y)
+{
+	if (R->bmp_repeat) {
+		x %= R->bmp_w; if (x < 0) x += R->bmp_w;
+		y %= R->bmp_h; if (y < 0) y += R->bmp_h;
+	} else {
+		if (x < 0) x = 0; if (x >= R->bmp_w) x = R->bmp_w - 1;
+		if (y < 0) y = 0; if (y >= R->bmp_h) y = R->bmp_h - 1;
+	}
+	const uint8_t* p = R->bmp + ((size_t) y * R->bmp_w + x) * 4;
+	return ((uint32_t) p[3] << 24) | ((uint32_t) p[0] << 16) | ((uint32_t) p[1] << 8) | p[2];
+}
+
+// Flash Player mipmaps a SMOOTHED bitmap that is drawn minified: it box-reduces
+// the bitmap by 2 per level while both dimensions are even (Adobe: "use even
+// dimensions, ideally powers of two, for mipmapping"), each channel the
+// TRUNCATED mean of the 2x2 texels, and samples the chosen level bilinearly
+// with truncating weights. Measured (s27 w2b-jpeg-refine) on
+// from_gnash/misc-ming.all/BitmapDataDraw line 284: the 170x170 JPEG (IJG v7+
+// Flash decode) drawn through a 0x40 fill at 1.25 x 2.5 texels/pixel reads
+// 0x014400 in Flash Player 15 and 32 only as level 1 (85x85) + truncating
+// bilinear; full-res bilinear gives 0x004600 / 0x014700, rounding variants
+// 0x024401 / 0x034402. Level = floor(log2(max texels per pixel)), the GPU LOD
+// rule, capped by the evenness chain. Cache: a few levels, keyed by the source
+// texel pointer + size (timeline / embedded bitmaps live for the whole run).
+#define CPU_BMP_MIP_CACHE 8
+static const uint8_t* cpu_bmp_mip_level(const uint8_t* src, int w, int h, int level,
+                                        int* out_w, int* out_h)
+{
+	static struct { const uint8_t* src; int w, h, level, ow, oh; uint8_t* px; } cache[CPU_BMP_MIP_CACHE];
+	static int next = 0;
+	for (int i = 0; i < CPU_BMP_MIP_CACHE; i++)
+		if (cache[i].px != NULL && cache[i].src == src && cache[i].w == w && cache[i].h == h
+		    && cache[i].level == level)
+		{ *out_w = cache[i].ow; *out_h = cache[i].oh; return cache[i].px; }
+	const uint8_t* cur = src;
+	uint8_t* owned = NULL;
+	int cw = w, ch = h;
+	for (int l = 0; l < level; l++)
+	{
+		int nw = cw / 2, nh = ch / 2;
+		uint8_t* d = (uint8_t*) malloc((size_t) nw * nh * 4);
+		if (d == NULL) { free(owned); return NULL; }
+		for (int y = 0; y < nh; y++)
+			for (int x = 0; x < nw; x++)
+			{
+				const uint8_t* a = cur + ((size_t) (2 * y) * cw + 2 * x) * 4;
+				const uint8_t* b = a + (size_t) cw * 4;
+				uint8_t* o = d + ((size_t) y * nw + x) * 4;
+				for (int k = 0; k < 4; k++)
+					o[k] = (uint8_t) ((a[k] + a[4 + k] + b[k] + b[4 + k]) >> 2);
+			}
+		free(owned);
+		owned = d; cur = d; cw = nw; ch = nh;
+	}
+	int slot = next; next = (next + 1) % CPU_BMP_MIP_CACHE;
+	free(cache[slot].px);
+	cache[slot].src = src; cache[slot].w = w; cache[slot].h = h; cache[slot].level = level;
+	cache[slot].ow = cw; cache[slot].oh = ch; cache[slot].px = owned;
+	*out_w = cw; *out_h = ch;
+	return owned;
+}
+
+// Pick the Flash mip level for a smoothed bitmap fill and swap it into R.
+// (ja,jb,jc,jd): d(u,v)/d(device x,y) in source texels.
+static void cpu_bmp_apply_mip(RasterCtx* R, double ja, double jb, double jc, double jd)
+{
+	R->bmp_mip = 0; R->bmp_mip_scale = 1.0;
+	if (!R->bmp_smooth) return;
+	double lx = sqrt(ja * ja + jb * jb), ly = sqrt(jc * jc + jd * jd);
+	double m = lx > ly ? lx : ly;
+	if (!(m >= 2.0)) return;
+	int level = 0, w = R->bmp_w, h = R->bmp_h;
+	while (m >= 2.0 && (w & 1) == 0 && (h & 1) == 0 && w >= 2 && h >= 2)
+	{ level++; m *= 0.5; w >>= 1; h >>= 1; }
+	if (level == 0) return;
+	int ow, oh;
+	const uint8_t* px = cpu_bmp_mip_level(R->bmp, R->bmp_w, R->bmp_h, level, &ow, &oh);
+	if (px == NULL) return;
+	R->bmp = px; R->bmp_w = ow; R->bmp_h = oh;
+	R->bmp_mip = level; R->bmp_mip_scale = 1.0 / (double) (1 << level);
+}
+
+static uint32_t bmp_sample(const RasterCtx* R, double u, double v)
+{
+	uint32_t c;
+	if (R->bmp_mip > 0) { u *= R->bmp_mip_scale; v *= R->bmp_mip_scale; }
+	if (!R->bmp_smooth) {
+		// Nearest: a pixel centre on (or within float noise of) a texel
+		// boundary takes the UPPER texel (floor of the exact coordinate), as
+		// Flash Player does. avm2/pixelbender_dithering (y scale exactly 1.5
+		// px/texel, so every third row is a tie) against its Flash Player
+		// golden (upstream 5128d3943, limit 32500): ties-to-lower 34301
+		// outliers, exact floor 9416, ties-to-upper 9413. (s26 chose
+		// ties-to-lower against the old Ruffle-made golden, 8614 vs 20153:
+		// Ruffle's GPU nearest sampler rounds these ties down; Flash doesn't.)
+		c = bmp_texel(R, (int) floor(u + 1e-6), (int) floor(v + 1e-6));
+	} else {
+		double fu = u - 0.5, fv = v - 0.5;
+		int x0 = (int) floor(fu), y0 = (int) floor(fv);
+		double tx = fu - x0, ty = fv - y0;
+		uint32_t q[4] = { bmp_texel(R, x0, y0), bmp_texel(R, x0 + 1, y0),
+		                  bmp_texel(R, x0, y0 + 1), bmp_texel(R, x0 + 1, y0 + 1) };
+		double acc[4] = { 0, 0, 0, 0 };
+		double wq[4] = { (1 - tx) * (1 - ty), tx * (1 - ty), (1 - tx) * ty, tx * ty };
+		for (int k = 0; k < 4; k++)
+			for (int ch = 0; ch < 4; ch++)
+				acc[ch] += wq[k] * (double) ((q[k] >> (24 - 8 * ch)) & 0xFF);
+		c = 0;
+		double rnd = R->bmp_mip > 0 ? 0.0 : 0.5;
+		for (int ch = 0; ch < 4; ch++) {
+			uint32_t b = (uint32_t) (acc[ch] + rnd); if (b > 255) b = 255;
+			c |= b << (24 - 8 * ch);
+		}
+	}
+	if (R->node_alpha < 0.999) {
+		uint32_t sa = (uint32_t) (((c >> 24) & 0xFF) * R->node_alpha + 0.5);
+		c = (c & 0x00FFFFFFu) | (sa << 24);
+	}
+	return c;
+}
 
 // sRGB EOTF^-1 for linearRGB gradient output (mirror render_webgpu.c fs_main).
 static inline double cpu_linear_to_srgb(double c)
@@ -442,7 +616,19 @@ static void raster_tri_aa(RasterCtx* R,
 			if (mask == 0) continue;
 
 			uint32_t straight;
-			if (!R->is_gradient)
+			if (R->bmp != NULL)
+			{
+				double qx = (double) px + 0.5, qy = (double) py + 0.5;
+				double w0 = ((bx - ax) * (qy - ay) - (by - ay) * (qx - ax)) * sgn;
+				double w1 = ((cx - bx) * (qy - by) - (cy - by) * (qx - bx)) * sgn;
+				double w2 = ((ax - cx) * (qy - cy) - (ay - cy) * (qx - cx)) * sgn;
+				double aA = w1 * inv_area, aB = w2 * inv_area, aC = w0 * inv_area;
+				double sx = aA * R->sx0 + aB * R->sx1 + aC * R->sx2;
+				double sy = aA * R->sy0 + aB * R->sy1 + aC * R->sy2;
+				straight = bmp_sample(R, R->ia * sx + R->ic * sy + R->itx,
+				                      R->ib * sx + R->id * sy + R->ity);
+			}
+			else if (!R->is_gradient)
 				straight = R->solid_argb;
 			else
 			{
@@ -523,7 +709,15 @@ static void raster_tri(RasterCtx* R,
 				continue;
 
 			uint32_t straight;
-			if (!R->is_gradient)
+			if (R->bmp != NULL)
+			{
+				double aA = w1 * inv_area, aB = w2 * inv_area, aC = w0 * inv_area;
+				double sx = aA * R->sx0 + aB * R->sx1 + aC * R->sx2;
+				double sy = aA * R->sy0 + aB * R->sy1 + aC * R->sy2;
+				straight = bmp_sample(R, R->ia * sx + R->ic * sy + R->itx,
+				                      R->ib * sx + R->id * sy + R->ity);
+			}
+			else if (!R->is_gradient)
 			{
 				straight = R->solid_argb;
 			}
@@ -586,10 +780,11 @@ void avm2_cpu_raster_shape(uint32_t* buf, int W, int H, int transparent,
 		uint32_t style_index  = sd[i0][3];
 		uint32_t style_type   = style_packed & 0xFFu;
 
-		// Only solid (0x00, incl. strokes) and gradients (0x10/0x12/0x13) this
-		// tranche. Bitmap fills (0x40-0x43) and anything else are skipped.
+		// Solid (0x00, incl. strokes), gradients (0x10/0x12/0x13) and bitmap
+		// fills (0x40-0x43); anything else is skipped.
 		int is_grad = ((style_type & 0xF0u) == 0x10u);
-		if (style_type != 0x00u && !is_grad) continue;
+		int is_bmp = ((style_type & 0xF0u) == 0x40u);
+		if (style_type != 0x00u && !is_grad && !is_bmp) continue;
 
 		// Shape-local twips vertices.
 		double sx[3], sy[3], dX[3], dY[3];
@@ -607,6 +802,58 @@ void avm2_cpu_raster_shape(uint32_t* buf, int W, int H, int transparent,
 		R.buf = buf; R.W = W; R.H = H;
 		R.node_alpha = node_alpha;
 		R.ramp = NULL; R.linear_out = 0;   // static path: use gradient_data row
+		R.bmp = NULL; R.bmp_mip = 0;
+
+		if (is_bmp)
+		{
+			uint32_t bid = style_index & 0xFFFFu;
+			uint32_t mid = (style_index >> 16) & 0xFFFFu;
+			const uint8_t* bp; uint32_t bw, bh;
+			int _ok = ng_getBitmapByIndex(bid, &bp, &bw, &bh);
+#ifdef SWF_AVM2
+			// AVM2 never runs defineBitmap: the style id indexes the
+			// embedded-bitmap table in emission order. Root movie only --
+			// resolve_shape_geom keeps a loaded child's bitmap-fill shapes
+			// (movie-local ids) out of the walk.
+			if (!_ok)
+			{
+				bp = avm2_cpu_raster_embedded_rgba(bid, &bw, &bh);
+				_ok = bp != NULL;
+			}
+#endif
+			if (!_ok || bw == 0 || bh == 0) continue;
+			R.bmp = bp; R.bmp_w = (int) bw; R.bmp_h = (int) bh;
+			R.bmp_repeat = (style_type == 0x40u || style_type == 0x42u);
+			R.bmp_smooth = (style_type == 0x40u || style_type == 0x41u);
+			R.is_gradient = 0;
+			R.sx0 = sx[0]; R.sy0 = sy[0];
+			R.sx1 = sx[1]; R.sy1 = sy[1];
+			R.sx2 = sx[2]; R.sy2 = sy[2];
+			const float* m = cpu_uninv_mat_table() + (size_t) mid * 16;
+			double _ia = m[0], _ib = m[1], _ic = m[4], _id = m[5];
+			double _itx = m[12], _ity = m[13];
+			double _det = _ia * _id - _ib * _ic;
+			if (_det == 0.0) continue;
+			double _inv = 1.0 / _det;
+			R.ia =  _id * _inv;  R.ib = -_ib * _inv;
+			R.ic = -_ic * _inv;  R.id =  _ia * _inv;
+			R.itx = (_ic * _ity - _id * _itx) * _inv;
+			R.ity = (_ib * _itx - _ia * _ity) * _inv;
+			// texels per device pixel: B (bitmap<-shape) * 20 * inv(W).
+			{
+				double wdet = wa * wd - wb * wc;
+				R.bmp_mip = 0; R.bmp_mip_scale = 1.0;
+				if (wdet != 0.0)
+				{
+					double k = 20.0 / wdet;
+					double sxx = wd * k, sxy = -wb * k, syx = -wc * k, syy = wa * k;
+					cpu_bmp_apply_mip(&R, R.ia * sxx + R.ic * sxy, R.ib * sxx + R.id * sxy,
+					                  R.ia * syx + R.ic * syy, R.ib * syx + R.id * syy);
+				}
+			}
+			raster_tri(&R, dX[0], dY[0], dX[1], dY[1], dX[2], dY[2]);
+			continue;
+		}
 
 		if (!is_grad)
 		{
@@ -671,7 +918,7 @@ void avm2_cpu_raster_tris(uint32_t* buf, int W, int H, int transparent,
 	RasterCtx R;
 	R.buf = buf; R.W = W; R.H = H;
 	R.node_alpha = node_alpha;
-	R.ramp = NULL; R.linear_out = 0;
+	R.ramp = NULL; R.linear_out = 0; R.bmp = NULL; R.bmp_mip = 0;
 
 	if (fill->kind == 2)
 	{
@@ -729,7 +976,7 @@ void avm2_cpu_raster_tris(uint32_t* buf, int W, int H, int transparent,
 // (morph_end_shape_data[morph_end_offset + n]); position = lerp(start, end,
 // ratio). SOLID fills lerp colour too: color_data[low16] (start) ->
 // morph_end_color_data[high16] (end). Gradient / stroke morph is deferred (see
-// avm2-vector-rendering-plan.md T6 RESULT) — those triangles are skipped.
+// SWFRecomp-CC-history:SWFRecompDocs/plans/avm2-vector-rendering-plan.md T6 RESULT) — those triangles are skipped.
 // Mirrors avm2_cpu_raster_shape's coverage + store path (the CPU twin of the
 // GPU avm2_render_morph).
 void avm2_cpu_raster_morph(uint32_t* buf, int W, int H, int transparent,
@@ -742,7 +989,7 @@ void avm2_cpu_raster_morph(uint32_t* buf, int W, int H, int transparent,
 	if (buf == NULL || W <= 0 || H <= 0 || vert_count < 3) return;
 	if (node_alpha <= 0.0) return;
 	if (ratio < 0.0) ratio = 0.0; else if (ratio > 1.0) ratio = 1.0;
-	// Ruffle morph_shape.rs weights: b weights END, a weights START (a+b=1).
+	// Ruffle core/src/display_object/morph_shape.rs weights: b weights END, a weights START (a+b=1).
 	double b_w = ratio, a_w = 1.0 - ratio;
 
 	const uint32_t (*sd)[4] = cpu_shape_table();
@@ -795,10 +1042,105 @@ void avm2_cpu_raster_morph(uint32_t* buf, int W, int H, int transparent,
 		RasterCtx R;
 		R.buf = buf; R.W = W; R.H = H;
 		R.node_alpha = node_alpha;
-		R.ramp = NULL; R.linear_out = 0;
+		R.ramp = NULL; R.linear_out = 0; R.bmp = NULL; R.bmp_mip = 0;
 		R.is_gradient = 0;
 		R.solid_argb = (a_out << 24) | (cr << 16) | (cg << 8) | cb;
 		raster_tri(&R, dX[0], dY[0], dX[1], dY[1], dX[2], dY[2]);
 	}
 	cpu_aa_end();
+}
+
+// ---------------------------------------------------------------------------
+// s27 w2-draw-cx-text: CPU TextField box (background + 1px border) for
+// BitmapData.draw(), shared by AVM2 (avm2_bitmap.c text_raster_core / the
+// draw walk) and AVM1 (action.c rasterizeMovieClipToBitmap). See the header.
+// Device-font rule (Ruffle draw_device_text_box, core/src/display_object/edit_text.rs:2845-2910, the
+// same snapping avm2_render_textbox's device arm uses): the transformed corners
+// are rounded to whole pixels, the background fills [x0,x0+w) x [y0,y0+h), and
+// the border is four independent 1px lines whose bottom-right corner pixel no
+// line inks. A non-axis-aligned box is filled by pixel-centre coverage of the
+// transformed quad (its border is not drawn: no corpus row needs it).
+// ---------------------------------------------------------------------------
+static void cpu_box_px(uint32_t* buf, int W, int H, int transparent,
+                       int x, int y, uint32_t src_pm)
+{
+	if (x < 0 || y < 0 || x >= W || y >= H) return;
+	size_t off = (size_t) y * (size_t) W + (size_t) x;
+	uint32_t o = cpu_blend_over(buf[off], src_pm);
+	if (!transparent) o |= 0xFF000000u;
+	buf[off] = o;
+}
+
+void avm2_cpu_raster_textbox(uint32_t* buf, int W, int H, int transparent,
+                             double ma, double mb, double mc, double md,
+                             double mtx, double mty,
+                             double x, double y, double w, double h,
+                             int has_bg, uint32_t bg_rgb,
+                             int has_border, uint32_t border_rgb,
+                             double node_alpha)
+{
+	if (buf == NULL || W <= 0 || H <= 0 || node_alpha <= 0.0) return;
+	if (!has_bg && !has_border) return;
+	if (!isfinite(ma) || !isfinite(mb) || !isfinite(mc) || !isfinite(md)
+	    || !isfinite(mtx) || !isfinite(mty)) return;
+	uint32_t a8 = f2b(node_alpha);
+	uint32_t bg_pm = cpu_premul((a8 << 24) | (bg_rgb & 0xFFFFFFu));
+	uint32_t bc_pm = cpu_premul((a8 << 24) | (border_rgb & 0xFFFFFFu));
+	const double EPS = 1e-9;
+	if (fabs(mb) < EPS && fabs(mc) < EPS && ma > 0.0 && md > 0.0)
+	{
+		double fx0 = ma * x + mtx, fy0 = md * y + mty;
+		double fx1 = ma * (x + w) + mtx, fy1 = md * (y + h) + mty;
+		int iw = (int) nearbyint(fx1 - fx0), ih = (int) nearbyint(fy1 - fy0);
+		int x0 = (int) nearbyint(fx0), y0 = (int) nearbyint(fy0);
+		if (has_bg)
+		{
+			int ya = y0 < 0 ? 0 : y0, yb = y0 + ih > H ? H : y0 + ih;
+			int xa = x0 < 0 ? 0 : x0, xb = x0 + iw > W ? W : x0 + iw;
+			for (int py = ya; py < yb; py++)
+				for (int px = xa; px < xb; px++)
+					cpu_box_px(buf, W, H, transparent, px, py, bg_pm);
+		}
+		if (has_border)
+		{
+			for (int px = x0; px <= x0 + iw; px++)          // top (keeps TR)
+				cpu_box_px(buf, W, H, transparent, px, y0, bc_pm);
+			for (int px = x0; px < x0 + iw; px++)           // bottom (no BR)
+				cpu_box_px(buf, W, H, transparent, px, y0 + ih, bc_pm);
+			for (int py = y0 + 1; py <= y0 + ih; py++)      // left (keeps BL)
+				cpu_box_px(buf, W, H, transparent, x0, py, bc_pm);
+			for (int py = y0 + 1; py < y0 + ih; py++)       // right (no BR)
+				cpu_box_px(buf, W, H, transparent, x0 + iw, py, bc_pm);
+		}
+		return;
+	}
+	if (!has_bg) return;
+	double det = ma * md - mb * mc;
+	if (det == 0.0) return;
+	double ia = md / det, ib = -mb / det, ic = -mc / det, id = ma / det;
+	double cxs[4] = { x, x + w, x, x + w }, cys[4] = { y, y, y + h, y + h };
+	double minx = 1e30, miny = 1e30, maxx = -1e30, maxy = -1e30;
+	for (int k = 0; k < 4; k++)
+	{
+		double px = ma * cxs[k] + mc * cys[k] + mtx;
+		double py = mb * cxs[k] + md * cys[k] + mty;
+		if (px < minx) minx = px;
+		if (px > maxx) maxx = px;
+		if (py < miny) miny = py;
+		if (py > maxy) maxy = py;
+	}
+	int px0 = (int) floor(minx), px1 = (int) ceil(maxx);
+	int py0 = (int) floor(miny), py1 = (int) ceil(maxy);
+	if (px0 < 0) px0 = 0;
+	if (py0 < 0) py0 = 0;
+	if (px1 > W) px1 = W;
+	if (py1 > H) py1 = H;
+	for (int py = py0; py < py1; py++)
+		for (int px = px0; px < px1; px++)
+		{
+			double ex = px + 0.5 - mtx, ey = py + 0.5 - mty;
+			double lx = ia * ex + ic * ey, ly = ib * ex + id * ey;
+			if (lx < x || lx >= x + w || ly < y || ly >= y + h) continue;
+			cpu_box_px(buf, W, H, transparent, px, py, bg_pm);
+		}
 }

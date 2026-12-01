@@ -860,6 +860,7 @@ static Avm2EditTextExt* edittext_of(Avm2Context* ctx, Avm2Object* obj)
 }
 
 static void et_relayout(Avm2Context* ctx, Avm2EditTextExt* et);
+static int32_t et_maxscroll(Avm2Context* ctx, Avm2EditTextExt* et);
 typedef struct Avm2StyleSheetExt Avm2StyleSheetExt;
 static Avm2StyleSheetExt* stylesheet_ext_of(Avm2Object* obj);
 static const struct Avm2TextFormatFields* stylesheet_style_for(
@@ -1345,10 +1346,33 @@ static void html_apply_class_style(Avm2Context* ctx, const Avm2EditTextExt* et,
 }
 
 // from_html: parse html into et->text/spans.
+// s30 w2-drift-smalls-land: an htmlText <img src> starts its Loader fetch
+// only when some character FOLLOWS the image in the parsed text. FP32
+// (w1-local-oracles/w1-drift-smalls html_img_loadcount, 2 identical runs):
+// one load per <img src> (adjacent identical images NOT merged, empty src
+// still loads) EXCEPT `<img src='a.jpg'><img src='b.jpg'>` with no text
+// around it, which starts 1. A trailing image (nothing after it) starts
+// none: that reproduces the probe AND the corpus count (avm2/
+// html_text_img_parsing: 98 <img src> parses, 3 trailing (`<img a><img b>`,
+// `<img src='m.jpg'>`, `A<img src='m.jpg'>`) -> 95 #2044 lines = golden).
+// Matches the golden TEXT too: a trailing image keeps no placeholder char.
+static void html_img_flush_pending_load(Avm2Context* ctx, uint16_t* pending,
+                                        uint32_t pending_len, uint32_t text_len)
+{
+	if (*pending == 0) return;
+	const HtmlImg* im = html_img_get(*pending);
+	*pending = 0;
+	if (im == NULL || text_len <= pending_len) return;
+	extern void avm2_html_img_load_started(Avm2Context*, const char*);
+	avm2_html_img_load_started(ctx, im->src);
+}
+
 static void spans_from_html(Avm2Context* ctx, Avm2EditTextExt* et,
                             const Avm2String* html, int is_multiline,
                             int condense_white)
 {
+	uint16_t pending_img = 0;     // last <img> whose load waits for a following char
+	uint32_t pending_img_len = 0; // text.len right after its placeholder
 	uint8_t swf_version = ctx->swf_version;
 	Avm2TextFormatFields default_format = et->default_format;
 	if (swf_version <= 6) is_multiline = 1;
@@ -1610,6 +1634,12 @@ static void spans_from_html(Avm2Context* ctx, Avm2EditTextExt* et,
 					img_format.present |= TFP_SIZE;
 					PUSH_TEXT_SPAN(" ", 1, &img_format);
 					et->spans[et->span_count - 1].img = html_img_intern(&img);
+					// This placeholder is a char that follows any pending image.
+					html_img_flush_pending_load(ctx, &pending_img, pending_img_len, text.len);
+					// s30 w2-drift-smalls-land: the load starts only once a
+					// character follows the image (see html_img_flush_pending_load).
+					pending_img = et->spans[et->span_count - 1].img;
+					pending_img_len = text.len;
 				}
 				skip_push = 1;
 				handle_end = 0;
@@ -1928,6 +1958,7 @@ static void spans_from_html(Avm2Context* ctx, Avm2EditTextExt* et,
 #undef ATTR
 	}
 
+	html_img_flush_pending_load(ctx, &pending_img, pending_img_len, text.len);
 	et->text = sb_take(ctx, &text);
 	et->original_html = NULL;
 	if (condense_white && ctx->swf_version >= 8)
@@ -2439,6 +2470,10 @@ static void edittext_init_common(Avm2Context* ctx, Avm2Object* obj,
 		et->read_only = (flags & AVM2_ETF_READ_ONLY) != 0;
 		et->no_select = (flags & AVM2_ETF_NO_SELECT) != 0;
 		et->border = (flags & AVM2_ETF_BORDER) != 0;
+		// s27 w1-text-glyph-fidelity: Ruffle EditText::from_swf_tag sets
+		// HAS_BACKGROUND from the tag's BORDER bit (edit_text.rs:306-309);
+		// the SWF tag has no separate background flag.
+		et->background = et->border;
 		et->was_static = (flags & AVM2_ETF_WAS_STATIC) != 0;
 		et->is_html = is_html;
 		et->device_font = (flags & AVM2_ETF_USE_OUTLINES) == 0;
@@ -2586,7 +2621,7 @@ void avm2_text_seed_from_tag(Avm2Context* ctx, Avm2Object* obj, uint16_t char_id
 }
 
 // ===========================================================================
-// Text layout engine (Ruffle html/layout.rs + font.rs measurement paths)
+// Text layout engine (Ruffle core/src/html/layout.rs + core/src/font.rs measurement paths)
 // ===========================================================================
 
 #define GUTTER 40  // twips (2px each side)
@@ -3018,7 +3053,7 @@ static EvalParams eval_params(const Avm2TextFormatFields* fmt)
 	return p;
 }
 
-// Ruffle Font::evaluate (font.rs:889):
+// Ruffle Font::evaluate (core/src/font.rs:889):
 //   kerning_enabled = has_kerning_info() && (font_type().is_device() || params.kerning)
 // A DEVICE face always kerns, whatever TextFormat.kerning says.
 static int kerning_enabled(const LFont* f, EvalParams p)
@@ -3507,9 +3542,9 @@ static void lc_newspan(LCtx* lc, const Avm2TextFormatFields* span)
 	}
 }
 
-// --- line wrapping (Ruffle html/line_wrapping.rs) ---
+// --- line wrapping (Ruffle core/src/html/line_wrapping.rs) ---
 
-// Ruffle ruffle_wstr::utils sets, ported verbatim.
+// Ruffle ruffle_wstr::utils sets (wstr/src/utils.rs swf_is_cjk_like etc.), ported verbatim.
 static int is_cjk_like(uint32_t c)
 {
 	return c >= 0x2300;
@@ -4278,6 +4313,22 @@ uint32_t avm2_edittext_collect_underlines(Avm2Context* ctx, Avm2Object* tf_obj,
 	}
 	*out = r;
 	return n;
+}
+
+// s25 w1-pixel-text: the RENDER half of device_font_scale_x. Ruffle draws the
+// layout through layout_to_local_matrix = translate(bounds_x + GUTTER -
+// hscroll, ...) * scale(scale_x, 1) (edit_text.rs:799-815), so a device-font
+// glyph's x position AND its outline are scaled by d/a; the net glyph scale
+// is uniform at the field's concatenated y scale. Returns scale_x (1 for
+// embedded fields) and the layout-space x origin in local twips.
+float avm2_edittext_device_layout_sx(Avm2Context* ctx, Avm2Object* tf_obj,
+                                     int32_t* out_off_x)
+{
+	Avm2EditTextExt* et = edittext_of(ctx, tf_obj);
+	*out_off_x = 0;
+	if (et == NULL) return 1.0f;
+	*out_off_x = et->bounds_x + GUTTER - twips_from_px(et->hscroll);
+	return et_device_font_scale_x(ctx, et);
 }
 
 // Collect the rendered glyphs of a TextField in field-local twips, matching
@@ -5275,7 +5326,7 @@ static Avm2TextFormatFields style_transform(Avm2Context* ctx, Avm2Object* obj)
 	v = style_prop(ctx, obj, "color");
 	if (style_truthy(v))
 	{
-		// innerParseColor (Ruffle style_sheet.rs::inner_parse_color): strip
+		// innerParseColor (Ruffle core/src/avm2/globals/flash/text/style_sheet.rs::inner_parse_color): strip
 		// the leading '#', TRIM TRAILING WHITESPACE, then require 1..=6
 		// remaining chars that parse whole as base-16; anything else is 0.
 		// The trailing trim is load-bearing: a CSS declaration
@@ -5336,7 +5387,7 @@ static Avm2TextFormatFields style_transform(Avm2Context* ctx, Avm2Object* obj)
 	v = style_prop(ctx, obj, "fontFamily");
 	if (style_truthy(v))
 	{
-		// innerParseFontFamily (Ruffle html/style_sheet.rs::parse_font_list):
+		// innerParseFontFamily (Ruffle core/src/html/style_sheet.rs::parse_font_list):
 		// split on commas, trim LEADING spaces only (trailing spaces are part
 		// of the name), map mono/sans-serif/serif to device names, rejoin.
 		// An EMPTY entry is dropped outright — separator included — so
@@ -6569,6 +6620,9 @@ typedef struct Avm2ContentElementExt
 	const Avm2String* text;    // TextElement; NULL is a real value ("null")
 	Avm2Object* elements;      // GroupElement: Vector.<ContentElement>
 	Avm2Object* text_block;    // set when the element is a TextBlock's content
+	// GroupElement: the last mutation was replaceElements, whose text fold
+	// starts from "" rather than null (groupelement_text, FP32 golden).
+	int group_text_seeded;
 } Avm2ContentElementExt;
 
 static Avm2ContentElementExt* this_ce(Avm2Activation* act)
@@ -6616,7 +6670,7 @@ static const Avm2String* group_text_of(Avm2Context* ctx, Avm2Object* o)
 		? avm2_vector_ext(ce->elements) : NULL;
 	SB sb;
 	sb_init(&sb);
-	int have = 0;   // the fold's `result` is Some(sb) rather than None
+	int have = ce != NULL && ce->group_text_seeded;   // the fold's `result` is Some(sb) rather than None
 	for (uint32_t i = 0; v != NULL && i < v->length; i++)
 	{
 		Avm2Value e = v->elems[i];
@@ -6637,14 +6691,32 @@ static const Avm2String* group_text_of(Avm2Context* ctx, Avm2Object* o)
 	return sb_take(ctx, &sb);
 }
 
+// s30 w1-rm-avm2 (FP32 golden avm2/textline_atom_index_at_char_index): in a
+// TextLine's RAW text a GraphicElement occupies one character (FTE's object
+// replacement char U+FDEF), though `GroupElement.text` omits it. Set only
+// while a TextBlock builds or reads its line text (line_text_of).
+static int g_fte_line_text = 0;
+
 static const Avm2String* ce_text_of(Avm2Context* ctx, Avm2Object* o)
 {
 	if (obj_is_class(o, g_groupelement_class)) return group_text_of(ctx, o);
 	// A GraphicElement's text is the EMPTY STRING, never null — and the
 	// difference is load-bearing for the fold above.
-	if (obj_is_class(o, g_graphicelement_class)) return empty_string(ctx);
+	if (obj_is_class(o, g_graphicelement_class))
+	{
+		return g_fte_line_text ? avm2_string_new(ctx, "\xEF\xB7\xAF", 3)
+		                       : empty_string(ctx);
+	}
 	Avm2ContentElementExt* ce = ce_ext(o);
 	return ce != NULL ? ce->text : NULL;
+}
+
+static const Avm2String* line_text_of(Avm2Context* ctx, Avm2Object* o)
+{
+	g_fte_line_text = 1;
+	const Avm2String* t = ce_text_of(ctx, o);
+	g_fte_line_text = 0;
+	return t;
 }
 
 // One entry serves the whole family: ce_text_of dispatches GroupElement to
@@ -6865,6 +6937,7 @@ static Avm2Value ge_set_elements(Avm2Activation* act)
 		avm2_vector_set_index(ctx, out, i, src->elems[i]);
 	}
 	ce->elements = out;
+	ce->group_text_seeded = 0;
 	return avm2_undefined();
 }
 
@@ -6941,6 +7014,7 @@ static Avm2Value ge_replace_elements(Avm2Activation* act)
 		avm2_vector_set_index(ctx, out, n++, v->elems[i]);
 	}
 	ce->elements = out;
+	ce->group_text_seeded = 1;
 	return avm2_object_value(removed);
 }
 
@@ -7337,6 +7411,9 @@ static Avm2Value tl_get_text_block_begin_index(Avm2Activation* act)
 // getAtomIndexAtCharIndex(charIndex:int):int — Ruffle TextLine.as: one atom
 // per UTF-16 code unit of this line, so the atom index is the char index
 // relative to the line's start, and -1 outside [0, rawTextLength).
+static int32_t tl_atom_index_of(Avm2Context* ctx, Avm2TextLineExt* tl,
+                                int32_t ci, int64_t idx);
+
 static Avm2Value tl_get_atom_index_at_char_index(Avm2Activation* act)
 {
 	Avm2TextLineExt* tl = this_tl(act);
@@ -7344,7 +7421,7 @@ static Avm2Value tl_get_atom_index_at_char_index(Avm2Activation* act)
 	if (tl == NULL) return avm2_integer(-1);
 	int64_t idx = (int64_t) ci - (int64_t) tl->begin_index;
 	if (idx < 0 || idx >= (int64_t) tl->raw_text_length) return avm2_integer(-1);
-	return avm2_integer((int32_t) idx);
+	return avm2_integer(tl_atom_index_of(act->ctx, tl, ci, idx));
 }
 
 static Avm2Value tl_get_specified_width(Avm2Activation* act)
@@ -7460,21 +7537,21 @@ static int tl_str_eq(const Avm2String* s, const char* lit)
 	size_t n = strlen(lit);
 	return s != NULL && s->len == n && memcmp(s->utf8, lit, n) == 0;
 }
-static int tl_metric(Avm2Activation* act, int want_desc, double* out)
+// The EMBEDDED_CFF face a block's content names (see above), and its size.
+static const Avm2Cff4FontData* tl_block_face(Avm2Context* ctx, Avm2Object* block,
+                                             double* size_out)
 {
-	if (avm2_generated_cff4_font_count == 0) return 0;   // DYNAMIC_HOST: NULL until set
-	Avm2TextLineExt* tl = this_tl(act);
-	if (tl == NULL || tl->text_block == NULL) return 0;
-	Avm2Context* ctx = act->ctx;
-	Avm2Value c = avm2_get_public_property(ctx, avm2_object_value(tl->text_block), "content", 7, NULL);
-	if (c.kind != AVM2_VALUE_OBJECT) return 0;
+	if (avm2_generated_cff4_font_count == 0) return NULL;   // DYNAMIC_HOST: NULL until set
+	if (block == NULL) return NULL;
+	Avm2Value c = avm2_get_public_property(ctx, avm2_object_value(block), "content", 7, NULL);
+	if (c.kind != AVM2_VALUE_OBJECT) return NULL;
 	Avm2Value ef = avm2_get_public_property(ctx, c, "elementFormat", 13, NULL);
-	if (ef.kind != AVM2_VALUE_OBJECT) return 0;
+	if (ef.kind != AVM2_VALUE_OBJECT) return NULL;
 	double size = avm2_coerce_to_number(ctx, avm2_get_public_property(ctx, ef, "fontSize", 8, NULL));
 	Avm2Value fd = avm2_get_public_property(ctx, ef, "fontDescription", 15, NULL);
-	if (fd.kind != AVM2_VALUE_OBJECT) return 0;
+	if (fd.kind != AVM2_VALUE_OBJECT) return NULL;
 	const Avm2String* lookup = avm2_coerce_to_string(ctx, avm2_get_public_property(ctx, fd, "fontLookup", 10, NULL));
-	if (!tl_str_eq(lookup, "embeddedCFF")) return 0;
+	if (!tl_str_eq(lookup, "embeddedCFF")) return NULL;
 	const Avm2String* name = avm2_coerce_to_string(ctx, avm2_get_public_property(ctx, fd, "fontName", 8, NULL));
 	int bold = tl_str_eq(avm2_coerce_to_string(ctx, avm2_get_public_property(ctx, fd, "fontWeight", 10, NULL)), "bold");
 	int italic = tl_str_eq(avm2_coerce_to_string(ctx, avm2_get_public_property(ctx, fd, "fontPosture", 11, NULL)), "italic");
@@ -7488,9 +7565,80 @@ static int tl_metric(Avm2Activation* act, int want_desc, double* out)
 		if ((f->bold != 0) == bold && (f->italic != 0) == italic) { hit = f; break; }
 		if (hit == NULL) hit = f;
 	}
+	if (hit != NULL && size_out != NULL) *size_out = size;
+	return hit;
+}
+static double tl_face_metric(const Avm2Cff4FontData* f, double size, int want_desc)
+{
+	double em = (double) (want_desc ? -f->typo_descender : f->typo_ascender) / f->units_per_em;
+	return round(size * em * 20.0) / 20.0;
+}
+static int tl_metric(Avm2Activation* act, int want_desc, double* out)
+{
+	Avm2TextLineExt* tl = this_tl(act);
+	if (tl == NULL) return 0;
+	double size = 0;
+	const Avm2Cff4FontData* hit = tl_block_face(act->ctx, tl->text_block, &size);
 	if (hit == NULL) return 0;
-	double em = (double) (want_desc ? -hit->typo_descender : hit->typo_ascender) / hit->units_per_em;
-	*out = round(size * em * 20.0) / 20.0;
+	*out = tl_face_metric(hit, size, want_desc);
+	return 1;
+}
+static int tl_face_advance(const Avm2Cff4FontData* f, uint32_t cp, uint32_t* adv)
+{
+	uint32_t lo = 0, hi = f->adv_count;
+	while (lo < hi)
+	{
+		uint32_t mid = (lo + hi) / 2;
+		uint32_t c = f->adv[2 * mid];
+		if (c == cp) { *adv = f->adv[2 * mid + 1]; return 1; }
+		if (c < cp) lo = mid + 1; else hi = mid;
+	}
+	return 0;
+}
+// Lay out the line's logical box: x from 0 to the summed hmtx advances of
+// its substring (one em-scaled total, rounded to twips once: SpaceAB's
+// 24x1000 + 5x999 units at 20px reads 579.9, not 580), y from -ascent to
+// +descent (textblock_recreate_text_line_width). Controls take no advance.
+// A code point the face does not map leaves the box unset (bounds stay
+// empty, the pre-layout behaviour) rather than guess a fallback face.
+static void tl_layout_box(Avm2Context* ctx, Avm2TextLineExt* tl,
+                          const Avm2String* text)
+{
+	tl->box_valid = 0;
+	double size = 0;
+	const Avm2Cff4FontData* f = tl_block_face(ctx, tl->text_block, &size);
+	if (f == NULL || f->adv == NULL || f->adv_count == 0 || text == NULL) return;
+	uint64_t units = 0;
+	uint32_t i = u16_to_byte(text, tl->begin_index);
+	uint32_t end = u16_to_byte(text, tl->end_index);
+	while (i < end && i < text->len)
+	{
+		const unsigned char* b = (const unsigned char*) text->utf8 + i;
+		uint32_t cp, n;
+		if (b[0] < 0x80) { cp = b[0]; n = 1; }
+		else if (b[0] < 0xE0) { cp = ((b[0] & 0x1Fu) << 6) | (b[1] & 0x3Fu); n = 2; }
+		else if (b[0] < 0xF0) { cp = ((b[0] & 0x0Fu) << 12) | ((b[1] & 0x3Fu) << 6) | (b[2] & 0x3Fu); n = 3; }
+		else { cp = ((b[0] & 0x07u) << 18) | ((b[1] & 0x3Fu) << 12) | ((b[2] & 0x3Fu) << 6) | (b[3] & 0x3Fu); n = 4; }
+		i += n;
+		if (cp < 0x20 || cp == 0x2028 || cp == 0x2029) continue;
+		uint32_t a;
+		if (!tl_face_advance(f, cp, &a)) return;
+		units += a;
+	}
+	tl->box_w = round((double) units * size * 20.0 / f->units_per_em);
+	tl->box_asc = tl_face_metric(f, size, 0) * 20.0;
+	tl->box_desc = tl_face_metric(f, size, 1) * 20.0;
+	tl->box_valid = 1;
+}
+int avm2_text_textline_box(Avm2Object* line, double* xmin, double* xmax,
+                           double* ymin, double* ymax)
+{
+	Avm2TextLineExt* tl = textline_ext_of(line);
+	if (tl == NULL || !tl->box_valid) return 0;
+	*xmin = 0;
+	*xmax = tl->box_w;
+	*ymin = -tl->box_asc;
+	*ymax = tl->box_desc;
 	return 1;
 }
 static Avm2Value tl_get_ascent(Avm2Activation* act)
@@ -7552,6 +7700,33 @@ static Avm2TextBlockExt* textblock_ext_of(Avm2Object* o)
 {
 	return obj_is_class(o, g_textblock_class) ? (Avm2TextBlockExt*) o->native_ext
 	                                          : NULL;
+}
+
+static int32_t tl_atom_index_of(Avm2Context* ctx, Avm2TextLineExt* tl,
+                                int32_t ci, int64_t idx)
+{
+	// s30 w1-rm-avm2 (FP32 golden avm2/textline_atom_index_at_char_index): a
+	// surrogate pair is ONE atom, so both of its code units map to it and
+	// every later atom index drops by one per preceding pair.
+	Avm2TextBlockExt* tb = tl->text_block != NULL
+		? textblock_ext_of(tl->text_block) : NULL;
+	const Avm2String* text = (tb != NULL && tb->content != NULL)
+		? line_text_of(ctx, tb->content) : NULL;
+	if (text == NULL) return (int32_t) idx;
+	uint32_t b = u16_to_byte(text, tl->begin_index);
+	uint32_t u = tl->begin_index;
+	int32_t atom = 0;
+	while (u < (uint32_t) ci && b < text->len)
+	{
+		unsigned char c = (unsigned char) text->utf8[b];
+		uint32_t nb = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+		uint32_t nu = nb == 4 ? 2 : 1;
+		if (u + nu > (uint32_t) ci) break;
+		atom++;
+		u += nu;
+		b += nb;
+	}
+	return atom;
 }
 
 static Avm2Value tb_get_apply_nlfs(Avm2Activation* act)
@@ -7948,7 +8123,7 @@ static Avm2Value tb_do_create_text_line(Avm2Activation* act, Avm2Object* prev,
 		tb_trace_2175(ctx);
 		return avm2_null();
 	}
-	const Avm2String* text = ce_text_of(ctx, tb->content);
+	const Avm2String* text = line_text_of(ctx, tb->content);
 	if (text == NULL) text = empty_string(ctx);
 	// Every index below is a UTF-16 code-unit offset (what textBlockBeginIndex
 	// and rawTextLength report), NOT a byte offset into the UTF-8 storage.
@@ -7981,9 +8156,26 @@ static Avm2Value tb_do_create_text_line(Avm2Activation* act, Avm2Object* prev,
 	tl->line_index = pl != NULL ? pl->line_index + 1 : 0;
 	if (pl != NULL)
 	{
+		// s30 w1-rm-avm2 (FP32 golden avm2/textblock_releaselines): a new
+		// line created after a line that already had a successor cuts the
+		// old tail off: each old successor reads validity "invalid" with
+		// null previousLine/nextLine (its textBlock stays). Ruffle keeps
+		// the old successor linked and valid.
+		Avm2Object* old = pl->next_line;
+		for (int guard = 0; old != NULL && guard < 1000000; guard++)
+		{
+			Avm2TextLineExt* oe = textline_ext_of(old);
+			if (oe == NULL) break;
+			Avm2Object* nx = oe->next_line;
+			oe->validity = fte_lit(ctx, "invalid");
+			oe->previous_line = NULL;
+			oe->next_line = NULL;
+			old = nx;
+		}
 		tl->previous_line = prev;
 		pl->next_line = line;
 	}
+	tl_layout_box(ctx, tl, text);
 	tl->block_chain = tb->lines_head;
 	tb->lines_head = line;
 	tb->creation_result = fte_lit(ctx, "success");
@@ -8059,12 +8251,37 @@ static Avm2Value tb_recreate_text_line(Avm2Activation* act)
 	// sequence at the tail of textblock_line_changes recreates five released
 	// lines in a row, and each one is the NEXT call's previousLine — so
 	// without this the chain fails its own #2004 argument check.
+	// TextBlock.as: `textLine.userData = null` runs before DoCreateTextLine,
+	// so it holds even when the block turns out to be complete.
+	tl->user_data = avm2_null();
+	// DoCreateTextLine re-runs the line split on the CURRENT content (Ruffle
+	// text_block.rs do_create_text_line with line_to_use): a block whose
+	// content changed since the line was made re-measures, and a complete
+	// block returns null without touching the line.
+	Avm2TextBlockExt* tbx = this_tb(act);
+	const Avm2String* text = (tbx != NULL && tbx->content != NULL)
+		? line_text_of(ctx, tbx->content) : NULL;
+	if (text == NULL) text = empty_string(ctx);
+	uint32_t text_u16 = u16_length(text);
+	uint32_t pos = pl != NULL ? pl->end_index : 0;
+	uint32_t next = pos <= text_u16 ? next_line_break(text, pos) : pos;
+	if (pos > text_u16 || text_u16 == 0 || (next == text_u16 && pos == next))
+	{
+		if (tbx != NULL) tbx->creation_result = fte_lit(ctx, "complete");
+		return avm2_null();
+	}
 	tl->validity = fte_lit(ctx, "valid");
 	tl->text_block = this_obj(act);
 	tl->hide_block_from_script = 0;
 	tl->specified_width = width;
+	tl->raw_text_length = next - pos;
+	tl->begin_index = pos;
+	tl->end_index = next;
+	tl->line_index = pl != NULL ? pl->line_index + 1 : 0;
 	tl->previous_line = prev;
 	if (pl != NULL) pl->next_line = tlv.u.obj;
+	if (tbx != NULL) tbx->creation_result = fte_lit(ctx, "success");
+	tl_layout_box(ctx, tl, text);
 	// Recreation also clears the line's SCRIPT-visible state. Ruffle does it in
 	// two places and Flash agrees with both (textblock_recreateline traces
 	// `null` for userData and `0` for y immediately after the call):
@@ -8074,7 +8291,6 @@ static Avm2Value tb_recreate_text_line(Avm2Activation* act)
 	//   * TextLine::reset_properties (text_line.rs:92-97) zeroes x and y before
 	//     the re-layout; the line keeps its identity, so a stale y would
 	//     survive otherwise.
-	tl->user_data = avm2_null();
 	tl->display.mtx_tx = 0;
 	tl->display.mtx_ty = 0;
 	// The recreated line becomes the tail of the chain; the line that used to
@@ -8189,7 +8405,7 @@ static Avm2Value tl_get_has_tabs(Avm2Activation* act)
 	if (tl == NULL || tl->text_block == NULL) return avm2_bool(false);
 	Avm2TextBlockExt* tb = textblock_ext_of(tl->text_block);
 	if (tb == NULL || tb->content == NULL) return avm2_bool(false);
-	const Avm2String* text = ce_text_of(act->ctx, tb->content);
+	const Avm2String* text = line_text_of(act->ctx, tb->content);
 	if (text == NULL) return avm2_bool(false);
 	uint32_t b0 = u16_to_byte(text, tl->begin_index);
 	uint32_t b1 = u16_to_byte(text, tl->begin_index + tl->raw_text_length);
@@ -8630,7 +8846,14 @@ void avm2_text_set_height_px(Avm2Context* ctx, Avm2Object* obj, double value)
 	Avm2EditTextExt* et = ext->edittext;
 	et_apply_lazy_bounds(et);
 	et->bounds_h = isnan(value) ? 0 : twips_from_px(value);
+	// FP keeps scrollV across a height change (clamped to the new
+	// maxScrollV); Ruffle's relayout resets it to 1
+	// (avm2/edittext_getcharboundaries_culling scroll 2..4 blocks).
+	int32_t keep_scroll = et->scroll;
 	et_relayout(ctx, et);
+	int32_t max_scroll = et_maxscroll(ctx, et);
+	et->scroll = keep_scroll < max_scroll ? keep_scroll : max_scroll;
+	if (et->scroll < 1) et->scroll = 1;
 }
 
 // bounds_x/y_offset (Ruffle EditText::bounds_x_offset): scale * bounds
@@ -8706,6 +8929,22 @@ static Avm2Value txt_get_max_scroll_v(Avm2Activation* act)
 	Avm2EditTextExt* et = this_et(act);
 	if (et == NULL) return avm2_undefined();
 	return avm2_integer(et_maxscroll(act->ctx, et));
+}
+
+// 0-based index of the first line not fully inside the viewport (the raw
+// bottomScrollV before its >= 1 clamp); -1 = every line fits.
+static int64_t et_first_clipped_line(Avm2Context* ctx, Avm2EditTextExt* et)
+{
+	LLayout* l = et_layout(ctx, et);
+	int32_t scroll_offset = 0;
+	uint32_t si = (uint32_t) (et->scroll - 1);
+	if (si < l->line_count) scroll_offset = l->lines[si].y;
+	int32_t target = et->bounds_h + scroll_offset - GUTTER * 2;
+	for (uint32_t i = 0; i < l->line_count; i++)
+	{
+		if (l->lines[i].y + l->lines[i].h > target) return (int64_t) l->lines[i].index;
+	}
+	return -1;
 }
 
 static Avm2Value txt_get_bottom_scroll_v(Avm2Activation* act)
@@ -9016,6 +9255,15 @@ static Avm2Value txt_get_char_boundaries(Avm2Activation* act)
 	if (li < 0) return avm2_null();
 	// Lines above the viewport return null.
 	if (li + 1 < et->scroll) return avm2_null();
+	// ...and so do lines below it: FP keeps the lines through the first
+	// partially-clipped one, never fewer than scrollV..scrollV+1
+	// (avm2/edittext_getcharboundaries_culling: 300-row FP32 truth table).
+	{
+		int64_t fc = et_first_clipped_line(ctx, et);
+		int64_t last = fc < 0 ? (int64_t) l->line_count : fc;
+		if (last < (int64_t) et->scroll) last = (int64_t) et->scroll;
+		if (fc >= 0 && li > last) return avm2_null();
+	}
 	LLine* line = &l->lines[li];
 	// Find the box containing the position.
 	LBox* box = NULL;
@@ -9032,6 +9280,11 @@ static Avm2Value txt_get_char_boundaries(Avm2Activation* act)
 		}
 	}
 	if (box == NULL) return avm2_null();
+	// An embedFonts field whose font resolved to NO embedded face draws no
+	// glyphs in Flash, and has no char boundaries either
+	// (avm2/edittext_getcharboundaries_missing_embedded_font, FP32 golden;
+	// Ruffle lays it out with the device fallback).
+	if (!et->device_font && box->font.is_device) return avm2_null();
 	uint32_t rel = (uint32_t) index - box->start;
 	if (rel >= box->char_count) return avm2_null();
 	int32_t x_min = box->x + (rel == 0 ? 0 : box->char_end[rel - 1]);
@@ -9415,7 +9668,8 @@ static Avm2Value rectangle_to_string(Avm2Activation* act)
 	return avm2_string(avm2_string_from_literal(act->ctx, buf));
 }
 
-// flash.geom.Rectangle method surface (ported from Ruffle avm2 geom/rectangle).
+// flash.geom.Rectangle method surface (ported from Ruffle avm2 geom/rectangle,
+// now core/src/avm2/globals/flash/geom/Rectangle.as).
 // g_rectangle_class is a slot_class (x/y/width/height at slots[1..4]); until now
 // it carried only toString, so any AS3 that called intersects/union/etc. threw
 // Error #1069. FlashPunk's camera/collision culling calls intersects every frame
@@ -9826,7 +10080,8 @@ static Avm2Class* make_slot_class(Avm2Context* ctx, const char* ns,
 // ---------------------------------------------------------------------------
 // flash.accessibility::AccessibilityImplementation (session 15 T10)
 //
-// A faithful port of Ruffle's AccessibilityImplementation.as. `errno`/`stub`
+// A faithful port of Ruffle's AccessibilityImplementation.as
+// (core/src/avm2/globals/flash/accessibility/AccessibilityImplementation.as). `errno`/`stub`
 // are set as instance properties by the constructor rather than as real
 // vtable slots (the class has no slot surface and every graded read goes
 // through the public-property path); describeType reports them from the
@@ -10296,7 +10551,7 @@ void avm2_text_init_textfield_class(Avm2Context* ctx, Avm2Class* textfield)
 }
 
 // ---------------------------------------------------------------------------
-// Stage 8 text-editing bridge (Ruffle edit_text.rs text_input/text_control_input)
+// Stage 8 text-editing bridge (Ruffle core/src/display_object/edit_text.rs text_input/text_control_input)
 // ---------------------------------------------------------------------------
 
 int avm2_text_is_selectable(struct Avm2EditTextExt* et)
@@ -10387,7 +10642,7 @@ void avm2_text_input_key(Avm2Context* ctx, Avm2Object* focus, int32_t key_code,
 	(void) ctx; (void) focus; (void) key_code; (void) char_code; (void) shift;
 }
 
-// --- restrict (Ruffle EditTextRestrict) ---
+// --- restrict (Ruffle EditTextRestrict, core/src/display_object/edit_text.rs) ---
 // Decode the next UTF-8 codepoint at *p (< end); advance *p.
 static int32_t utf8_next(const char** p, const char* end)
 {
@@ -10612,7 +10867,7 @@ static uint32_t et_find_new_pos(const Avm2EditTextExt* et, const char* code,
 }
 
 // ===========================================================================
-// Caret placement and mouse selection (Ruffle edit_text.rs
+// Caret placement and mouse selection (Ruffle core/src/display_object/edit_text.rs
 // screen_position_to_index / handle_click / handle_drag).
 // ===========================================================================
 

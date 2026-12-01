@@ -44,21 +44,38 @@ void* ng_get_root_display_obj(void)
 	return &ng_root_display_obj;
 }
 
+// Grow a per-character metadata table (doubling). These registries were fixed
+// arrays (64-256 entries) that silently DROPPED every character past the cap:
+// Metanet "N" defines 197 EditTexts, 291 shapes and 86 morph shapes, so its
+// late HUD fields (time readout, level name) never got a TextField wrapper and
+// late shapes/morphs had no bounds (`_width` 0) — n-tile-color-hud slice.
+// Returns 0 (caller drops the entry, as before) only on OOM.
+int ng_table_grow(void** table, size_t* cap, size_t elem, size_t initial)
+{
+	size_t ncap = (*cap == 0) ? initial : *cap * 2;
+	void* t = realloc(*table, ncap * elem);
+	if (t == NULL) return 0;
+	memset((char*)t + *cap * elem, 0, (ncap - *cap) * elem);
+	*table = t;
+	*cap = ncap;
+	return 1;
+}
+
 // ---------------------------------------------------------------------------
 // Character bounds registry (shapes/morph shapes)
 // ---------------------------------------------------------------------------
-#define MAX_CHAR_BOUNDS_NG 256
-static struct {
+static struct ng_char_bounds_ent {
 	size_t char_id;
 	s32 xmin, xmax, ymin, ymax;  // twips
-} ng_char_bounds[MAX_CHAR_BOUNDS_NG];
+} *ng_char_bounds;
+static size_t ng_char_bounds_cap = 0;
 static size_t ng_char_bounds_count = 0;
 
-#define MAX_MORPH_END_BOUNDS_NG 64
-static struct {
+static struct ng_morph_end_bounds_ent {
 	size_t char_id;
 	s32 xmin, xmax, ymin, ymax;  // twips (end shape bounds)
-} ng_morph_end_bounds[MAX_MORPH_END_BOUNDS_NG];
+} *ng_morph_end_bounds;
+static size_t ng_morph_end_bounds_cap = 0;
 static size_t ng_morph_end_bounds_count = 0;
 
 void ng_record_char_bounds(size_t char_id, s32 xmin, s32 xmax, s32 ymin, s32 ymax)
@@ -77,7 +94,7 @@ void ng_record_char_bounds(size_t char_id, s32 xmin, s32 xmax, s32 ymin, s32 yma
 			return;
 		}
 	}
-	if (ng_char_bounds_count >= MAX_CHAR_BOUNDS_NG) return;
+	if (ng_char_bounds_count >= ng_char_bounds_cap && !ng_table_grow((void**)&ng_char_bounds, &ng_char_bounds_cap, sizeof(*ng_char_bounds), 256)) return;
 	ng_char_bounds[ng_char_bounds_count].char_id = char_id;
 	ng_char_bounds[ng_char_bounds_count].xmin = xmin;
 	ng_char_bounds[ng_char_bounds_count].xmax = xmax;
@@ -96,7 +113,7 @@ void ng_record_morph_end_bounds(size_t char_id, s32 xmin, s32 xmax, s32 ymin, s3
 			return;
 		}
 	}
-	if (ng_morph_end_bounds_count >= MAX_MORPH_END_BOUNDS_NG) return;
+	if (ng_morph_end_bounds_count >= ng_morph_end_bounds_cap && !ng_table_grow((void**)&ng_morph_end_bounds, &ng_morph_end_bounds_cap, sizeof(*ng_morph_end_bounds), 64)) return;
 	ng_morph_end_bounds[ng_morph_end_bounds_count].char_id = char_id;
 	ng_morph_end_bounds[ng_morph_end_bounds_count].xmin = xmin;
 	ng_morph_end_bounds[ng_morph_end_bounds_count].xmax = xmax;
@@ -152,8 +169,7 @@ int ng_getCharBoundsForRatio(size_t char_id, u16 ratio,
 // ---------------------------------------------------------------------------
 // Path data registry (vector-path hit testing)
 // ---------------------------------------------------------------------------
-#define MAX_CHAR_PATHS_NG 256
-static struct {
+static struct ng_char_paths_ent {
 	size_t char_id;
 	size_t path_offset;
 	size_t path_size;
@@ -164,11 +180,11 @@ static struct {
 	// reason: a loaded child's offset against the root's array is either the
 	// wrong outline or an out-of-bounds read.
 	const float (*table)[3];
-} ng_char_paths[MAX_CHAR_PATHS_NG];
+} *ng_char_paths;
+static size_t ng_char_paths_cap = 0;
 static size_t ng_char_paths_count = 0;
 
-#define MAX_MORPH_PATHS_NG 64
-static struct {
+static struct ng_morph_paths_ent {
 	size_t char_id;
 	size_t path_offset;
 	size_t path_size;
@@ -176,11 +192,12 @@ static struct {
 	// path offsets are numbered in ITS path_data. Without this a child's
 	// hitTest(x, y, true) on a morph shape walked the root's outline.
 	const float (*table)[3];
-} ng_morph_paths[MAX_MORPH_PATHS_NG];
+} *ng_morph_paths;
+static size_t ng_morph_paths_cap = 0;
 static size_t ng_morph_paths_count = 0;
 
-#define MAX_WINDING_NG 64
-static size_t ng_winding_ids[MAX_WINDING_NG];
+static size_t* ng_winding_ids;
+static size_t ng_winding_ids_cap = 0;
 static size_t ng_winding_count = 0;
 
 // The path_data table of the movie whose tagInit is running (NULL = main).
@@ -210,7 +227,7 @@ void ng_record_char_path(size_t char_id, size_t path_offset, size_t path_size)
 			return;
 		}
 	}
-	if (ng_char_paths_count >= MAX_CHAR_PATHS_NG) return;
+	if (ng_char_paths_count >= ng_char_paths_cap && !ng_table_grow((void**)&ng_char_paths, &ng_char_paths_cap, sizeof(*ng_char_paths), 256)) return;
 	ng_char_paths[ng_char_paths_count].char_id = char_id;
 	ng_char_paths[ng_char_paths_count].path_offset = path_offset;
 	ng_char_paths[ng_char_paths_count].path_size = path_size;
@@ -240,7 +257,7 @@ void ng_record_morph_path(size_t char_id, size_t path_offset, size_t path_size)
 			return;
 		}
 	}
-	if (ng_morph_paths_count >= MAX_MORPH_PATHS_NG) return;
+	if (ng_morph_paths_count >= ng_morph_paths_cap && !ng_table_grow((void**)&ng_morph_paths, &ng_morph_paths_cap, sizeof(*ng_morph_paths), 64)) return;
 	ng_morph_paths[ng_morph_paths_count].char_id = char_id;
 	ng_morph_paths[ng_morph_paths_count].path_offset = path_offset;
 	ng_morph_paths[ng_morph_paths_count].path_size = path_size;
@@ -273,7 +290,7 @@ void ng_record_text_path_table(size_t char_id)
 			return;
 		}
 	}
-	if (ng_char_paths_count >= MAX_CHAR_PATHS_NG) return;
+	if (ng_char_paths_count >= ng_char_paths_cap && !ng_table_grow((void**)&ng_char_paths, &ng_char_paths_cap, sizeof(*ng_char_paths), 256)) return;
 	ng_char_paths[ng_char_paths_count].char_id = char_id;
 	ng_char_paths[ng_char_paths_count].path_offset = 0;
 	ng_char_paths[ng_char_paths_count].path_size = 0;   // no run: see above
@@ -286,7 +303,8 @@ void ng_record_char_winding(size_t char_id)
 	// Idempotent per char_id (see ng_record_char_bounds).
 	for (size_t i = 0; i < ng_winding_count; i++)
 		if (ng_winding_ids[i] == char_id) return;
-	if (ng_winding_count < MAX_WINDING_NG)
+	if (ng_winding_count < ng_winding_ids_cap
+	    || ng_table_grow((void**)&ng_winding_ids, &ng_winding_ids_cap, sizeof(*ng_winding_ids), 64))
 		ng_winding_ids[ng_winding_count++] = char_id;
 }
 
@@ -328,8 +346,10 @@ int ng_uses_nonzero_winding(size_t char_id)
 // ---------------------------------------------------------------------------
 // Button char_id registry (for typeof discrimination)
 // ---------------------------------------------------------------------------
-#define MAX_BUTTONS_NG 64
-static size_t ng_button_ids[MAX_BUTTONS_NG];
+// Growable (was a fixed 64: the 65th DefineButton was not a button, so its
+// instance typed as "movieclip" and lost its button state machine).
+static size_t* ng_button_ids;
+static size_t ng_button_ids_cap = 0;
 static size_t ng_button_count = 0;
 
 int ng_find_button(size_t char_id)
@@ -341,25 +361,29 @@ int ng_find_button(size_t char_id)
 
 void ng_record_button(size_t char_id)
 {
-	if (ng_button_count < MAX_BUTTONS_NG && !ng_find_button(char_id))
-		ng_button_ids[ng_button_count++] = char_id;
+	if (ng_find_button(char_id)) return;
+	if (ng_button_count >= ng_button_ids_cap
+	    && !ng_table_grow((void**)&ng_button_ids, &ng_button_ids_cap, sizeof(*ng_button_ids), 64)) return;
+	ng_button_ids[ng_button_count++] = char_id;
 }
 
 // ---------------------------------------------------------------------------
 // Video stream char_id registry
 // ---------------------------------------------------------------------------
-#define MAX_VIDEOS_NG 32
-static size_t ng_video_ids[MAX_VIDEOS_NG];
-static u16    ng_video_widths[MAX_VIDEOS_NG];
-static u16    ng_video_heights[MAX_VIDEOS_NG];
-static u8     ng_video_codecs[MAX_VIDEOS_NG];
-static u8     ng_video_deblocking[MAX_VIDEOS_NG];
+// Growable (was five fixed 32-entry parallel arrays: the 33rd DefineVideoStream
+// was not a video, so its instance became a plain movieclip).
+static struct ng_video_ent {
+	size_t id;
+	u16 width, height;
+	u8 codec, deblocking;
+} *ng_videos;
+static size_t ng_videos_cap = 0;
 static size_t ng_video_count = 0;
 
 int ng_find_video(size_t char_id)
 {
 	for (size_t i = 0; i < ng_video_count; i++)
-		if (ng_video_ids[i] == char_id) return 1;
+		if (ng_videos[i].id == char_id) return 1;
 	return 0;
 }
 
@@ -369,21 +393,21 @@ void ng_record_video(SWFAppContext* app_context, u16 char_id, u16 width, u16 hei
 	(void)app_context;
 	// Idempotent per char_id (see ng_record_char_bounds).
 	for (size_t i = 0; i < ng_video_count; i++) {
-		if (ng_video_ids[i] == (size_t)char_id) {
-			ng_video_widths[i] = width; ng_video_heights[i] = height;
-			ng_video_codecs[i] = codec_id;
-			ng_video_deblocking[i] = deblocking;
+		if (ng_videos[i].id == (size_t)char_id) {
+			ng_videos[i].width = width; ng_videos[i].height = height;
+			ng_videos[i].codec = codec_id;
+			ng_videos[i].deblocking = deblocking;
 			return;
 		}
 	}
-	if (ng_video_count < MAX_VIDEOS_NG) {
-		ng_video_ids[ng_video_count] = (size_t)char_id;
-		ng_video_widths[ng_video_count] = width;
-		ng_video_heights[ng_video_count] = height;
-		ng_video_codecs[ng_video_count] = codec_id;
-		ng_video_deblocking[ng_video_count] = deblocking;
-		ng_video_count++;
-	}
+	if (ng_video_count >= ng_videos_cap
+	    && !ng_table_grow((void**)&ng_videos, &ng_videos_cap, sizeof(*ng_videos), 32)) return;
+	ng_videos[ng_video_count].id = (size_t)char_id;
+	ng_videos[ng_video_count].width = width;
+	ng_videos[ng_video_count].height = height;
+	ng_videos[ng_video_count].codec = codec_id;
+	ng_videos[ng_video_count].deblocking = deblocking;
+	ng_video_count++;
 }
 
 int ng_isVideoChar(size_t char_id)
@@ -397,10 +421,10 @@ int ng_isVideoChar(size_t char_id)
 int ng_getVideoDimensions(size_t char_id, u16* out_w, u16* out_h)
 {
 	for (size_t i = 0; i < ng_video_count; i++) {
-		if (ng_video_ids[i] == char_id) {
-			if (ng_video_widths[i] == 0 || ng_video_heights[i] == 0) return 0;
-			if (out_w) *out_w = ng_video_widths[i];
-			if (out_h) *out_h = ng_video_heights[i];
+		if (ng_videos[i].id == char_id) {
+			if (ng_videos[i].width == 0 || ng_videos[i].height == 0) return 0;
+			if (out_w) *out_w = ng_videos[i].width;
+			if (out_h) *out_h = ng_videos[i].height;
 			return 1;
 		}
 	}
@@ -412,7 +436,7 @@ int ng_getVideoDimensions(size_t char_id, u16* out_w, u16* out_h)
 u8 ng_getVideoCodec(size_t char_id)
 {
 	for (size_t i = 0; i < ng_video_count; i++)
-		if (ng_video_ids[i] == char_id) return ng_video_codecs[i];
+		if (ng_videos[i].id == char_id) return ng_videos[i].codec;
 	return 0;
 }
 
@@ -422,7 +446,7 @@ u8 ng_getVideoCodec(size_t char_id)
 u8 ng_getVideoDeblocking(size_t char_id)
 {
 	for (size_t i = 0; i < ng_video_count; i++)
-		if (ng_video_ids[i] == char_id) return ng_video_deblocking[i];
+		if (ng_videos[i].id == char_id) return ng_videos[i].deblocking;
 	return 0;
 }
 
@@ -451,9 +475,14 @@ int ng_getCharTextfieldIdx(size_t char_id)
 // ---------------------------------------------------------------------------
 // Font info registry
 // ---------------------------------------------------------------------------
-#define MAX_FONTS_NG 32
-#define MAX_FONT_GLYPHS 512
-static struct {
+// Growable (was a fixed 32: the 33rd font had no metrics, so its text
+// measured 0). Plain realloc like the be31edbfd tables: ng_getFontName's
+// callers use the returned name before any later font registration. The
+// code/advance tables are read IN PLACE (ext_codes / ext_advances): every
+// caller passes static storage (the generated `static const font_N_codes[]`,
+// the device-font table, the built-in Noto arrays), so a font is no longer
+// truncated to its first 512 glyphs.
+static struct ng_font_ent {
 	u16 font_id;
 	char name[128];
 	int bold;
@@ -463,23 +492,35 @@ static struct {
 	s16 descent;
 	s16 leading;
 	int em_square;
-	u16 code_table[MAX_FONT_GLYPHS];
-	/* u16 on the wire (Ruffle Glyph::advance: u16); s32 keeps 33000 intact
-	   and leaves -1 free as the "no such glyph" sentinel. */
-	s32 advance_table[MAX_FONT_GLYPHS];
 	size_t glyph_count;
 	size_t glyph_base;
 	int is_builtin;
-	/* Test-harness device faces (ng_register_device_font): the code/advance
-	   tables live in the generated device_fonts.c and are read in place, so a
-	   full-BMP face is not truncated to MAX_FONT_GLYPHS. NULL otherwise. */
+	/* Code / advance tables, read in place (see above). Advances are u16 on
+	   the wire (Ruffle Glyph::advance: u16); s32 keeps 33000 intact and leaves
+	   -1 free as the "no such glyph" sentinel. NULL until metrics arrive. */
 	const u16* ext_codes;
 	const s32* ext_advances;
-} ng_fonts[MAX_FONTS_NG];
+	/* s25 w2-acid-text-kerning: DefineFont2/3 kerning table, read in place
+	   from the generated tag code. kern_count triples (left, right, adj EM
+	   units), sorted by (left << 16 | right). NULL / 0 when the font has none. */
+	const s32* kern_pairs;
+	size_t kern_count;
+	/* s30 w2-rm-avm1-gnash-land: DefineFont2/3 SmallText flag (0x20). */
+	u8 small_text;
+} *ng_fonts;
+static size_t ng_fonts_cap = 0;
 
-#define NG_FONT_CODE(fi, j) (ng_fonts[fi].ext_codes ? ng_fonts[fi].ext_codes[j] : ng_fonts[fi].code_table[j])
-#define NG_FONT_ADV(fi, j) (ng_fonts[fi].ext_advances ? ng_fonts[fi].ext_advances[j] : ng_fonts[fi].advance_table[j])
+#define NG_FONT_CODE(fi, j) (ng_fonts[fi].ext_codes[j])
+#define NG_FONT_ADV(fi, j) (ng_fonts[fi].ext_advances[j])
 static size_t ng_font_count = 0;
+
+// Make slot ng_font_count usable; 0 only on OOM (the caller drops the font,
+// as the fixed table used to).
+static int ng_font_slot_reserve(void)
+{
+	return ng_font_count < ng_fonts_cap
+	    || ng_table_grow((void**)&ng_fonts, &ng_fonts_cap, sizeof(*ng_fonts), 32);
+}
 
 // Built-in Noto Sans fallback font for createTextField (no embedded font).
 static const u16 builtin_noto_sans_codes[] = {
@@ -516,7 +557,7 @@ static void ng_ensure_builtin_font(void)
 {
 	if (ng_builtin_font_registered) return;
 	ng_builtin_font_registered = 1;
-	if (ng_font_count >= MAX_FONTS_NG) return;
+	if (!ng_font_slot_reserve()) return;
 	size_t idx = ng_font_count++;
 	ng_fonts[idx].font_id = 0;
 	strncpy(ng_fonts[idx].name, "Noto Sans", sizeof(ng_fonts[idx].name) - 1);
@@ -529,10 +570,8 @@ static void ng_ensure_builtin_font(void)
 	ng_fonts[idx].leading = BUILTIN_NOTO_SANS_LEADING;
 	ng_fonts[idx].em_square = BUILTIN_NOTO_SANS_EM;
 	ng_fonts[idx].glyph_count = BUILTIN_NOTO_SANS_GLYPH_COUNT;
-	for (size_t j = 0; j < BUILTIN_NOTO_SANS_GLYPH_COUNT; j++) {
-		ng_fonts[idx].code_table[j] = builtin_noto_sans_codes[j];
-		ng_fonts[idx].advance_table[j] = builtin_noto_sans_advances[j];
-	}
+	ng_fonts[idx].ext_codes = builtin_noto_sans_codes;
+	ng_fonts[idx].ext_advances = builtin_noto_sans_advances;
 }
 
 static int ng_find_font(u16 font_id)
@@ -622,7 +661,7 @@ void ng_record_font(SWFAppContext* app_context, u16 font_id, const char* name, i
 		if (ng_fonts[i].font_id == font_id) { slot = i; break; }
 	}
 	if (slot == ng_font_count) {
-		if (ng_font_count >= MAX_FONTS_NG) return;
+		if (!ng_font_slot_reserve()) return;
 		ng_font_count++;
 	}
 	ng_fonts[slot].font_id = font_id;
@@ -644,15 +683,51 @@ void ng_record_font_metrics(SWFAppContext* app_context, u16 font_id,
 			ng_fonts[i].descent = descent;
 			ng_fonts[i].leading = leading;
 			ng_fonts[i].em_square = em_square;
-			size_t count = glyph_count < MAX_FONT_GLYPHS ? glyph_count : MAX_FONT_GLYPHS;
-			ng_fonts[i].glyph_count = count;
-			for (size_t j = 0; j < count; j++) {
-				ng_fonts[i].code_table[j] = code_table[j];
-				ng_fonts[i].advance_table[j] = advance_table[j];
-			}
+			// In place: the generated tables are `static const` (was a copy
+			// truncated to the first 512 glyphs).
+			ng_fonts[i].glyph_count = (code_table && advance_table) ? glyph_count : 0;
+			ng_fonts[i].ext_codes = code_table;
+			ng_fonts[i].ext_advances = advance_table;
 			return;
 		}
 	}
+}
+
+void ng_record_font_kerning(u16 font_id, const s32* pairs, size_t count)
+{
+	for (size_t i = 0; i < ng_font_count; i++) {
+		if (ng_fonts[i].font_id == font_id) {
+			ng_fonts[i].kern_pairs = pairs;
+			ng_fonts[i].kern_count = pairs ? count : 0;
+			return;
+		}
+	}
+}
+
+// s30 w2-rm-avm1-gnash-land: the font was defined with the SmallText flag.
+void ng_record_font_small_text(u16 font_id)
+{
+	for (size_t i = 0; i < ng_font_count; i++) {
+		if (ng_fonts[i].font_id == font_id) { ng_fonts[i].small_text = 1; return; }
+	}
+}
+
+// Kerning adjustment (EM units) for the (left, right) code-point pair, 0 when
+// the font has no such pair. Ruffle font.rs GlyphSource::get_kerning_offset.
+s32 ng_font_kerning_by_idx(int font_idx, u16 left, u16 right)
+{
+	if (font_idx < 0 || (size_t)font_idx >= ng_font_count) return 0;
+	const s32* kp = ng_fonts[font_idx].kern_pairs;
+	size_t lo = 0, hi = ng_fonts[font_idx].kern_count;
+	if (kp == NULL || hi == 0) return 0;
+	u32 key = ((u32)left << 16) | right;
+	while (lo < hi) {
+		size_t mid = lo + (hi - lo) / 2;
+		u32 k = ((u32)kp[3 * mid] << 16) | (u32)(u16)kp[3 * mid + 1];
+		if (k == key) return kp[3 * mid + 2];
+		if (k < key) lo = mid + 1; else hi = mid;
+	}
+	return 0;
 }
 
 void ng_record_font_glyph_base(u16 font_id, size_t glyph_base)
@@ -700,11 +775,13 @@ u16 ng_findFontIdByName(const char* name)
 //      the first registration of a key wins. DefineFontName never registers.
 // The recompiler drops FontInfo / Export events whose character id is not yet
 // defined, which is what Flash does. Lookup is case-insensitive.
-#define MAX_FONT_NAMES_NG 256
-static struct { char name[128]; u16 font_id; u8 bold; u8 italic; } ng_font_names[MAX_FONT_NAMES_NG];
+// Both growable (were fixed 256: tagRegisterFontExport sees EVERY export, so a
+// font exported after the 256th linkage name was not resolvable by name).
+static struct ng_font_name_ent { char name[128]; u16 font_id; u8 bold; u8 italic; } *ng_font_names;
+static size_t ng_font_names_cap = 0;
 static size_t ng_font_name_count = 0;
-#define MAX_FONT_EXPORTS_NG 256
-static struct { char name[128]; u16 char_id; u8 is_font; } ng_font_exports[MAX_FONT_EXPORTS_NG];
+static struct ng_font_export_ent { char name[128]; u16 char_id; u8 is_font; } *ng_font_exports;
+static size_t ng_font_exports_cap = 0;
 static size_t ng_font_export_count = 0;
 
 static void ng_add_font_name(u16 font_id, const char* name, int bold, int italic)
@@ -715,7 +792,8 @@ static void ng_add_font_name(u16 font_id, const char* name, int bold, int italic
 		    strcasecmp(ng_font_names[i].name, name) == 0)
 			return; // first registration wins
 	}
-	if (ng_font_name_count >= MAX_FONT_NAMES_NG) return;
+	if (ng_font_name_count >= ng_font_names_cap
+	    && !ng_table_grow((void**)&ng_font_names, &ng_font_names_cap, sizeof(*ng_font_names), 256)) return;
 	size_t s = ng_font_name_count++;
 	strncpy(ng_font_names[s].name, name, sizeof(ng_font_names[s].name) - 1);
 	ng_font_names[s].name[sizeof(ng_font_names[s].name) - 1] = '\0';
@@ -753,7 +831,8 @@ void tagRegisterFontExport(SWFAppContext* app_context, const char* name, u16 cha
 		if (strcasecmp(ng_font_exports[i].name, name) == 0) { s = i; break; }
 	}
 	if (s == ng_font_export_count) {
-		if (ng_font_export_count >= MAX_FONT_EXPORTS_NG) return;
+		if (ng_font_export_count >= ng_font_exports_cap
+		    && !ng_table_grow((void**)&ng_font_exports, &ng_font_exports_cap, sizeof(*ng_font_exports), 256)) return;
 		ng_font_export_count++;
 	}
 	strncpy(ng_font_exports[s].name, name, sizeof(ng_font_exports[s].name) - 1);
@@ -804,13 +883,13 @@ int ng_findEmbeddedFontId(const char* name, int bold, int italic, u16* out_id)
 }
 
 // TextFormat font name → font id for the AVM1 TextField paths; 0 (the builtin
-// device font) when the SWF embeds no font of that name. The legacy
-// one-name-per-font scan is only consulted if the registry overflowed.
+// device font) when the SWF embeds no font of that name. (The name registry
+// is growable now, so the old overflow fallback to the one-name-per-font scan
+// is gone: it can only overflow on OOM.)
 u16 ng_resolveTextFormatFontId(const char* name, int bold, int italic)
 {
 	u16 id = 0;
 	if (ng_findEmbeddedFontId(name, bold, italic, &id)) return id;
-	if (ng_font_name_count >= MAX_FONT_NAMES_NG) return ng_findFontIdByName(name);
 	// No embedded face: a test.toml `[fonts.*]` device face of that name
 	// (Ruffle html/layout.rs device path), else 0 = the default device font.
 	return ng_resolveDeviceFontId(name, bold, italic);
@@ -824,7 +903,7 @@ u16 ng_resolveTextFormatFontId(const char* name, int bold, int italic)
 // case-insensitively on the full name — returning a row index or -1.
 // ---------------------------------------------------------------------------
 
-// Ruffle `get_or_load_device_font` (library.rs:576-590): the exact query, then
+// Ruffle `get_or_load_device_font` (core/src/library.rs:576-590): the exact query, then
 // FontMap::find's bold/italic compatibility ladder (library.rs:788-845, order
 // tested upstream in tests/swfs/fonts/embed_matching/fallback_preferences).
 int ng_device_font_ladder(const char* name, uint32_t len, int bold, int italic,
@@ -860,7 +939,7 @@ static int ng_devfont_is_ws(char c)
 	       || c == '\v';
 }
 
-// Ruffle html/layout.rs:561-596: split the format's font name on ',', run the
+// Ruffle core/src/html/layout.rs:561-596: split the format's font name on ',', run the
 // ladder per entry; the first entry that resolves wins. -1 when the whole list
 // misses (the caller then uses its DefaultFont). Entries are trimmed ONLY when
 // the name is a list (contains a comma): "Flash only trims whitespace around
@@ -906,8 +985,9 @@ int ng_device_font_list(const char* name, uint32_t len, int bold, int italic,
 // measurement paths (ng_computeTextWidth & co.) use that face's advances.
 // ---------------------------------------------------------------------------
 #define NG_DEVICE_FONT_ID_BASE 0xFF00u
-#define MAX_DEVICE_FONTS_NG 16
-static struct { char name[128]; u8 bold; u8 italic; u16 font_id; } ng_device_fonts[MAX_DEVICE_FONTS_NG];
+// Growable (was a fixed 16, and a 33rd ng_fonts slot also refused it).
+static struct ng_device_font_ent { char name[128]; u8 bold; u8 italic; u16 font_id; } *ng_device_fonts;
+static size_t ng_device_fonts_cap = 0;
 static size_t ng_device_font_count = 0;
 static int ng_device_fonts_loaded = 0;
 
@@ -918,7 +998,10 @@ void ng_register_device_font(const char* name, int bold, int italic,
     const u16* codes, const s32* advances, size_t glyph_count)
 {
 	if (name == NULL || name[0] == '\0' || glyph_count == 0) return;
-	if (ng_device_font_count >= MAX_DEVICE_FONTS_NG || ng_font_count >= MAX_FONTS_NG) return;
+	if (ng_device_font_count >= 0xFFu) return;   // font ids NG_DEVICE_FONT_ID_BASE + k stay u16
+	if (ng_device_font_count >= ng_device_fonts_cap
+	    && !ng_table_grow((void**)&ng_device_fonts, &ng_device_fonts_cap, sizeof(*ng_device_fonts), 16)) return;
+	if (!ng_font_slot_reserve()) return;
 	size_t k = ng_device_font_count++;
 	u16 fid = (u16)(NG_DEVICE_FONT_ID_BASE + k);
 	strncpy(ng_device_fonts[k].name, name, sizeof(ng_device_fonts[k].name) - 1);
@@ -1023,8 +1106,7 @@ int ng_getFontItalic(u16 font_id)
 // ---------------------------------------------------------------------------
 // TextField property registry
 // ---------------------------------------------------------------------------
-#define MAX_TEXTFIELDS_NG 64
-static struct {
+static struct ng_textfields_ent {
 	size_t char_id;
 	char plain_text[1024];
 	char raw_html_text[1024];
@@ -1044,7 +1126,9 @@ static struct {
 	float csm_thickness;
 	float csm_sharpness;
 	int csm_applied;
-} ng_textfields[MAX_TEXTFIELDS_NG];
+	u8 src_swf_version;   // see ng_getTextFieldSrcSwfVersion
+} *ng_textfields;
+static size_t ng_textfields_cap = 0;
 static size_t ng_textfield_count = 0;
 
 int ng_find_textfield(size_t char_id)
@@ -1052,6 +1136,15 @@ int ng_find_textfield(size_t char_id)
 	for (size_t i = 0; i < ng_textfield_count; i++)
 		if (ng_textfields[i].char_id == char_id) return (int)i;
 	return -1;
+}
+
+// SWF version of the movie whose DefineEditText defined each slot (an
+// ImportAssets child like gnash Dejagnu.swf defines its fields with
+// g_swf_version transiently set to its own version). 0 = unknown.
+int ng_getTextFieldSrcSwfVersion(int tf_idx)
+{
+	if (tf_idx < 0 || (size_t)tf_idx >= ng_textfield_count) return 0;
+	return ng_textfields[tf_idx].src_swf_version;
 }
 
 void ng_record_textfield_props(SWFAppContext* app_context, size_t char_id,
@@ -1070,10 +1163,14 @@ void ng_record_textfield_props(SWFAppContext* app_context, size_t char_id,
 	if (_existing >= 0) {
 		i = (size_t)_existing;
 	} else {
-		if (ng_textfield_count >= MAX_TEXTFIELDS_NG) return;
+		if (ng_textfield_count >= ng_textfields_cap && !ng_table_grow((void**)&ng_textfields, &ng_textfields_cap, sizeof(*ng_textfields), 256)) return;
 		i = ng_textfield_count++;
 	}
 	ng_textfields[i].char_id = char_id;
+	{
+		extern int g_swf_version;
+		ng_textfields[i].src_swf_version = (u8) g_swf_version;
+	}
 	strncpy(ng_textfields[i].plain_text, plain_text ? plain_text : "", sizeof(ng_textfields[i].plain_text) - 1);
 	ng_textfields[i].plain_text[sizeof(ng_textfields[i].plain_text) - 1] = '\0';
 	strncpy(ng_textfields[i].raw_html_text, raw_html_text ? raw_html_text : "", sizeof(ng_textfields[i].raw_html_text) - 1);
@@ -1239,13 +1336,18 @@ int ng_getTextFieldIdxByCharId(size_t char_id)
 // ---------------------------------------------------------------------------
 // Exported symbols registry (DoExportAssets → attachMovie linkage)
 // ---------------------------------------------------------------------------
-#define MAX_EXPORTED_SYMBOLS 1024
-static struct {
-	char name[128];
+// Growable (was a fixed 1024: every distinct linkage name past it was
+// dropped, so attachMovie / registerClass / Sound.attachSound on it failed).
+// `name` is heap-owned and never moves: ng_getExportNameForCharId and
+// ng_forEachExportName hand the pointer out across a later table growth.
+static struct ng_export_ent {
+	char* name;
 	size_t char_id;
 	u8 swf_version;
 	u8 movie_id;
-} ng_exported_symbols[MAX_EXPORTED_SYMBOLS];
+	u8 frame_pending;   // export's frame not reached yet (attachMovie-invisible)
+} *ng_exported_symbols;
+static size_t ng_exported_symbols_cap = 0;
 static size_t ng_exported_symbol_count = 0;
 
 u8 g_current_movie_id = 0;
@@ -1272,12 +1374,18 @@ static void ng_register_export_entry(const char* name, size_t char_id,
 			return;
 		}
 	}
-	if (ng_exported_symbol_count < MAX_EXPORTED_SYMBOLS) {
-		strncpy(ng_exported_symbols[ng_exported_symbol_count].name, name, 127);
-		ng_exported_symbols[ng_exported_symbol_count].name[127] = '\0';
+	if (ng_exported_symbol_count < ng_exported_symbols_cap
+	    || ng_table_grow((void**)&ng_exported_symbols, &ng_exported_symbols_cap, sizeof(*ng_exported_symbols), 1024)) {
+		// 127-byte truncation kept from the fixed char[128] field.
+		size_t n = strlen(name); if (n > 127) n = 127;
+		char* nm = (char*) malloc(n + 1);
+		if (nm == NULL) return;
+		memcpy(nm, name, n); nm[n] = '\0';
+		ng_exported_symbols[ng_exported_symbol_count].name = nm;
 		ng_exported_symbols[ng_exported_symbol_count].char_id = char_id;
 		ng_exported_symbols[ng_exported_symbol_count].swf_version = swf_version;
 		ng_exported_symbols[ng_exported_symbol_count].movie_id = movie_id;
+		ng_exported_symbols[ng_exported_symbol_count].frame_pending = 0;
 		ng_exported_symbol_count++;
 	}
 }
@@ -1299,6 +1407,44 @@ size_t ng_lookupExportForMovie(const char* name, u8 movie_id)
 			&& strcasecmp(ng_exported_symbols[i].name, name) == 0)
 			result = ng_exported_symbols[i].char_id;
 	return result;
+}
+
+// attachMovie's lookup: like ng_lookupExportForMovie, but an export whose
+// ExportAssets frame the playhead has not reached is not found (FP32: a
+// frame-2 export attached on frame 1 gives undefined, s28 export_timing).
+size_t ng_lookupExportForMovieReached(const char* name, u8 movie_id)
+{
+	size_t result = (size_t)-1;
+	for (size_t i = 0; i < ng_exported_symbol_count; i++)
+		if (ng_exported_symbols[i].movie_id == movie_id
+			&& strcasecmp(ng_exported_symbols[i].name, name) == 0)
+			result = ng_exported_symbols[i].frame_pending ? (size_t)-1 : ng_exported_symbols[i].char_id;
+	return result;
+}
+
+static void ng_export_set_pending(const char* name, u8 pending)
+{
+	int hit = 0;
+	for (size_t i = 0; i < ng_exported_symbol_count; i++)
+		if (ng_exported_symbols[i].movie_id == g_current_movie_id
+			&& strcasecmp(ng_exported_symbols[i].name, name) == 0)
+		{ ng_exported_symbols[i].frame_pending = pending; hit = 1; }
+	if (!hit && !pending)
+		for (size_t i = 0; i < ng_exported_symbol_count; i++)
+			if (strcasecmp(ng_exported_symbols[i].name, name) == 0)
+				ng_exported_symbols[i].frame_pending = 0;
+}
+
+void tagExportDeferToFrame(SWFAppContext* app_context, const char* name)
+{
+	(void)app_context;
+	ng_export_set_pending(name, 1);
+}
+
+void tagExportFrameReached(SWFAppContext* app_context, const char* name)
+{
+	(void)app_context;
+	ng_export_set_pending(name, 0);
 }
 
 int ng_lookupExportVersion(const char* name)
@@ -1386,12 +1532,14 @@ void tagImportCharacter(SWFAppContext* app_context, size_t local_char_id, const 
 // ---------------------------------------------------------------------------
 // Sound metadata registry
 // ---------------------------------------------------------------------------
-#define MAX_SOUND_METADATA 128
-static struct {
+// Growable (was a fixed 128: Sound.duration / position math of every later
+// DefineSound read undefined).
+static struct ng_sound_meta_ent {
 	u16 char_id;
 	u8 rate;
 	u32 sample_count;
-} g_sound_metadata[MAX_SOUND_METADATA];
+} *g_sound_metadata;
+static size_t g_sound_metadata_cap = 0;
 static size_t g_sound_metadata_count = 0;
 
 int32_t ng_getSoundDuration(u16 char_id)
@@ -1409,7 +1557,8 @@ int32_t ng_getSoundDuration(u16 char_id)
 
 void ng_registerSoundMetadata(u16 sound_id, u8 rate, u32 sample_count)
 {
-	if (g_sound_metadata_count < MAX_SOUND_METADATA) {
+	if (g_sound_metadata_count < g_sound_metadata_cap
+	    || ng_table_grow((void**)&g_sound_metadata, &g_sound_metadata_cap, sizeof(*g_sound_metadata), 128)) {
 		g_sound_metadata[g_sound_metadata_count].char_id = sound_id;
 		g_sound_metadata[g_sound_metadata_count].rate = rate;
 		g_sound_metadata[g_sound_metadata_count].sample_count = sample_count;
@@ -1497,6 +1646,15 @@ static u16 ng_decode_utf8_char(const char* text, size_t text_len, size_t* pos)
 
 static int ng_device_font_mode = 0;
 void ng_setDeviceFontMode(int mode) { ng_device_font_mode = mode; }
+// s30 w2-rm-avm1-gnash-land: set by the AVM1 textWidth getter only
+// (computeTextFieldDimension). FP32 measures a SmallText embedded font's
+// textWidth as the sum of ceil(advance x size / em) whole pixels per glyph
+// (gnash misc-ming.all/EmbeddedFontTest golden: all 12 widths exact); with
+// SmallText cleared it gives the unrounded sum, truncated (FP32
+// embeddedfont_smalltext_probe off.lnx.txt). Autosize, wrapping, textHeight
+// and rendering are untouched.
+static int ng_small_text_ceil_mode = 0;
+void ng_setSmallTextCeilMode(int mode) { ng_small_text_ceil_mode = mode; }
 
 static int ng_round_to_pixel(int twips) {
 	double px = (double)twips / 20.0;
@@ -1522,6 +1680,8 @@ static int ng_round_ls_to_pixel(int ls_twips) {
 static int g_tab_stops_twips[64];
 static int g_tab_stop_count = 0;
 static u16 g_tab_font_height = 0;
+static int g_tab_default_T = 0;   // Flash default stop pitch, twips
+static int g_tab_origin_twips = 40;  // text origin from the field edge: gutter + margin + indent
 
 void ng_setTabStops(const int* stops_twips, int count, u16 font_height)
 {
@@ -1541,9 +1701,38 @@ static int ng_next_tab_stop(int cursor_twips)
 		}
 		return cursor_twips;
 	}
-	int modulo = (int)(g_tab_font_height * 2.7f);
-	if (modulo <= 0) return cursor_twips;
-	return ((cursor_twips / modulo) + 1) * modulo;
+	// s27 n-levels-5plus: Flash Player 32's default stops (the painter's
+	// tag.c tf_default_tab_stop rule): multiples of T = 2 * (ascent + descent),
+	// each truncated to whole twips at the run size, counted from the field's
+	// left EDGE (text origin + the 2 px gutter). Ruffle's 2.7 * size from the
+	// text origin is NOT Flash (regression/avm1_edittext_tab_render: Flash
+	// textWidth d=45 b=93 c=24, Ruffle 59/64/39).
+	int t = g_tab_default_T;
+	if (t <= 0) {
+		// No font metrics: keep the old size-based fallback.
+		int modulo = (int)(g_tab_font_height * 2.7f);
+		if (modulo <= 0) return cursor_twips;
+		return ((cursor_twips / modulo) + 1) * modulo;
+	}
+	int fx = cursor_twips + g_tab_origin_twips;
+	return ((fx / t) + 1) * t - g_tab_origin_twips;
+}
+
+// T for the measured run's font (0 = unknown -> 2.7 * size fallback), and the
+// text origin's distance from the field edge. Flash oracle
+// (regression/avm1_edittext_tabstops_metric): leftMargin and indent both move
+// the origin the default stops are counted from (textWidth excludes them).
+static void ng_set_tab_font(int font_idx, int em, u16 font_height, int left_margin_twips, int indent_twips)
+{
+	int lo = left_margin_twips + indent_twips;
+	g_tab_origin_twips = 40 + (lo > 0 ? lo : 0);
+	g_tab_default_T = 0;
+	if (font_idx < 0 || em <= 0) return;
+	int a = (int)((double)ng_fonts[font_idx].ascent * (double)font_height / (double)em);
+	int d = (int)((double)ng_fonts[font_idx].descent * (double)font_height / (double)em);
+	if (a < 0) a = 0;
+	if (d < 0) d = 0;
+	g_tab_default_T = 2 * (a + d);
 }
 
 static int ng_measure_substr_twips(int font_idx, int em, u16 font_height,
@@ -1584,6 +1773,7 @@ static int ng_wrap_count_lines(int font_idx, int em, u16 font_height,
     int left_margin_twips, int right_margin_twips, int indent_twips,
     int* max_width_out, int* max_width_full_out, int letter_spacing_twips)
 {
+	ng_set_tab_font(font_idx, em, font_height, left_margin_twips, indent_twips);
 	if (text_len == 0) {
 		*max_width_out = 0;
 		if (max_width_full_out) *max_width_full_out = 0;
@@ -1729,6 +1919,31 @@ static int ng_wrap_count_lines(int font_idx, int em, u16 font_height,
 				}
 				char_pos = next_pos;
 			}
+			// SWF7 and below: when at most ONE character of a too-wide first
+			// word fits, Flash gives up wrapping and lays the rest of the line
+			// out unbroken (Ruffle html/line_wrapping.rs wrap_line:
+			// `if line_end <= 1 { return None }` for !swf8; gnash
+			// TextField.as:972-976 `_width = 10` keeps textWidth 63 below v8).
+			if (!is_swf8) {
+				int fit_chars = 0, fit_w = 0;
+				for (size_t p = seg_start; p < seg_end; ) {
+					size_t np = p;
+					ng_decode_utf8_char(text, seg_end, &np);
+					int w = ng_measure_substr_twips(font_idx, em, font_height, text, seg_start, np, letter_spacing_twips);
+					if (w > cur_avail) break;
+					fit_chars++; fit_w = w; p = np;
+					if (fit_chars > 1) break;
+				}
+				(void)fit_w;
+				if (fit_chars <= 1) {
+					int rest_w = ng_measure_substr_twips(font_idx, em, font_height, text, seg_start, text_len, letter_spacing_twips);
+					cur_line_w += rest_w;
+					trimmed_line_w = cur_line_w;
+					if (trimmed_line_w > max_line_w) max_line_w = trimmed_line_w;
+					if (cur_line_w > max_line_w_full) max_line_w_full = cur_line_w;
+					break;
+				}
+			}
 			if (last_fitting_pos == (int)seg_start) {
 				size_t tmp = seg_start;
 				ng_decode_utf8_char(text, seg_end, &tmp);
@@ -1770,6 +1985,7 @@ int ng_computeTextWidth(u16 font_id, u16 font_height, const char* text, size_t t
 
 	int em = ng_fonts[fi].em_square;
 	if (em <= 0) em = 1024;
+	ng_set_tab_font(fi, em, font_height, left_margin_twips, indent_twips);
 
 	if (!word_wrap || field_width_twips <= 0) {
 		int trim_trailing = (swf_version >= 8 && align != 0);
@@ -1777,6 +1993,8 @@ int ng_computeTextWidth(u16 font_id, u16 font_height, const char* text, size_t t
 		int cur_width_twips = 0;
 		int cur_trimmed_twips = 0;
 		int _tw_ls_r = ng_device_font_mode ? ng_round_ls_to_pixel(letter_spacing_twips) : 0;
+		int _tw_st_ceil = ng_small_text_ceil_mode && !ng_device_font_mode &&
+		    ng_fonts[fi].small_text && !ng_fonts[fi].is_builtin;
 		for (size_t i = 0; i < text_len; ) {
 			unsigned char c = (unsigned char)text[i];
 			if (c == '\r' || c == '\n') {
@@ -1801,7 +2019,13 @@ int ng_computeTextWidth(u16 font_id, u16 font_height, const char* text, size_t t
 			int glyph_twips = 0;
 			if (adv >= 0) {
 				int raw = (int)((float)adv * (float)font_height / (float)em);
-				if (ng_device_font_mode) {
+				if (_tw_st_ceil) {
+					long long num = (long long)adv * (long long)font_height;
+					long long den = (long long)em * 20;
+					glyph_twips = (int)(((num + den - 1) / den) * 20) + letter_spacing_twips;
+					if (glyph_twips <= 0 && letter_spacing_twips < 0)
+						glyph_twips = raw;
+				} else if (ng_device_font_mode) {
 					int unspaced = ng_round_to_pixel(raw);
 					if (_tw_ls_r != 0) {
 						int spaced = unspaced + _tw_ls_r;
@@ -2006,6 +2230,22 @@ static int ng_measure_substr_mixed_twips(int font_idx, int em,
 	return w;
 }
 
+// ng_computeScrollMixedFont's line tables: move from the caller's inline
+// arrays to the heap (then double). 0 only on OOM (line dropped, as before).
+static int ng_layout_lines_grow(int** offs, int** exts, int* cap, int* offs_inline, int* exts_inline)
+{
+	int ncap = *cap * 2;
+	int* no = (int*) malloc((size_t) ncap * sizeof(int));
+	int* ne = (int*) malloc((size_t) ncap * sizeof(int));
+	if (no == NULL || ne == NULL) { free(no); free(ne); return 0; }
+	memcpy(no, *offs, (size_t) *cap * sizeof(int));
+	memcpy(ne, *exts, (size_t) *cap * sizeof(int));
+	if (*offs != offs_inline) free(*offs);
+	if (*exts != exts_inline) free(*exts);
+	*offs = no; *exts = ne; *cap = ncap;
+	return 1;
+}
+
 void ng_computeScrollMixedFont(u16 font_id, u16 base_font_height, s16 leading_twips,
     const char* text, size_t text_len,
     int word_wrap, int field_width_twips, int swf_version,
@@ -2022,9 +2262,18 @@ void ng_computeScrollMixedFont(u16 font_id, u16 base_font_height, s16 leading_tw
 	int em = ng_fonts[fi].em_square;
 	if (em <= 0) em = 1024;
 
-	#define MAX_LAYOUT_LINES 256
-	int line_offsets[MAX_LAYOUT_LINES];
-	int line_extents[MAX_LAYOUT_LINES];
+	// Line tables: 256 inline, growing onto the heap past that (s26
+	// w2-robustness-land; it was a fixed 256, so line 257+ of a long field
+	// was not recorded and maxscroll / bottomScroll / textHeight saturated).
+	// MAX_LAYOUT_LINES is the live capacity, so the reads below stay bounded.
+	#define LAYOUT_LINES_INLINE 256
+	int line_offsets_inline[LAYOUT_LINES_INLINE];
+	int line_extents_inline[LAYOUT_LINES_INLINE];
+	int* line_offsets = line_offsets_inline;
+	int* line_extents = line_extents_inline;
+	int layout_cap = LAYOUT_LINES_INLINE;
+	#define MAX_LAYOUT_LINES layout_cap
+	#define LAYOUT_LINE_ROOM(i) ((i) < layout_cap || ng_layout_lines_grow(&line_offsets, &line_extents, &layout_cap, line_offsets_inline, line_extents_inline))
 	int total_visual_lines = 0;
 
 	#define GET_FONT_HEIGHT_AT(pos) ({ \
@@ -2081,7 +2330,7 @@ void ng_computeScrollMixedFont(u16 font_id, u16 base_font_height, s16 leading_tw
 			}
 
 			last_line_was_empty = (hline_len == 0 && is_end);
-			if (total_visual_lines < MAX_LAYOUT_LINES) {
+			if (LAYOUT_LINE_ROOM(total_visual_lines)) {
 				line_offsets[total_visual_lines] = cursor_y;
 				line_extents[total_visual_lines] = cursor_y + lh;
 			}
@@ -2169,6 +2418,39 @@ void ng_computeScrollMixedFont(u16 font_id, u16 base_font_height, s16 leading_tw
 						if (is_swf8 && last_fitting_pos > seg_start && char_w > cur_avail) break;
 						char_pos = next_pos;
 					}
+					// SWF7 and below: when at most ONE character of a too-wide
+					// first word fits, Flash gives up wrapping and the rest of
+					// this hard line is laid out unbroken (Ruffle
+					// html/line_wrapping.rs wrap_line `if line_end <= 1 { return
+					// None }`; every later span then sees remaining_width < 0 and
+					// gives up too). Same rule as ng_wrap_count_lines' !is_swf8
+					// block (s26 w2-avm1-text-resolve, item 7b).
+					if (!is_swf8) {
+						int fit_chars = 0;
+						for (size_t p = seg_start; p < seg_end; ) {
+							size_t np = p;
+							ng_decode_utf8_char(hline, seg_end, &np);
+							int w = ng_measure_substr_mixed_twips(fi, em,
+								text, line_start + seg_start, line_start + np, letter_spacing_twips,
+								run_starts, run_lengths, run_font_heights, run_count, base_font_height);
+							if (w > cur_avail) break;
+							fit_chars++; p = np;
+							if (fit_chars > 1) break;
+						}
+						if (fit_chars <= 1) {
+							if (run_count > 0) {
+								for (int r = 0; r < run_count; r++) {
+									u32 rs = run_starts[r], rl = run_lengths[r];
+									if (rs < (u32)(line_start + hline_len) && rs + rl > (u32)(line_start + seg_start)) {
+										if (run_font_heights[r] > cur_line_max_fh) cur_line_max_fh = run_font_heights[r];
+									}
+								}
+							}
+							cur_line_w = 1; // non-empty line; closed after the loop
+							seg_start = hline_len;
+							continue;
+						}
+					}
 					if (last_fitting_pos == seg_start) {
 						size_t tmp = seg_start;
 						ng_decode_utf8_char(hline, seg_end, &tmp);
@@ -2180,7 +2462,7 @@ void ng_computeScrollMixedFont(u16 font_id, u16 base_font_height, s16 leading_tw
 					int desc = (int)((float)ng_fonts[fi].descent * (float)fh / (float)em);
 					int lh = asc + desc;
 					if (total_visual_lines == 0) lh += (int)leading_twips;
-					if (total_visual_lines < MAX_LAYOUT_LINES) {
+					if (LAYOUT_LINE_ROOM(total_visual_lines)) {
 						line_offsets[total_visual_lines] = cursor_y;
 						line_extents[total_visual_lines] = cursor_y + lh;
 					}
@@ -2197,7 +2479,7 @@ void ng_computeScrollMixedFont(u16 font_id, u16 base_font_height, s16 leading_tw
 					int desc = (int)((float)ng_fonts[fi].descent * (float)fh / (float)em);
 					int lh = asc + desc;
 					if (total_visual_lines == 0) lh += (int)leading_twips;
-					if (total_visual_lines < MAX_LAYOUT_LINES) {
+					if (LAYOUT_LINE_ROOM(total_visual_lines)) {
 						line_offsets[total_visual_lines] = cursor_y;
 						line_extents[total_visual_lines] = cursor_y + lh;
 					}
@@ -2216,7 +2498,7 @@ void ng_computeScrollMixedFont(u16 font_id, u16 base_font_height, s16 leading_tw
 			int desc = (int)((float)ng_fonts[fi].descent * (float)fh / (float)em);
 			int lh = asc + desc;
 			if (total_visual_lines == 0) lh += (int)leading_twips;
-			if (total_visual_lines < MAX_LAYOUT_LINES) {
+			if (LAYOUT_LINE_ROOM(total_visual_lines)) {
 				line_offsets[total_visual_lines] = cursor_y;
 				line_extents[total_visual_lines] = cursor_y + lh;
 			}
@@ -2231,6 +2513,8 @@ void ng_computeScrollMixedFont(u16 font_id, u16 base_font_height, s16 leading_tw
 		if (out_maxscroll) *out_maxscroll = 1;
 		if (out_bottomscroll) *out_bottomscroll = 1;
 		if (out_text_height_twips) *out_text_height_twips = 0;
+		if (line_offsets != line_offsets_inline) free(line_offsets);
+		if (line_extents != line_extents_inline) free(line_extents);
 		return;
 	}
 
@@ -2284,7 +2568,11 @@ void ng_computeScrollMixedFont(u16 font_id, u16 base_font_height, s16 leading_tw
 		if (bottomscroll < 1) bottomscroll = 1;
 		*out_bottomscroll = bottomscroll;
 	}
+	if (line_offsets != line_offsets_inline) free(line_offsets);
+	if (line_extents != line_extents_inline) free(line_extents);
 	#undef MAX_LAYOUT_LINES
+	#undef LAYOUT_LINE_ROOM
+	#undef LAYOUT_LINES_INLINE
 	#undef GET_FONT_HEIGHT_AT
 }
 

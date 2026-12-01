@@ -52,11 +52,13 @@ RUNTIME_C=(
     libswf/swf.c libswf/tag.c libswf/tag_stubs.c libswf/shape_hit_test.c
     libswf/ng_shared.c libswf/hit_test.c libswf/graphics_stubs.c
     libswf/stb_image_impl.c
+    avm2/avm2_cpu_raster.c actionmodern/avm1_filter_kernels.c
     audio/audio.c audio/audio_output_web.c
     rendering/render_webgpu.c
     memory/heap.c
 )
 for f in "${RUNTIME_C[@]}"; do cp -p "${RT}/src/${f}" "${SRC}/"; done
+cp -p "${RT}/src/avm2/avm2_bitmap.c" "${SRC}/avm2_bitmap_kernels.inc"  # avm1_filter_kernels.c (s27)
 cp -p "${RT}/src/actionmodern/unicode_case_tables.h" "${SRC}/"
 cp -p "${RT}/lib/c-hashmap/map.c" "${RT}/lib/c-hashmap/map.h" "${SRC}/"
 cp -p "${RT}/lib/o1heap/o1heap.c" "${RT}/lib/o1heap/o1heap.h" "${SRC}/"
@@ -122,14 +124,20 @@ for src in "${SRC}"/*.c; do
     o="$(opt_for "$(basename "${src}")")"
     printf '  %-28s %s\n' "$(basename "${src}")" "${o}"
     emcc -DUSE_WEBGPU "${EXTRA_DEFINES[@]}" "${SIMD[@]}" --use-port=emdawnwebgpu \
-        "${INCLUDES[@]}" "${WARN[@]}" "${o}" -c "${src}" -o "${obj}"
+        "${INCLUDES[@]}" "${WARN[@]}" "${o}" -fno-strict-aliasing -c "${src}" -o "${obj}"
     N=$((N+1))
 done
 echo "  (${N} TUs compiled)"
 
 echo "=== Linking out/${NAME}.js + out/${NAME}.wasm ==="
+# wasm-ld guard: a call through an undeclared (implicit int) prototype whose
+# definition returns something else links as a "function signature mismatch"
+# stub that traps at run time -- silently, the frame loop just stops
+# (s27: ng_rootDLLeave, 78fee9e13 -> eaa3e70f7). A clean browser link has zero
+# wasm-ld warnings, so any warning fails the build. SWF_WASM_LD_WARN_OK=1 opts out.
+WASM_LD_GUARD=(-Wl,--fatal-warnings); [ "${SWF_WASM_LD_WARN_OK:-0}" = "1" ] && WASM_LD_GUARD=()
 LINK_EXTRA=(); [ "${IS_AVM2}" = true ] && LINK_EXTRA=(-sUSE_ZLIB=1 -s MAXIMUM_MEMORY=4GB)
-emcc "${OBJS[@]}" --use-port=emdawnwebgpu "${SIMD[@]}" \
+emcc "${OBJS[@]}" --use-port=emdawnwebgpu "${SIMD[@]}" "${WASM_LD_GUARD[@]}" \
     -o "${OUT}/${NAME}.js" \
     -s WASM=1 \
     -s EXPORTED_FUNCTIONS="${EXPORTED_FUNCS}" \

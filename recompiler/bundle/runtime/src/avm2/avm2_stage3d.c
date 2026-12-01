@@ -1,6 +1,6 @@
 // avm2_stage3d.c — flash.display.Stage3D + the flash.display3D family.
 //
-// Tranche S1 of the shader/3D arc (SWFRecompDocs/plans/shader3d-arc.md).
+// Tranche S1 of the shader/3D arc (SWFRecomp-CC-history:SWFRecompDocs/plans/shader3d-arc.md).
 //
 // There is no GPU behind any of this, and the corpus does not ask for one:
 // every graded line in the Stage3D block is a *trace*, produced either by the
@@ -12,8 +12,8 @@
 //
 // The three mechanisms that carry the yield:
 //
-//   * Profile negotiation (Ruffle core/.../display/Stage3D.as +
-//     stage_3d.rs:6-69). `requestContext3D` validates ONE profile string and
+//   * Profile negotiation (Ruffle core/src/avm2/globals/flash/display/Stage3D.as +
+//     core/src/avm2/globals/flash/display/stage_3d.rs:6-69). `requestContext3D` validates ONE profile string and
 //     requests it; `requestContext3DMatchingProfiles` validates a whole
 //     Vector and the highest-ranked REQUESTED profile wins regardless of the
 //     vector's order. The two #2008 messages differ: `checkProfile` names the
@@ -35,7 +35,7 @@
 //     avm2/stage3d_context3d_string_args enumerates all 158 of them.
 //
 // Tranche S2 adds the AGAL bytecode validator behind `Program3D.upload`
-// (agal_validate below) — a transliteration of naga-agal's parse_bytecode +
+// (agal_validate below) — a transliteration of naga-agal's (render/naga-agal/src/builder.rs) parse_bytecode +
 // extract_sampler_configs validation arms, with Ruffle's AgalError -> FP error
 // mapping from core/src/avm2/error.rs::make_agal_upload_error. Ruffle's parser
 // `unwrap()`s on out-of-range register-type bits; we must not copy the panic,
@@ -382,7 +382,7 @@ static Avm2Texture3DExt* texture_ext(Avm2Activation* act)
 //
 // It is a CPU implementation on purpose. Ruffle's own goldens are produced by
 // lavapipe, so an exact-pixel match is not automatic either way; what IS
-// measured (SWFRecompDocs/plans/session19-fanout-reports/w1-gfx-stage3d-report.md
+// measured (SWFRecomp-CC-history:SWFRecompDocs/plans/session19-fanout-reports/w1-gfx-stage3d-report.md
 // §4) is that this four-part model reproduces `avm2/stage3d_triangle`'s golden
 // to max channel diff 1 with zero channels over tolerance:
 //
@@ -4080,7 +4080,7 @@ static Avm2Value matrix3d_set_position(Avm2Activation* act)
 }
 
 // ---------------------------------------------------------------------------
-// recompose / decompose / transformVectors (Ruffle geom/Matrix3D.as)
+// recompose / decompose / transformVectors (Ruffle core/src/avm2/globals/flash/geom/Matrix3D.as)
 // ---------------------------------------------------------------------------
 
 static void m3d_set_component(Avm2Context* ctx, Avm2Object* v, const char* name,
@@ -4168,17 +4168,17 @@ static Avm2Value matrix3d_recompose(Avm2Activation* act)
 		double sx = sin(m3d_component(ctx, r, "x"));
 		double sy = sin(m3d_component(ctx, r, "y"));
 		double sz = sin(m3d_component(ctx, r, "z"));
-		m[0] = cy * cz * sx3;
-		m[1] = cy * sz * sx3;
-		m[2] = -sy * sx3;
+		m[0] = cy * cz;
+		m[1] = cy * sz;
+		m[2] = -sy;
 		m[3] = 0;
-		m[4] = (sx * sy * cz - cx * sz) * sy3;
-		m[5] = (sx * sy * sz + cx * cz) * sy3;
-		m[6] = sx * cy * sy3;
+		m[4] = (sx * sy * cz - cx * sz);
+		m[5] = (sx * sy * sz + cx * cz);
+		m[6] = sx * cy;
 		m[7] = 0;
-		m[8] = (cx * sy * cz + sx * sz) * sz3;
-		m[9] = (cx * sy * sz - sx * cz) * sz3;
-		m[10] = cx * cy * sz3;
+		m[8] = (cx * sy * cz + sx * sz);
+		m[9] = (cx * sy * sz - sx * cz);
+		m[10] = cx * cy;
 		m[11] = 0;
 	}
 	else
@@ -4230,23 +4230,46 @@ static Avm2Value matrix3d_recompose(Avm2Activation* act)
 				                 "invalid.");
 			}
 		}
-		m[0] = (1 - 2 * y * y - 2 * z * z) * sx3;
-		m[1] = (2 * x * y + 2 * w * z) * sx3;
-		m[2] = (2 * x * z - 2 * w * y) * sx3;
+		m[0] = (1 - 2 * y * y - 2 * z * z);
+		m[1] = (2 * x * y + 2 * w * z);
+		m[2] = (2 * x * z - 2 * w * y);
 		m[3] = 0;
-		m[4] = (2 * x * y - 2 * w * z) * sy3;
-		m[5] = (1 - 2 * x * x - 2 * z * z) * sy3;
-		m[6] = (2 * y * z + 2 * w * x) * sy3;
+		m[4] = (2 * x * y - 2 * w * z);
+		m[5] = (1 - 2 * x * x - 2 * z * z);
+		m[6] = (2 * y * z + 2 * w * x);
 		m[7] = 0;
-		m[8] = (2 * x * z + 2 * w * y) * sz3;
-		m[9] = (2 * y * z - 2 * w * x) * sz3;
-		m[10] = (1 - 2 * x * x - 2 * y * y) * sz3;
+		m[8] = (2 * x * z + 2 * w * y);
+		m[9] = (2 * y * z - 2 * w * x);
+		m[10] = (1 - 2 * x * x - 2 * y * y);
 		m[11] = 0;
 	}
-	m[12] = m3d_component(ctx, t, "x");
-	m[13] = m3d_component(ctx, t, "y");
-	m[14] = m3d_component(ctx, t, "z");
+	// FP composes the result as FULL 4x4 products, M = T * (R * S), with the
+	// rotation carrying appendRotation's pivot translation column (0 - R.0).
+	// For finite input this is bit-identical to the closed form (every extra
+	// term is an exact +0), but IEEE 0*NaN / 0*Inf = NaN spreads non-finite
+	// components the way FP does. Measured on matrix3d_recompose_edge_cases
+	// (B1 follow-up, FP32 capture == golden): a NaN/Inf scale.x poisons all of
+	// column 0 (m30 included); a NaN/Inf rotation poisons all 16 entries; a
+	// non-finite translation poisons the 3x3 and keeps m30..m32 = 0.
+	for (int row = 0; row < 3; row++)
+		m[12 + row] = 0 - (m[row] * 0 + m[4 + row] * 0 + m[8 + row] * 0);
+	m[3] = m[7] = m[11] = 0;
 	m[15] = 1;
+	double sm[16], ts[16], rs[16];
+	m3d_identity(sm);
+	sm[0] = sx3; sm[5] = sy3; sm[10] = sz3;
+	m3d_identity(ts);
+	ts[12] = m3d_component(ctx, t, "x");
+	ts[13] = m3d_component(ctx, t, "y");
+	ts[14] = m3d_component(ctx, t, "z");
+	for (int c = 0; c < 4; c++)        // rs = R * S   (column-major m[c*4+r])
+		for (int r4 = 0; r4 < 4; r4++)
+			rs[c * 4 + r4] = m[r4] * sm[c * 4] + m[4 + r4] * sm[c * 4 + 1]
+			               + m[8 + r4] * sm[c * 4 + 2] + m[12 + r4] * sm[c * 4 + 3];
+	for (int c = 0; c < 4; c++)        // mm = T * rs
+		for (int r4 = 0; r4 < 4; r4++)
+			mm[c * 4 + r4] = ts[r4] * rs[c * 4] + ts[4 + r4] * rs[c * 4 + 1]
+			               + ts[8 + r4] * rs[c * 4 + 2] + ts[12 + r4] * rs[c * 4 + 3];
 	m3d_narrow(mm, e->m);
 
 	// A zero scale component is written as a literal 0 (no 1e-15 substitution)
@@ -4478,7 +4501,7 @@ static Avm2Value matrix3d_copy_to_matrix3d(Avm2Activation* act)
 }
 
 // ---------------------------------------------------------------------------
-// Matrix3D.interpolate / interpolateTo (Ruffle geom/Matrix3D.as:69-175)
+// Matrix3D.interpolate / interpolateTo (Ruffle core/src/avm2/globals/flash/geom/Matrix3D.as:69-175)
 // ---------------------------------------------------------------------------
 
 // Normalized rotation quaternion (x,y,z,w) of a raw column-major 4x4, read
@@ -4654,7 +4677,7 @@ static Avm2Value matrix3d_interpolate_to(Avm2Activation* act)
 }
 
 // ---------------------------------------------------------------------------
-// flash.geom.Utils3D (Ruffle geom/Utils3D.as, itself from OpenFL)
+// flash.geom.Utils3D (Ruffle core/src/avm2/globals/flash/geom/Utils3D.as, itself from OpenFL)
 // ---------------------------------------------------------------------------
 
 // projectVector(m, v): transformVector then divide x/y/z by the resulting w.

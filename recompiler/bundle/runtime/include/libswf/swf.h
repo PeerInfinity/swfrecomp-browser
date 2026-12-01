@@ -189,7 +189,6 @@ typedef struct DisplayObject
 	size_t sprite_current_frame;
 	u8 sprite_is_playing;         // 0=stopped, 1=playing (default 1)
 	u8 attach_registration;       // CI modes: this entry is ng_attachMovie's REGISTRATION copy of a non-root attached clip in its parent's sprite_display_list (lookup/render alias sharing the clip's child-list buffer). Its timeline is owned by ng_advance_attached_clip_playheads, so the timeline advance walks skip it (else its children double-advance). Cleared by tagPlaceObject2.
-	u8 natural_oneshot;          // browser-WASM: set at attach for auto-play one-shot particle clips (ParticleManager "pfx*"); advance_attached_clip_natural plays them forward (placement tags) and REMOVES them on wrap (mimics their last-frame removeMovieClip). Fixes Metanet N leftover laser/death lines + the particle-overdraw fps cost (both gone when the stuck particle self-removes). See [[n-laser-is-frozen-particle-sprite-not-drawing-api]].
 	int sprite_manual_next_frame;  // pending manual frame nav
 	size_t sprite_next_frame;      // target frame
 	char* instance_name;           // from PlaceObject2 HasName (or NULL)
@@ -259,13 +258,6 @@ typedef struct DisplayObject
 	u8 clone_replaced;      // 1 if slot was overwritten by an AS clone (CloneSprite / duplicateMovieClip).
 	                        // Mirrors Ruffle's `avm1_clone_target.is_some()` — survives_rewind returns false
 	                        // so backward goto removes the clone and freshly re-places the static MC.
-	u8 pending_remove;      // browser-WASM only: tagRemoveObject(2) deferred the
-	                        // immediate invalidate+clear so a same-tick Place at the
-	                        // same depth can reclaim the cached MC instead of leaking
-	                        // a fresh one each frame_func re-run. Cleared by
-	                        // tagPlaceObject2/Ratio (reclaim path) or finalized by
-	                        // tagShowFrame fallback. See browser_wasm_frame_func_rerun
-	                        // auto-memory.
 	u8 as_hidden;           // 1 if AS set _visible=false on the MC linked to this entry
 	                        // (synced from actionSetProperty via mc->display_obj). Zero-init
 	                        // = visible. The render loop skips drawing entries with this set;
@@ -355,6 +347,34 @@ typedef struct DisplayObject
 	// deliberately NOT flagged — their root registration entry shares the child
 	// list and is already walked (flagging them would double-fire).
 	u8 attach_standalone;
+
+	// s26 w2-cm-chain-cab-edge: 1 when this placement's ColorMatrix filter-list
+	// members are rendered as live filter passes instead of being folded into
+	// its cxform (tagSetColorMatrixLive; tag.c obj_filter_routed). Placement-
+	// scoped like filter_chain, and cleared with it.
+	u8 cm_live;
+
+	// s27 w2-applyfilter-cm: 1 when the recompiler FOLDED this placement's
+	// ColorMatrixFilters into cxform_id (tagSetColorMatrixFolded), with the
+	// placement's own (unfolded) cxform id in cm_plain_cxform_id. AS replacing
+	// the filter list (`mc.filters = ...`) drops the authored CMs, so
+	// action.c avm1ApplyRuntimeFiltersToEntry restores the plain id. Cleared
+	// with cm_live.
+	u8 cm_folded;
+	u32 cm_plain_cxform_id;
+
+	// s28 w2-occupied-depth: SWF <= 5 keep-both rule. Flash 5-era players keep a
+	// PlaceObject (Move=0) whose depth is already occupied: the newcomer is
+	// inserted BEHIND the occupant and both stay rendered and addressable
+	// (FP32 on gnash misc-ming place_object_test: `#passed: 7`; the same SWF
+	// patched to v6+ refuses the newcomer). The newcomer lives in a standalone
+	// heap DisplayObject chained here (deepest last); the render walks draw the
+	// chain behind this entry. NULL for every SWF >= 6 movie. See tag.c
+	// ng_place_under_occupant.
+	struct DisplayObject* ng_under;
+	// 1 on a keep-both heap entry itself (it is drawn by its occupant's
+	// render walk; the root-attached-MC passes must not draw it again).
+	u8 ng_is_under;
 } DisplayObject;
 
 typedef struct KeyState {

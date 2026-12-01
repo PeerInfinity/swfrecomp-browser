@@ -1,6 +1,6 @@
 // avm2_pixelbender.c — PBJ bytecode parser + the flash.display Shader surface.
 //
-// Tranche P1 of the shader/3D arc (SWFRecompDocs/plans/shader3d-arc.md §4).
+// Tranche P1 of the shader/3D arc (SWFRecomp-CC-history:SWFRecompDocs/plans/shader3d-arc.md §4).
 //
 // The parser is a transliteration of Ruffle's render/pixel_bender/src/
 // parser.rs (834 lines): strings are NUL-terminated byte runs, float literals
@@ -13,7 +13,7 @@
 // param they belong to that param, and anything left at EOF goes to the LAST
 // param. Qualifier byte 2 = out, EVERY other value = in.
 //
-// Error mapping (shader_data.rs:31-36): a short read → EOFError #2030;
+// Error mapping (core/src/avm2/globals/flash/display/shader_data.rs:31-36): a short read → EOFError #2030;
 // everything else → ArgumentError #2004. Ruffle PANICS on unknown opcode /
 // bad metadata type / mask asserts / metadata-on-texture-param — we must not
 // copy the panics, so all of those map to #2004 as well.
@@ -1054,7 +1054,7 @@ static Avm2Value shader_set_precision(Avm2Activation* act)
 // Ruffle has NO CPU PixelBender evaluator — `run_pixelbender_shader` exists
 // only in the wgpu backend, which transpiles the PBJ program to WGSL via
 // render/naga-pixelbender. So this is a from-scratch interpreter whose
-// SEMANTICS are transliterated from that transpiler (lib.rs:857-1420), not its
+// SEMANTICS are transliterated from that transpiler (render/naga-pixelbender/src/lib.rs:857-1420), not its
 // plumbing. The model it encodes:
 //
 //   * Two register banks, vec4-f32 and vec4-i32, indexed independently. EVERY
@@ -1239,6 +1239,8 @@ static void pb_store_matrix(PbEval* ev, const PbjReg* dst, const PbMat* m)
 // supplied directly (a filter source / applyFilter destination).
 static int g_pb_filter_mode = 0;
 static const Avm2BitmapDataExt* g_pb_tex0_override = NULL;
+// blendShader mode (avm2_pixelbender_run_blend): input 1 := the foreground.
+static const Avm2BitmapDataExt* g_pb_tex1_override = NULL;
 static Avm2BitmapDataExt* g_pb_target_override = NULL;
 // ShaderFilter extensions: output pixel (x, y) evaluates outCoord at
 // (x + off_x + 0.5, y + off_y + 0.5) in SOURCE space (off = -left/-top).
@@ -1833,6 +1835,26 @@ int avm2_pixelbender_run_filter(Avm2Context* ctx, Avm2Value shader,
 	return err == 0;
 }
 
+// Run `shader` as a blendShader (Ruffle surface.rs Chunk::Blend
+// ChunkBlendMode::Shader): ShaderMode::Filter with input 0 := the backdrop
+// (`bg`, the parent target's blend buffer) and input 1 := the blended
+// object's own layer (`fg`). Both are PREMULTIPLIED ARGB render targets and
+// the kernel sees the premultiplied values as-is; the output (written over all
+// of `dst`) is drawn back as premultiplied pixels. bg, fg and dst share one
+// origin (output pixel (x, y) samples (x + 0.5, y + 0.5) of both). Never
+// throws; returns 0 when the shader is unusable.
+int avm2_pixelbender_run_blend(Avm2Context* ctx, Avm2Value shader,
+                               const Avm2BitmapDataExt* bg,
+                               const Avm2BitmapDataExt* fg,
+                               Avm2BitmapDataExt* dst)
+{
+	if (fg == NULL) return 0;
+	g_pb_tex1_override = fg;
+	int ok = avm2_pixelbender_run_filter(ctx, shader, bg, dst, 0, 0);
+	g_pb_tex1_override = NULL;
+	return ok;
+}
+
 // Cache stamp for a ShaderFilter's output: changes whenever anything the
 // filter run reads, other than input 0 (the caller keys that on its own
 // BitmapData version), may have changed: any shader-parameter write, the
@@ -1939,6 +1961,16 @@ static int pb_run_job(Avm2Context* ctx, Avm2ShaderJobExt* job)
 			t->h = g_pb_tex0_override->height;
 			t->channels = 4;
 			t->bgra = g_pb_tex0_override->pixels;
+			continue;
+		}
+		if (p->is_texture && g_pb_tex1_override != NULL && p->tex_index == 1)
+		{
+			PbTexture* t = &ev.tex[1];
+			t->present = 1;
+			t->w = g_pb_tex1_override->width;
+			t->h = g_pb_tex1_override->height;
+			t->channels = 4;
+			t->bgra = g_pb_tex1_override->pixels;
 			continue;
 		}
 		if (p->is_texture)
@@ -2081,8 +2113,12 @@ static int pb_run_job(Avm2Context* ctx, Avm2ShaderJobExt* job)
 			out_w = (job->width > 0) ? (uint32_t) job->width : 0;
 			out_h = (job->height > 0) ? (uint32_t) job->height : 0;
 		}
-		// The output-channel gate fires before anything is rendered.
-		if (out_channels != 3 && out_channels != 4) err = 2162;
+		// The output-channel gate fires before anything is rendered. Flash
+		// only rejects a 1/2-channel (float/float2) output for a BitmapData
+		// target; ByteArray / Vector.<Number> targets take it as-is
+		// (Ruffle b9929aaf3, avm2/pixelbender_shaderjob_output_channels).
+		int narrow_ok = (out_channels == 1 || out_channels == 2) && target_bd == NULL;
+		if (out_channels != 3 && out_channels != 4 && !narrow_ok) err = 2162;
 	}
 
 	// ---- run ------------------------------------------------------------

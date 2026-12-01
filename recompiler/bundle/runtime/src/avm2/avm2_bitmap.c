@@ -2,7 +2,7 @@
 //
 // A trace-accurate port of Ruffle's BitmapData pixel store + operation kit
 // (core/src/bitmap/{bitmap_data,operations}.rs) and the AS3 glue
-// (globals/flash/display/bitmap_data.rs, bitmap.rs). Pixels are stored
+// (core/src/avm2/globals/flash/display/bitmap_data.rs, bitmap.rs). Pixels are stored
 // PREMULTIPLIED, one uint32 per pixel in 0xAARRGGBB form (the value AS3
 // reads/writes — Ruffle's Color::to_bgra_u32 is 0xAARRGGBB despite the
 // name). Conversions to/from straight alpha happen only on the AS3-facing
@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef AVM2_BITMAP_KERNELS_ONLY
 #include <zlib.h>
 
 #include "stb_image.h"
@@ -39,6 +40,7 @@
 #pragma GCC diagnostic pop
 #endif
 
+#endif // AVM2_BITMAP_KERNELS_ONLY
 #include <avm2/avm2_class.h>
 #include <avm2/avm2_cpu_raster.h>
 #include <avm2/avm2_error.h>
@@ -64,7 +66,7 @@
 	((((uint32_t) (a) & 0xFF) << 24) | (((uint32_t) (r) & 0xFF) << 16) \
 	 | (((uint32_t) (g) & 0xFF) << 8) | ((uint32_t) (b) & 0xFF))
 
-// Flash's brute-forced un-premultiply factors (bitmap_data.rs
+// Flash's brute-forced un-premultiply factors (Ruffle core/src/bitmap/bitmap_data.rs
 // FLASH_PREMUL_FACTOR). unmultiply(c) = (c * factor + 0x8000) >> 16.
 static const uint32_t FLASH_PREMUL_FACTOR[256] = {
 	0, 16678912, 8339456, 5559638, 4169728, 3335783, 2779819, 2386603, 2086230,
@@ -121,7 +123,8 @@ static uint32_t with_alpha(uint32_t c, uint32_t a)
 	return (c & 0x00FFFFFF) | ((a & 0xFF) << 24);
 }
 
-// blend_over (bitmap_data.rs): self = dest, source on top; both premultiplied.
+#ifndef AVM2_BITMAP_KERNELS_ONLY
+// blend_over (Ruffle core/src/bitmap/bitmap_data.rs): self = dest, source on top; both premultiplied.
 //
 // The inverse-alpha factor is `256 - sa` scaled by a >>8, NOT `(255 - sa)/255`.
 // Ruffle 0c6a734da switched to this form with the note "verified against Flash
@@ -482,6 +485,8 @@ static void check_valid(Avm2Context* ctx, Avm2BitmapDataExt* bd)
 	}
 }
 
+#endif // AVM2_BITMAP_KERNELS_ONLY
+
 static uint32_t bd_get_raw(Avm2BitmapDataExt* bd, uint32_t x, uint32_t y)
 {
 	return bd->pixels[x + y * bd->width];
@@ -491,6 +496,7 @@ static void bd_set_raw(Avm2BitmapDataExt* bd, uint32_t x, uint32_t y, uint32_t c
 	bd->pixels[x + y * bd->width] = c;
 }
 
+#ifndef AVM2_BITMAP_KERNELS_ONLY
 // ---------------------------------------------------------------------------
 // Arg + geometry helpers
 // ---------------------------------------------------------------------------
@@ -512,7 +518,7 @@ static double read_prop_num(Avm2Context* ctx, Avm2Value obj, const char* name)
 	return avm2_coerce_to_number(ctx, v);
 }
 
-// Ruffle round_to_even (ecma_conversions.rs): ties-to-even, out-of-range or
+// Ruffle round_to_even (core/src/ecma_conversions.rs): ties-to-even, out-of-range or
 // non-finite -> INT32_MIN.
 static int32_t round_to_even(double n)
 {
@@ -620,6 +626,7 @@ static void read_point_i32(Avm2Context* ctx, Avm2Value pt, int32_t* px, int32_t*
 	*py = avm2_coerce_to_i32(ctx, avm2_get_public_property(ctx, pt, "y", 1, NULL));
 }
 
+#endif // AVM2_BITMAP_KERNELS_ONLY
 // ---------------------------------------------------------------------------
 // PixelRegion (render/src/bitmap.rs) — exact rectangle clipping
 // ---------------------------------------------------------------------------
@@ -727,6 +734,7 @@ static void pr_clamp_intersection(PixelRegion* self, int32_t sp_x, int32_t sp_y,
 	other->y_max = clamp_u32_i32(r2res[3]);
 }
 
+#ifndef AVM2_BITMAP_KERNELS_ONLY
 // ---------------------------------------------------------------------------
 // Rectangle construction (for the .rect getter etc.)
 // ---------------------------------------------------------------------------
@@ -820,7 +828,7 @@ static void bd_seed_embedded(Avm2Context* ctx, Avm2BitmapDataExt* bd,
 {
 	bd->width = emb->width;
 	bd->height = emb->height;
-	bd->transparency = 1;
+	bd->transparency = 1;   // settled below, once the pixels are known
 	bd->disposed = 0;
 	avm2_bitmapdata_touch(bd);
 	uint32_t n = (uint32_t) emb->width * emb->height;
@@ -868,6 +876,22 @@ static void bd_seed_embedded(Avm2Context* ctx, Avm2BitmapDataExt* bd,
 		}
 	}
 	free(inflated);
+	// s26 w2-applyfilter-edge-growth: an asset WITHOUT alpha (DefineBits /
+	// JPEG2 / DefineBitsLossless v1) seeds an OPAQUE BitmapData, as Flash's
+	// Loader does for a no-alpha PNG/JPEG (avm2/loader_bitmap_transparency
+	// traces `false`). Ruffle's fill_bitmap_data_from_symbol always passes
+	// true. Visible in applyFilter: its edge taps read transparent, so an
+	// opaque bitmap keeps alpha 255 there (visual/filters/blur_fractional's
+	// Flash golden: in-place blur of a lossless-v1 symbol, edges intact).
+	// A JPEG2 tag may smuggle a PNG/GIF with real alpha while the table
+	// flag says 0, so any alpha < 255 keeps the bitmap transparent.
+	if (!emb->transparency && rgba != NULL)
+	{
+		int opaque = 1;
+		for (uint32_t i = 0; i < n && opaque; i++)
+			if (CA(bd->pixels[i]) != 0xFF) opaque = 0;
+		if (opaque) bd->transparency = 0;
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1706,7 +1730,7 @@ static Avm2Value bd_hit_test(Avm2Activation* act)
 }
 
 // ---------------------------------------------------------------------------
-// histogram (AS3-implemented in Ruffle; replicated here)
+// histogram (AS3-implemented in Ruffle core/src/avm2/globals/flash/display/BitmapData.as; replicated here)
 // ---------------------------------------------------------------------------
 
 static Avm2Value bd_histogram(Avm2Activation* act)
@@ -1753,7 +1777,7 @@ static Avm2Value bd_histogram(Avm2Activation* act)
 }
 
 // ---------------------------------------------------------------------------
-// pixelDissolve (Feistel permutation, ported from operations.rs)
+// pixelDissolve (Feistel permutation, ported from Ruffle core/src/bitmap/operations.rs)
 // ---------------------------------------------------------------------------
 
 static uint32_t feistel_block_size(uint32_t sequence_length)
@@ -1917,6 +1941,13 @@ static Avm2Value bd_color_transform(Avm2Activation* act)
 	int16_t go = (int16_t) read_prop_num(ctx, ctv, "greenOffset");
 	int16_t bo = (int16_t) read_prop_num(ctx, ctv, "blueOffset");
 	int16_t ao = (int16_t) read_prop_num(ctx, ctv, "alphaOffset");
+
+	// Flash bug (FLASH_BUGS_REPLICATED.md, AVM1 twin in action.c): a transform
+	// whose only non-default term is alphaMultiplier >= 1 leaves the bitmap
+	// untouched (ruffle core/src/bitmap/operations.rs color_transform).
+	if (rm == 256 && gm == 256 && bm == 256 && am >= 256
+	    && ro == 0 && go == 0 && bo == 0 && ao == 0)
+		return avm2_undefined();
 
 	uint32_t x_min = rx < 0 ? 0 : (uint32_t) rx;
 	uint32_t y_min = ry < 0 ? 0 : (uint32_t) ry;
@@ -2191,9 +2222,64 @@ static void text_raster_core(Avm2Context* ctx, uint32_t* buf, int W, int H,
 	heap_free(ctx->app, gl);
 }
 
+// s27 w2-draw-cx-text: the field's background + border for draw(). Flash
+// Player 32 (w1 oracle avm2_bitmapdata_draw_edittext_box): `draw(tf)` paints
+// the box (A: ff0000), and neither the draw() colorTransform (A, ct) nor the
+// field's own colorTransform under a drawn holder (B) tints it, while a tinted
+// SHAPE under the same holder IS tinted (B: ff00). So the box is drawn with the
+// raw colours, before (under) the glyphs. The matrix maps field-local pixels ->
+// target pixels (text_raster_core's convention). Ruffle render_self culls a
+// rotated/sheared/reflected device-font field entirely; same here.
+int avm2_text_box_info(struct Avm2EditTextExt* et, int32_t* out_xywh,
+                       uint32_t* out_flags, uint32_t* out_bg,
+                       uint32_t* out_border);
+// s27 w2b-draw-text-tint: the box rule above is DEVICE-font only. Flash
+// Player 32 (oracle avm2_bitmapdata_draw_text_glyph_cx, X embed lines): an
+// EMBEDDED-font field's box IS tinted (ff0000 -> ff00) by the draw() ct, by
+// its own cx under a drawn holder, and by holder + ct. 1 = device-font box,
+// 0 = embedded-font box, -1 = no box info.
+static int bd_tf_box_is_device(Avm2Context* ctx, Avm2Object* tf_obj)
+{
+	Avm2DisplayObjectExt* ext = avm2_display_ext_of(ctx, tf_obj);
+	if (ext == NULL || ext->edittext == NULL) return -1;
+	int32_t bb[4];
+	uint32_t flags = 0, bg = 0, bc = 0;
+	if (!avm2_text_box_info(ext->edittext, bb, &flags, &bg, &bc)) return -1;
+	return (flags & 4u) != 0;
+}
+
+static void bd_draw_tf_box(Avm2Context* ctx, uint32_t* buf, int W, int H,
+                           int transparent, Avm2Object* tf_obj,
+                           double ma, double mb, double mc, double md,
+                           double mtx, double mty, double node_alpha)
+{
+	Avm2DisplayObjectExt* ext = avm2_display_ext_of(ctx, tf_obj);
+	if (ext == NULL || ext->edittext == NULL) return;
+	int32_t bb[4];
+	uint32_t flags = 0, bg = 0, bc = 0;
+	if (!avm2_text_box_info(ext->edittext, bb, &flags, &bg, &bc)) return;
+	if ((flags & 4u) != 0
+	    && !(fabs(mb) < 0.006 && fabs(mc) < 0.006 && ma > 0.0 && md > 0.0))
+		return;
+	avm2_cpu_raster_textbox(buf, W, H, transparent, ma, mb, mc, md, mtx, mty,
+	                        (double) bb[0] / 20.0, (double) bb[1] / 20.0,
+	                        (double) bb[2] / 20.0, (double) bb[3] / 20.0,
+	                        (flags & 1u) != 0, bg, (flags & 2u) != 0, bc,
+	                        node_alpha);
+}
+
+static void bd_draw_tf_box_tinted(Avm2Context* ctx, Avm2BitmapDataExt* dst,
+                                  Avm2Object* tf_obj,
+                                  double ma, double mb, double mc, double md,
+                                  double mtx, double mty,
+                                  int16_t rm, int16_t gm, int16_t bmul, int16_t am,
+                                  int16_t ro, int16_t go, int16_t bo, int16_t ao);
+
 // Thin BitmapData.draw wrapper — byte-for-byte the pre-refactor rasterizer
 // (node_alpha == 1, cxform/blend passed through). Keeps
-// avm2_bitmapdata_draw_textfield green.
+// avm2_bitmapdata_draw_textfield green. s27: the box is drawn first; a
+// device-font box untinted (bd_draw_tf_box), an embedded-font box through the
+// draw colorTransform (s27 w2b, Flash); the draw colorTransform tints glyphs.
 static void bd_draw_textfield(Avm2Context* ctx, Avm2BitmapDataExt* dst,
                               Avm2Object* tf_obj,
                               double ma, double mb, double mc, double md,
@@ -2202,6 +2288,12 @@ static void bd_draw_textfield(Avm2Context* ctx, Avm2BitmapDataExt* dst,
                               int16_t ro, int16_t go, int16_t bo, int16_t ao,
                               int blend_mode)
 {
+	if (has_cxform && dst->pixels != NULL && bd_tf_box_is_device(ctx, tf_obj) == 0)
+		bd_draw_tf_box_tinted(ctx, dst, tf_obj, ma, mb, mc, md, mtx, mty,
+		                      rm, gm, bmul, am, ro, go, bo, ao);
+	else
+		bd_draw_tf_box(ctx, dst->pixels, (int) dst->width, (int) dst->height,
+		               dst->transparency, tf_obj, ma, mb, mc, md, mtx, mty, 1.0);
 	text_raster_core(ctx, dst->pixels, (int) dst->width, (int) dst->height,
 	                 dst->transparency, tf_obj, ma, mb, mc, md, mtx, mty,
 	                 has_cxform, rm, gm, bmul, am, ro, go, bo, ao,
@@ -2244,6 +2336,22 @@ void avm2_cpu_raster_statictext(uint32_t* buf, int W, int H, int transparent,
 	{
 		if (gl != NULL) heap_free(ctx->app, gl);
 		return;
+	}
+	// A scaled/rotated DefineText TextMatrix (has_matrix): placements are
+	// text-space pen; compose world * T here (the GPU twin, avm2_display.c
+	// avm2_render_statictext, does the same through mat_mul; the translation
+	// is rounded to whole twips in f32, ties-even, like Ruffle's Matrix mul).
+	const Avm2StaticTextData* st = ext->statictext;
+	if (st->has_matrix)
+	{
+		double ta = st->m_a, tb = st->m_b, tc = st->m_c, td = st->m_d;
+		float ftx = (float) wa * (float) st->m_tx + (float) wc * (float) st->m_ty;
+		float fty = (float) wb * (float) st->m_tx + (float) wd * (float) st->m_ty;
+		double na = wa * ta + wc * tb, nb = wb * ta + wd * tb;
+		double nc = wa * tc + wc * td, nd = wb * tc + wd * td;
+		wtx += isfinite(ftx) ? (double) nearbyintf(ftx) : 0.0;
+		wty += isfinite(fty) ? (double) nearbyintf(fty) : 0.0;
+		wa = na; wb = nb; wc = nc; wd = nd;
 	}
 	glyph_raster_core(ctx, buf, W, H, transparent, gl, n, /*clip=*/NULL,
 	                  wa, wb, wc, wd, wtx / 20.0, wty / 20.0,
@@ -2293,6 +2401,37 @@ static uint32_t blend_over_round(uint32_t dest, uint32_t src)
 // honours dst->transparency and blends with blend_over_round.
 // `w*` maps bitmap-local twips -> dst-pixel*20, the same convention
 // avm2_cpu_raster_shape uses.
+// One-sample GPU coverage of triangle (a,b,c) at (cx,cy), all in 1/256 px,
+// y down: Vulkan/D3D top-left rule (a centre on a top or left edge is in).
+static int bd_tri_covers(long long ax, long long ay, long long bx, long long by,
+                         long long qx, long long qy, long long cx, long long cy)
+{
+	long long area = (bx - ax) * (qy - ay) - (by - ay) * (qx - ax);
+	if (area == 0) return 0;
+	if (area < 0)
+	{
+		long long tx = bx, ty = by;
+		bx = qx; by = qy; qx = tx; qy = ty;
+	}
+	long long X[3] = { ax, bx, qx }, Y[3] = { ay, by, qy };
+	for (int e = 0; e < 3; e++)
+	{
+		long long x0 = X[e], y0 = Y[e], x1 = X[(e + 1) % 3], y1 = Y[(e + 1) % 3];
+		long long w = (x1 - x0) * (cy - y0) - (y1 - y0) * (cx - x0);
+		if (w > 0) continue;
+		if (w < 0) return 0;
+		long long ddy = y1 - y0, ddx = x1 - x0;
+		if (!((ddy == 0 && ddx > 0) || ddy < 0)) return 0;
+	}
+	return 1;
+}
+
+static int bd_quad_covers(const long long* qx, const long long* qy, long long cx, long long cy)
+{
+	return bd_tri_covers(qx[0], qy[0], qx[1], qy[1], qx[2], qy[2], cx, cy)
+	    || bd_tri_covers(qx[0], qy[0], qx[2], qy[2], qx[3], qy[3], cx, cy);
+}
+
 static void bd_draw_bitmap_node(Avm2Context* ctx, Avm2BitmapDataExt* dst,
                                 Avm2DisplayObjectExt* ext,
                                 double wa, double wb, double wc, double wd,
@@ -2380,7 +2519,7 @@ static void bd_draw_bitmap_node(Avm2Context* ctx, Avm2BitmapDataExt* dst,
 //   - blend is Normal / Layer / null.
 // A BitmapData source with Alpha/Erase does nothing (a documented Flash quirk;
 // distinct from drawing a Bitmap with the same data). Anything outside the fast
-// path is skipped (honest no-op) and triaged in STAGE9_CANDIDATES.txt.
+// path is skipped (honest no-op) and triaged in SWFRecomp-CC-history:ruffle-tests/tests/swfs/avm2/_investigation/STAGE9_CANDIDATES.txt.
 // T5 — BitmapData.draw() of a shape/Sprite source: CPU-raster each SHAPE node
 // in the source's display subtree into dst's premultiplied buffer, mirroring
 // avm2_cpu_walk's recursion but targeting the BitmapData. `w*` maps shape-local
@@ -2392,6 +2531,116 @@ static void bd_draw_shape_walk(Avm2Context* ctx, Avm2BitmapDataExt* dst,
                                Avm2Object* obj,
                                double wa, double wb, double wc, double wd,
                                double wtx, double wty, double alpha, int depth);
+
+// s27 w2-draw-cx-text: the running colour transform of a draw() walk, the
+// CPU twin of avm2_display.c's g_avm2_cur_cx. The walk used to thread only
+// `alpha`, so every descendant colorTransform (shape, morph, bitmap, text)
+// was dropped (Flash: `draw(holder > tinted shape)` = ff00, w1 oracle
+// avm2_bitmapdata_draw_edittext_box B). The draw ROOT's own transform stays
+// ignored (draw() semantics); its children compose theirs in. The draw()
+// colorTransform argument seeds it for a vector source. m[] are unit
+// multipliers, a[] addends in 0..255; m[3]/a[3] are the draw()-ct alpha terms
+// (descendant alpha multipliers keep riding the walk's `alpha`).
+typedef struct { double m[4]; double a[4]; } BdCx;
+static BdCx g_bd_cx = { { 1.0, 1.0, 1.0, 1.0 }, { 0.0, 0.0, 0.0, 0.0 } };
+static const BdCx BD_CX_IDENTITY = { { 1.0, 1.0, 1.0, 1.0 }, { 0.0, 0.0, 0.0, 0.0 } };
+
+static int bd_cx_is_identity(const BdCx* c)
+{
+	for (int i = 0; i < 4; i++)
+		if (c->m[i] != 1.0 || c->a[i] != 0.0) return 0;
+	return 1;
+}
+
+// g_bd_cx = g_bd_cx(child's own cx), returning the previous value.
+static BdCx bd_cx_push(const Avm2DisplayObjectExt* c)
+{
+	BdCx saved = g_bd_cx;
+	double im[3] = { c->cx_rm / 256.0, c->cx_gm / 256.0, c->cx_bm / 256.0 };
+	double ia[4] = { c->cx_ra, c->cx_ga, c->cx_ba, c->cx_aa };
+	for (int i = 0; i < 4; i++)
+	{
+		g_bd_cx.a[i] = g_bd_cx.m[i] * ia[i] + g_bd_cx.a[i];
+		if (i < 3) g_bd_cx.m[i] *= im[i];
+	}
+	return saved;
+}
+
+static int16_t bd_cx_fixed8(double m)
+{
+	double v = nearbyint(m * 256.0);
+	if (v > 32767.0) v = 32767.0;
+	if (v < -32768.0) v = -32768.0;
+	return (int16_t) v;
+}
+
+static int16_t bd_cx_add16(double a)
+{
+	double v = nearbyint(a);
+	if (v > 32767.0) v = 32767.0;
+	if (v < -32768.0) v = -32768.0;
+	return (int16_t) v;
+}
+
+// Compose a node's self-content layer (rastered at the running alpha into a
+// transparent scratch) onto `dst` through g_bd_cx, per covered texel. Same
+// fixed-8 channel math as the pre-s27 draw(vector, ct) layer loop, so a
+// draw-ct-only draw of a single-node source is byte-identical to it.
+static void bd_cx_compose_layer(Avm2BitmapDataExt* dst, const uint32_t* layer)
+{
+	int16_t rm = bd_cx_fixed8(g_bd_cx.m[0]), gm = bd_cx_fixed8(g_bd_cx.m[1]);
+	int16_t bm = bd_cx_fixed8(g_bd_cx.m[2]), am = bd_cx_fixed8(g_bd_cx.m[3]);
+	int16_t ro = bd_cx_add16(g_bd_cx.a[0]), go = bd_cx_add16(g_bd_cx.a[1]);
+	int16_t bo = bd_cx_add16(g_bd_cx.a[2]), ao = bd_cx_add16(g_bd_cx.a[3]);
+	size_t n = (size_t) dst->width * dst->height;
+	int opaque_dst = !dst->transparency;
+	for (size_t i = 0; i < n; i++)
+	{
+		uint32_t color = layer[i];
+		if (CA(color) == 0) continue;
+		uint32_t c = unmul(color);
+		uint8_t r = ctx_channel(rm, ro, (uint8_t) CR(c));
+		uint8_t g = ctx_channel(gm, go, (uint8_t) CG(c));
+		uint8_t b = ctx_channel(bm, bo, (uint8_t) CB(c));
+		uint8_t a = ctx_channel(am, ao, (uint8_t) CA(c));
+		color = premul(CMK(r, g, b, a), 1);
+		if (CA(color) == 0) continue;
+		color = blend_over(dst->pixels[i], color);
+		if (opaque_dst) color = with_alpha(color, 0xFF);
+		dst->pixels[i] = color;
+	}
+}
+
+// s27 w2b-draw-text-tint: draw(embedded tf, m, ct) paints the field's box
+// through the draw colorTransform (Flash: X embed box draw(tf,ct) = ff00):
+// raster it untinted into a transparent layer, then compose that layer
+// through the ct with the walk's per-texel cx math (bd_cx_compose_layer).
+static void bd_draw_tf_box_tinted(Avm2Context* ctx, Avm2BitmapDataExt* dst,
+                                  Avm2Object* tf_obj,
+                                  double ma, double mb, double mc, double md,
+                                  double mtx, double mty,
+                                  int16_t rm, int16_t gm, int16_t bmul, int16_t am,
+                                  int16_t ro, int16_t go, int16_t bo, int16_t ao)
+{
+	size_t n = (size_t) dst->width * dst->height;
+	uint32_t* layer = (uint32_t*) calloc(n ? n : 1, sizeof(uint32_t));
+	if (layer == NULL)
+	{
+		bd_draw_tf_box(ctx, dst->pixels, (int) dst->width, (int) dst->height,
+		               dst->transparency, tf_obj, ma, mb, mc, md, mtx, mty, 1.0);
+		return;
+	}
+	bd_draw_tf_box(ctx, layer, (int) dst->width, (int) dst->height, 1,
+	               tf_obj, ma, mb, mc, md, mtx, mty, 1.0);
+	BdCx saved = g_bd_cx;
+	g_bd_cx.m[0] = rm / 256.0; g_bd_cx.m[1] = gm / 256.0;
+	g_bd_cx.m[2] = bmul / 256.0; g_bd_cx.m[3] = am / 256.0;
+	g_bd_cx.a[0] = ro; g_bd_cx.a[1] = go;
+	g_bd_cx.a[2] = bo; g_bd_cx.a[3] = ao;
+	bd_cx_compose_layer(dst, layer);
+	g_bd_cx = saved;
+	free(layer);
+}
 
 // An object's local-to-global matrix (twips), stopping below the Stage like
 // Ruffle's local_to_global_matrix. m = {a, b, c, d, tx, ty}.
@@ -2467,11 +2716,14 @@ static void bd_draw_masked(Avm2Context* ctx, Avm2BitmapDataExt* dst,
 	mdst.transparency = 1;
 	Avm2Object* saved_mask = ext->mask;
 	ext->mask = NULL;  // the node itself, unmasked, below
+	BdCx saved_cx = g_bd_cx;   // coverage is alpha-only: no colour transform
+	g_bd_cx = BD_CX_IDENTITY;
 	bd_draw_shape_walk(ctx, &mdst, mask,
 	                   wa * mm[0] + wc * mm[1], wb * mm[0] + wd * mm[1],
 	                   wa * mm[2] + wc * mm[3], wb * mm[2] + wd * mm[3],
 	                   wa * mm[4] + wc * mm[5] + wtx, wb * mm[4] + wd * mm[5] + wty,
 	                   1.0, depth + 1);
+	g_bd_cx = saved_cx;
 	bd_draw_shape_walk(ctx, dst, obj, wa, wb, wc, wd, wtx, wty, alpha, depth);
 	ext->mask = saved_mask;
 
@@ -2493,6 +2745,159 @@ static void bd_draw_masked(Avm2Context* ctx, Avm2BitmapDataExt* dst,
 	free(cov);
 }
 
+// ColorMatrixFilter on a node inside a draw() source (s25 w2-avm2-cm-copyfrom).
+// Flash renders the filtered node into its cache and blits the cache, so
+// `bd.draw(s)` of a ColorMatrix-filtered `s` lands FILTERED (avm2/
+// bitmapdata_draw_filters, Flash golden; Ruffle's own render skips it, hence
+// that row's known_failure). CPU form: raster the node's subtree into a
+// transparent layer at alpha 1, run each non-identity ColorMatrixFilter over
+// it in list order (color_matrix_pixel, the applyFilter arm's kernel), then
+// compose the layer with the node's alpha. s26: Blur / Glow / DropShadow /
+// Bevel / Convolution run here too (bd_filter_is_cpu_drawable); Displacement,
+// Shader and the gradient kinds stay unapplied.
+static uint32_t color_matrix_pixel(uint32_t straight, const float* m);
+static Avm2Object* g_bd_cm_skip = NULL;   // node being captured (no re-entry)
+
+static int bd_cm_is_identity(const float* m)
+{
+	for (int i = 0; i < 20; i++)
+		if (m[i] != ((i % 6 == 0) ? 1.0f : 0.0f)) return 0;
+	return 1;
+}
+
+// s26 w2-avm2-applyfilter-kernels: the layer arm also runs the CPU kernels
+// for Blur / Glow / DropShadow / Bevel / Convolution, Flash's draw() model
+// (the source's own filters land in the drawn bitmap). Ruffle does NOT do this
+// (operations.rs draw: use_bitmap_cache false), so no exporter golden is
+// valid for it; see the w2 report's LOCAL ORACLE REQUESTS.
+static int bd_filter_is_cpu_drawable(const Avm2FilterVal* f)
+{
+	switch (f->kind)
+	{
+		case AVM2_FILTER_COLOR_MATRIX: return !bd_cm_is_identity(f->cm);
+		case AVM2_FILTER_BLUR:
+			return f->quality > 0 && (f->blur_x > 65536 || f->blur_y > 65536);
+		case AVM2_FILTER_GLOW:
+		case AVM2_FILTER_DROP_SHADOW:
+		case AVM2_FILTER_BEVEL:
+			return 1;
+		case AVM2_FILTER_CONVOLUTION:
+			return f->conv_cols > 0 && f->conv_rows > 0 && f->conv_matrix != NULL;
+		default: return 0;
+	}
+}
+
+static int bd_node_has_cm(const Avm2DisplayObjectExt* ext)
+{
+	for (uint32_t i = 0; i < ext->filter_count; i++)
+		if (bd_filter_is_cpu_drawable(&ext->filters[i]))
+			return 1;
+	return 0;
+}
+
+static uint32_t* bd_convolve_source_region(Avm2Context* ctx, Avm2BitmapDataExt* src,
+                                           const PixelRegion* region,
+                                           const Avm2FilterVal* f, int grow,
+                                           int ext[4]);
+static uint32_t* fb_blur_region(Avm2BitmapDataExt* src, const PixelRegion* region,
+                                const Avm2FilterVal* f, int* ex, int* ey);
+static uint32_t* fb_glowlike_region(Avm2BitmapDataExt* src, const PixelRegion* region,
+                                    const Avm2FilterVal* f, int g[4]);
+static void fb_write_grid(Avm2BitmapDataExt* dst, const uint32_t* grid, int w, int h,
+                          int64_t x0, int64_t y0);
+
+// The bounding box of the layer's non-transparent pixels (0 if none).
+static int bd_layer_bounds(const uint32_t* px, uint32_t w, uint32_t h, PixelRegion* out)
+{
+	uint32_t x0 = w, y0 = h, x1 = 0, y1 = 0;
+	for (uint32_t y = 0; y < h; y++)
+	{
+		for (uint32_t x = 0; x < w; x++)
+		{
+			if (CA(px[(size_t) y * w + x]) == 0) continue;
+			if (x < x0) x0 = x;
+			if (x >= x1) x1 = x + 1;
+			if (y < y0) y0 = y;
+			if (y >= y1) y1 = y + 1;
+		}
+	}
+	if (x1 <= x0 || y1 <= y0) return 0;
+	out->x_min = x0; out->y_min = y0; out->x_max = x1; out->y_max = y1;
+	return 1;
+}
+
+static void bd_draw_cm_filtered(Avm2Context* ctx, Avm2BitmapDataExt* dst,
+                                Avm2Object* obj, Avm2DisplayObjectExt* ext,
+                                double wa, double wb, double wc, double wd,
+                                double wtx, double wty, double alpha, int depth)
+{
+	size_t n = (size_t) dst->width * dst->height;
+	uint32_t* layer = (uint32_t*) calloc(n ? n : 1, sizeof(uint32_t));
+	if (layer == NULL) return;
+	Avm2BitmapDataExt ldst = *dst;
+	ldst.pixels = layer;
+	ldst.transparency = 1;
+	Avm2Object* saved_skip = g_bd_cm_skip;
+	g_bd_cm_skip = obj;
+	bd_draw_shape_walk(ctx, &ldst, obj, wa, wb, wc, wd, wtx, wty, 1.0, depth);
+	g_bd_cm_skip = saved_skip;
+	for (uint32_t k = 0; k < ext->filter_count; k++)
+	{
+		const Avm2FilterVal* f = &ext->filters[k];
+		if (!bd_filter_is_cpu_drawable(f)) continue;
+		if (f->kind == AVM2_FILTER_COLOR_MATRIX)
+		{
+			for (size_t i = 0; i < n; i++)
+				layer[i] = premul(color_matrix_pixel(unmul(layer[i]), f->cm), 1);
+			continue;
+		}
+		// s27 w2-flash-filter-kernels: the FLASH model (the same fb_* kernels
+		// as applyFilter), over the drawn object's own pixel bounds. Flash
+		// filters the object's bitmap, so a clamped Convolution replicates the
+		// object's edge and grows by the kernel reach (avm2_bitmapdata_draw_
+		// filtered: `convolution` is ffff0000 over 9..20, not ffaa0000 over
+		// 10..19), and the blur-based kernels write their grown rect.
+		PixelRegion box;
+		if (!bd_layer_bounds(layer, dst->width, dst->height, &box)) continue;
+		ldst.pixels = layer;
+		uint32_t* grid = NULL;
+		int g[4] = { 0, 0, 0, 0 };
+		int heap = 0;
+		if (f->kind == AVM2_FILTER_BLUR)
+		{
+			int ex, ey;
+			grid = fb_blur_region(&ldst, &box, f, &ex, &ey);
+			g[0] = g[2] = ex; g[1] = g[3] = ey;
+		}
+		else if (f->kind == AVM2_FILTER_CONVOLUTION)
+		{
+			grid = bd_convolve_source_region(ctx, &ldst, &box, f, 1, g);
+			heap = 1;
+		}
+		else
+		{
+			grid = fb_glowlike_region(&ldst, &box, f, g);
+		}
+		if (grid == NULL) continue;
+		int gw = (int) pr_w(&box) + g[0] + g[2], gh = (int) pr_h(&box) + g[1] + g[3];
+		memset(layer, 0, n * sizeof(uint32_t));
+		fb_write_grid(&ldst, grid, gw, gh, (int64_t) box.x_min - g[0],
+		              (int64_t) box.y_min - g[1]);
+		if (heap) heap_free(ctx->app, grid); else free(grid);
+	}
+	int opaque_dst = !dst->transparency;
+	for (size_t i = 0; i < n; i++)
+	{
+		uint32_t c = layer[i];
+		if (alpha < 1.0) c = bd_scale_premul(c, alpha < 0.0 ? 0.0 : alpha);
+		if (CA(c) == 0) continue;
+		uint32_t out = blend_over_round(dst->pixels[i], c);
+		if (opaque_dst) out = with_alpha(out, 0xFF);
+		dst->pixels[i] = out;
+	}
+	free(layer);
+}
+
 static void bd_draw_shape_walk(Avm2Context* ctx, Avm2BitmapDataExt* dst,
                                Avm2Object* obj,
                                double wa, double wb, double wc, double wd,
@@ -2502,49 +2907,92 @@ static void bd_draw_shape_walk(Avm2Context* ctx, Avm2BitmapDataExt* dst,
 	Avm2DisplayObjectExt* ext = avm2_display_ext_of(ctx, obj);
 	if (ext == NULL) return;
 	if (!ext->is_stage && !ext->visible) return;
+	if (obj != g_bd_cm_skip && dst->pixels != NULL && bd_node_has_cm(ext))
+	{
+		bd_draw_cm_filtered(ctx, dst, obj, ext, wa, wb, wc, wd, wtx, wty,
+		                    alpha, depth);
+		return;
+	}
 	if (ext->mask != NULL && dst->pixels != NULL)
 	{
 		bd_draw_masked(ctx, dst, obj, ext, wa, wb, wc, wd, wtx, wty, alpha, depth);
 		return;
 	}
 
+	// s27 w2-draw-cx-text: a DEVICE-font TextField's box goes straight onto
+	// the target, untinted (Flash), under the node's glyphs. s27 w2b: an
+	// EMBEDDED-font box is tinted (Flash), so it goes into the cx layer below.
+	int tf_box = (ext->edittext != NULL && !ext->is_bitmap
+	              && ext->shape_vert_count == 0)
+		? bd_tf_box_is_device(ctx, obj) : -1;
+	if (tf_box == 1)
+		bd_draw_tf_box(ctx, dst->pixels, (int) dst->width, (int) dst->height,
+		               dst->transparency, obj, wa, wb, wc, wd,
+		               wtx / 20.0, wty / 20.0, alpha);
+	// Under a non-identity running colour transform the node's own content is
+	// rastered into a transparent layer and composed through it (bd_cx_*);
+	// otherwise straight onto the target as before (identity: byte-identical).
+	Avm2BitmapDataExt* sdst = dst;
+	Avm2BitmapDataExt cxdst;
+	uint32_t* cxlayer = NULL;
+	if (dst->pixels != NULL && !bd_cx_is_identity(&g_bd_cx))
+	{
+		size_t ln = (size_t) dst->width * dst->height;
+		cxlayer = (uint32_t*) calloc(ln ? ln : 1, sizeof(uint32_t));
+		if (cxlayer != NULL)
+		{
+			cxdst = *dst;
+			cxdst.pixels = cxlayer;
+			cxdst.transparency = 1;
+			sdst = &cxdst;
+		}
+	}
+	if (tf_box == 0)
+		bd_draw_tf_box(ctx, sdst->pixels, (int) sdst->width, (int) sdst->height,
+		               sdst->transparency, obj, wa, wb, wc, wd,
+		               wtx / 20.0, wty / 20.0, alpha);
 	if (ext->is_bitmap)
 		// A Bitmap inside the drawn subtree. avm2_cpu_walk has had this arm all
 		// along; this walk had not, so drawing a container that holds a Bitmap
 		// wrote nothing at all.
-		bd_draw_bitmap_node(ctx, dst, ext, wa, wb, wc, wd, wtx, wty, alpha);
+		bd_draw_bitmap_node(ctx, sdst, ext, wa, wb, wc, wd, wtx, wty, alpha);
 	else if (ext->is_morph_shape && ext->shape_vert_count > 0)
 		// T6: ratio-lerped morph shape (the getPixel gate reads its interpolated
 		// edge + fill colour through this path).
-		avm2_cpu_raster_morph(dst->pixels, (int) dst->width, (int) dst->height,
-		                      dst->transparency,
+		avm2_cpu_raster_morph(sdst->pixels, (int) sdst->width, (int) sdst->height,
+		                      sdst->transparency,
 		                      ext->shape_vert_offset, ext->shape_vert_count,
 		                      ext->morph_end_offset,
 		                      (double) ext->ratio / 65535.0,
 		                      wa, wb, wc, wd, wtx, wty, alpha);
 	else if (ext->shape_vert_count > 0)
-		avm2_cpu_raster_shape(dst->pixels, (int) dst->width, (int) dst->height,
-		                      dst->transparency,
+		avm2_cpu_raster_shape(sdst->pixels, (int) sdst->width, (int) sdst->height,
+		                      sdst->transparency,
 		                      ext->shape_vert_offset, ext->shape_vert_count,
 		                      wa, wb, wc, wd, wtx, wty, alpha);
 	else if (ext->edittext != NULL)
 		// Native timeline TextField glyphs — makes a placed field getPixel-gateable
 		// via BitmapData.draw(container) (the T6 gate shape, extended to text).
-		avm2_cpu_raster_text(dst->pixels, (int) dst->width, (int) dst->height,
-		                     dst->transparency, ctx, obj,
+		avm2_cpu_raster_text(sdst->pixels, (int) sdst->width, (int) sdst->height,
+		                     sdst->transparency, ctx, obj,
 		                     wa, wb, wc, wd, wtx, wty, alpha);
 	else if (ext->statictext != NULL)
 		// Native timeline static text (DefineText/2) — makes a placed StaticText
 		// getPixel-gateable via BitmapData.draw(container) (the probe gate).
-		avm2_cpu_raster_statictext(dst->pixels, (int) dst->width, (int) dst->height,
-		                           dst->transparency, ctx, obj,
+		avm2_cpu_raster_statictext(sdst->pixels, (int) sdst->width, (int) sdst->height,
+		                           sdst->transparency, ctx, obj,
 		                           wa, wb, wc, wd, wtx, wty, alpha);
 
 	// T4: script-drawn Graphics geometry on this node (the getPixel gate reads
 	// runtime fills/strokes/gradients through this path).
 	avm2_graphics_cpu_composite(ctx, obj, wa, wb, wc, wd, wtx, wty, alpha,
-	                            dst->pixels, (int) dst->width, (int) dst->height,
-	                            dst->transparency);
+	                            sdst->pixels, (int) sdst->width, (int) sdst->height,
+	                            sdst->transparency);
+	if (cxlayer != NULL)
+	{
+		bd_cx_compose_layer(dst, cxlayer);
+		free(cxlayer);
+	}
 
 	// SimpleButton: BitmapData.draw(container) must see the button's current
 	// state child, which is NOT in render_list (a button is not a container).
@@ -2558,6 +3006,7 @@ static void bd_draw_shape_walk(Avm2Context* ctx, Avm2BitmapDataExt* dst,
 			double sa = sext->mtx_a, sb = sext->mtx_b;
 			double sc = sext->mtx_c, sd = sext->mtx_d;
 			double stx = (double) sext->mtx_tx, sty = (double) sext->mtx_ty;
+			BdCx saved_cx = bd_cx_push(sext);
 			bd_draw_shape_walk(ctx, dst, bst,
 			                   wa * sa + wc * sb, wb * sa + wd * sb,
 			                   wa * sc + wc * sd, wb * sc + wd * sd,
@@ -2565,6 +3014,7 @@ static void bd_draw_shape_walk(Avm2Context* ctx, Avm2BitmapDataExt* dst,
 			                   wb * stx + wd * sty + wty,
 			                   alpha * ((double) sext->alpha_fixed8 / 256.0),
 			                   depth + 1);
+			g_bd_cx = saved_cx;
 		}
 	}
 
@@ -2586,8 +3036,10 @@ static void bd_draw_shape_walk(Avm2Context* ctx, Avm2BitmapDataExt* dst,
 		double ntx = wa * ctx_ + wc * cty + wtx;
 		double nty = wb * ctx_ + wd * cty + wty;
 		double calpha = alpha * ((double) cext->alpha_fixed8 / 256.0);
+		BdCx saved_cx = bd_cx_push(cext);
 		bd_draw_shape_walk(ctx, dst, child, na, nb, nc, nd, ntx, nty,
 		                   calpha, depth + 1);
+		g_bd_cx = saved_cx;
 	}
 }
 
@@ -2852,15 +3304,28 @@ static Avm2Value bd_draw(Avm2Activation* act)
 			if (q != NULL && strcmp(q, "low") == 0) draw_aa = 0;
 		}
 		int prev_aa = avm2_cpu_raster_set_aa(draw_aa);
+		// s27 w2-draw-cx-text: the draw() colorTransform seeds the walk's
+		// running colour transform (g_bd_cx) and is applied per node, composed
+		// with every descendant's own colorTransform, like Ruffle's per-draw
+		// cxform. It no longer tints one whole-subtree layer, which is what
+		// lets a TextField's box stay untinted (Flash) inside a tinted draw.
+		BdCx saved_cx = g_bd_cx;
+		g_bd_cx = BD_CX_IDENTITY;
+		if (has_cxform)
+		{
+			g_bd_cx.m[0] = rm / 256.0; g_bd_cx.m[1] = gm / 256.0;
+			g_bd_cx.m[2] = bm / 256.0; g_bd_cx.m[3] = am / 256.0;
+			g_bd_cx.a[0] = ro; g_bd_cx.a[1] = go;
+			g_bd_cx.a[2] = bo; g_bd_cx.a[3] = ao;
+		}
 		size_t layer_n = (size_t) dst->width * dst->height;
-		uint32_t* layer = (has_cxform || blend_mode != BM_NORMAL)
+		uint32_t* layer = (blend_mode != BM_NORMAL)
 			? (uint32_t*) calloc(layer_n ? layer_n : 1, sizeof(uint32_t)) : NULL;
 		if (layer != NULL)
 		{
-			// colorTransform / blendMode on a vector source: raster into a
-			// transparent layer, then transform each premultiplied texel and
-			// compose it onto the target (Ruffle renders the source with the
-			// cxform applied, then blends the layer with the named mode).
+			// blendMode on a vector source: raster into a transparent layer,
+			// then compose it onto the target with the named mode (Ruffle
+			// renders the source, then blends the layer).
 			Avm2BitmapDataExt ldst = *dst;
 			ldst.pixels = layer;
 			ldst.transparency = 1;
@@ -2870,21 +3335,9 @@ static Avm2Value bd_draw(Avm2Activation* act)
 			for (size_t i = 0; i < layer_n; i++)
 			{
 				uint32_t color = layer[i];
-				if (CA(color) == 0 && !has_cxform) continue;
-				if (has_cxform)
-				{
-					uint32_t c = unmul(color);
-					uint8_t r = ctx_channel(rm, ro, (uint8_t) CR(c));
-					uint8_t g = ctx_channel(gm, go, (uint8_t) CG(c));
-					uint8_t b = ctx_channel(bm, bo, (uint8_t) CB(c));
-					uint8_t a = ctx_channel(am, ao, (uint8_t) CA(c));
-					color = premul(CMK(r, g, b, a), 1);
-					if (CA(color) == 0) continue;
-				}
+				if (CA(color) == 0) continue;
 				uint32_t under = dst->pixels[i];
-				color = (blend_mode != BM_NORMAL)
-					? blend_mode_apply(blend_mode, under, color)
-					: blend_over(under, color);
+				color = blend_mode_apply(blend_mode, under, color);
 				if (opaque_dst) color = with_alpha(color, 0xFF);
 				dst->pixels[i] = color;
 			}
@@ -2893,6 +3346,7 @@ static Avm2Value bd_draw(Avm2Activation* act)
 		else
 			bd_draw_shape_walk(ctx, dst, shape_src, ma, mb, mc, md,
 			                   mtx * 20.0, mty * 20.0, 1.0, 0);
+		g_bd_cx = saved_cx;
 		avm2_cpu_raster_set_aa(prev_aa);
 		bd_clip_end(dst, clip_snap, clip_px);
 		return avm2_undefined();
@@ -2940,17 +3394,33 @@ static Avm2Value bd_draw(Avm2Activation* act)
 		if (px1 > (int) dst->width) px1 = (int) dst->width;
 		if (py1 > (int) dst->height) py1 = (int) dst->height;
 		double ia = md / det, ic = -mc / det, ib = -mb / det, id = ma / det;
+		// Coverage as Ruffle's GPU quad (two triangles 0-1-2, 0-2-3) at one
+		// sample: corners snapped to 1/256 px, pixel centre owned by the
+		// top-left fill rule. An edge through pixel centres (a 45-degree
+		// rotation) is a pure tie the back-projection floor() resolved the
+		// opposite way on both diagonals (avm2/bitmapdata_draw_rotation).
+		long long qx[4], qy[4];
+		for (int k = 0; k < 4; k++)
+		{
+			double sxk = (k == 1 || k == 2) ? sw : 0.0;
+			double syk = (k >= 2) ? sh : 0.0;
+			qx[k] = llround((ma * sxk + mc * syk + mtx) * 256.0);
+			qy[k] = llround((mb * sxk + md * syk + mty) * 256.0);
+		}
 		for (int dy = py0; dy < py1; dy++)
 		{
 			for (int dx = px0; dx < px1; dx++)
 			{
 				double ex = (dx + 0.5) - mtx;
 				double ey = (dy + 0.5) - mty;
+				long long cx = (long long) dx * 256 + 128, cy = (long long) dy * 256 + 128;
+				if (!bd_quad_covers(qx, qy, cx, cy)) continue;
 				int spx = (int) floor(ia * ex + ic * ey);
 				int spy = (int) floor(ib * ex + id * ey);
-				if (spx < 0 || spy < 0
-				    || spx >= (int) src->width || spy >= (int) src->height)
-					continue;
+				if (spx < 0) spx = 0;
+				if (spy < 0) spy = 0;
+				if (spx >= (int) src->width) spx = (int) src->width - 1;
+				if (spy >= (int) src->height) spy = (int) src->height - 1;
 				uint32_t color = bd_get_raw(src, (uint32_t) spx, (uint32_t) spy);
 				if (has_cxform)
 				{
@@ -3062,6 +3532,8 @@ static Avm2Value bd_noop(Avm2Activation* act)
 	return avm2_undefined();
 }
 
+#endif // AVM2_BITMAP_KERNELS_ONLY
+
 // ---------------------------------------------------------------------------
 // applyFilter / generateFilterRect (filters arc F2)
 // ---------------------------------------------------------------------------
@@ -3087,205 +3559,6 @@ static uint32_t color_matrix_pixel(uint32_t straight, const float* m)
 		out[row] = (uint32_t) (v * 255.0 + 0.5);
 	}
 	return CMK(out[0], out[1], out[2], out[3]);
-}
-
-// BlurFilter, on the CPU. Ruffle runs applyFilter through the RENDERER
-// (core/src/bitmap/operations.rs::apply_filter -> render/wgpu/src/filters/
-// blur.rs). We already own a bit-exact port of that kernel on the GPU side
-// (render_webgpu.c::blur_box_kernel + blur_wgsl), but it is wired only to the
-// stage-sized PlaceObject filter ping-pong (tag.c::renderer_run_blur) and so
-// cannot serve a BitmapData at the source's own size. This is the same
-// arithmetic on the CPU, which also keeps NO_GRAPHICS in lockstep with the
-// graphics build — applyFilter is observable through getPixel/getPixels, so
-// the two modes have to agree with or without a renderer.
-//
-// The kernel is a symmetric FRACTIONAL box: unit weights on taps -m..+m, the
-// quantized fraction `alpha` on the two outermost taps, divided by full_size,
-// floored to 1/255 after every pass to imitate FP's fixed-point accumulator.
-// blur.wgsl expresses that as three bilinear samples plus a loop; a sample
-// taken exactly between two texels returns their average, so the tap/weight
-// form below is algebraically identical (see blur_box_kernel's comments).
-typedef struct
-{
-	int m;             // unit-weight taps either side of the centre
-	int alpha255;      // the two outermost taps' weight, in 1/255 units
-	double full_size;  // window width; the weights sum to it
-} BlurKernel;
-
-// 0 when ruffle SKIPS this axis' pass entirely (a window of one texel or less
-// would only ever sample itself). NOT the same as an identity pass: if BOTH
-// axes skip, apply() returns None and the destination is never written.
-static int blur_kernel_for(double size, BlurKernel* k)
-{
-	float fs = (float) (size > 255.0 ? 255.0 : size);
-	if (!(fs > 1.0f)) return 0;
-	float radius = (fs - 1.0f) * 0.5f;
-	// ceil, not floor — with a whole-number radius this leaves alpha at 1 and
-	// fuses the outermost pair instead of wasting a tap (blur.rs' comment).
-	float mf = ceilf(radius) - 1.0f;
-	k->m = (int) mf;
-	k->alpha255 = (int) floorf((radius - mf) * 255.0f);
-	k->full_size = (double) fs;
-	return 1;
-}
-
-static int blur_clamp(int v, int n)
-{
-	return v < 0 ? 0 : (v >= n ? n - 1 : v);
-}
-
-// One axis. `in` is a grid of pitch `in_stride` and extent `in_w`x`in_h`; the
-// window read is `[start_x, start_x+out_w) x [start_y, start_y+out_h)` inside
-// it, with taps CLAMPED to that whole grid (ClampToEdge — the sampler ruffle
-// binds). `out` is the tightly packed out_w*out_h result. The two grids differ
-// only for the FIRST pass, which ruffle runs against the whole source TEXTURE
-// while rendering into a rect-sized target, so its taps reach the real pixels
-// around sourceRect rather than the rect's own edge colour.
-static void blur_axis_pass(const uint32_t* in, int in_stride, int in_w, int in_h,
-                           int start_x, int start_y, uint32_t* out,
-                           int out_w, int out_h, int horizontal,
-                           const BlurKernel* k)
-{
-	int m = k->m;
-	int alpha255 = k->alpha255;
-	// A LITERAL port of blur.wgsl's last line -- `floor(result * 255.0) / 255.0`
-	// with `result = total / filter_args.full_size` -- and of blur.rs:236-249's
-	// `alpha = ((radius - m) * 255.0).floor() / 255.0`.
-	//
-	// s15 deliberately departed on two counts (divide by the WEIGHT SUM, round
-	// to nearest) because those are energy-preserving: quantizing alpha down to
-	// 1/255 makes the weights sum to up to 2/255 LESS than full_size, so
-	// Ruffle's divide-by-full_size shrinks a uniform field every pass, and its
-	// floor costs another half level on top. That is a real bias -- but it is
-	// FLASH's bias, ruffle imitates it on purpose ("This rounding imitates the
-	// fixed-point computations of FP"), and it compounds over `quality` passes
-	// exactly as the goldens do. Modelling it over blur_quality's grid
-	// (BlurFilter(row, 1, col), so a horizontal-only blur) predicts a decay of
-	// 255 - 255*(wsum/full_size)^q that peaks at 9 levels on the EVEN blur
-	// sizes -- where radius is fractional and alpha255 == 127 -- and at 0 on the
-	// odd ones, where alpha255 == 255 and the weights sum to full_size exactly.
-	// blur_quality's board row was `excess 166 986, max_diff 9`: the model
-	// reproduces the maximum to the level.
-	//
-	// Measured on this tree (session 16, w2-gfx-filters), literal vs s15's form:
-	//
-	//   comparison                    s15 form            literal (this)   tol
-	//   visual/filters/blur_quality   fail 166 986 max 9  PASS 0 max 6      6
-	//   visual/filters/blur_pass_scaling  fail 18 582 max 6  PASS 0 max 3   3
-	//   visual/filters/blur_fractional    pass 0 max 5    pass 0 max 5      5
-	//
-	// i.e. +2 comparisons and no regression -- including on blur_fractional,
-	// which s15's own table predicted would break at 48 outliers / max 6. It
-	// does not move at all. Both of the surviving numbers sit exactly ON their
-	// budget (6 vs 6, 5 vs 5), so treat them as on-budget in any CI ledger.
-	//
-	// The GPU path (render_webgpu.c::blur_box_kernel) was always a faithful
-	// port and is untouched; the two are now the same arithmetic.
-	double denom = 255.0 * (double) k->full_size;
-	int axis_len = horizontal ? in_w : in_h;
-	int start_along = horizontal ? start_x : start_y;
-	int start_across = horizontal ? start_y : start_x;
-	int n_along = horizontal ? out_w : out_h;
-	int n_across = horizontal ? out_h : out_w;
-	size_t in_step_along = (size_t) (horizontal ? 1 : in_stride);
-	size_t in_step_across = (size_t) (horizontal ? in_stride : 1);
-	size_t out_step_along = (size_t) (horizontal ? 1 : out_w);
-	size_t out_step_across = (size_t) (horizontal ? out_w : 1);
-
-	for (int across = 0; across < n_across; across++)
-	{
-		const uint32_t* line = in + (size_t) (start_across + across) * in_step_across;
-		uint32_t* orow = out + (size_t) across * out_step_across;
-		// Running unit-weight window sum over taps [-m, +m]. Every pass ends
-		// in a floor(), so the inputs are always whole 0..255 channels and
-		// this stays exact integer arithmetic.
-		int32_t sum[4] = { 0, 0, 0, 0 };
-		for (int t = -m; t <= m; t++)
-		{
-			uint32_t c = line[(size_t) blur_clamp(start_along + t, axis_len) * in_step_along];
-			sum[0] += (int32_t) CA(c); sum[1] += (int32_t) CR(c);
-			sum[2] += (int32_t) CG(c); sum[3] += (int32_t) CB(c);
-		}
-		for (int i = 0; i < n_along; i++)
-		{
-			uint32_t lo = line[(size_t) blur_clamp(start_along + i - m - 1, axis_len) * in_step_along];
-			uint32_t hi = line[(size_t) blur_clamp(start_along + i + m + 1, axis_len) * in_step_along];
-			int32_t frac[4] = {
-				(int32_t) CA(lo) + (int32_t) CA(hi), (int32_t) CR(lo) + (int32_t) CR(hi),
-				(int32_t) CG(lo) + (int32_t) CG(hi), (int32_t) CB(lo) + (int32_t) CB(hi)
-			};
-			uint32_t ch[4];
-			for (int c = 0; c < 4; c++)
-			{
-				// Numerator in 1/255 units so it stays an exact integer:
-				// (unit_sum + alpha*(lo+hi)) / full_size, alpha = alpha255/255.
-				int32_t num = 255 * sum[c] + alpha255 * frac[c];
-				double v = floor((double) num / denom);
-				if (!(v > 0.0)) v = 0.0;
-				if (v > 255.0) v = 255.0;
-				ch[c] = (uint32_t) v;
-			}
-			orow[(size_t) i * out_step_along] = CMK(ch[1], ch[2], ch[3], ch[0]);
-			if (i + 1 < n_along)
-			{
-				uint32_t drop = line[(size_t) blur_clamp(start_along + i - m, axis_len) * in_step_along];
-				uint32_t add = line[(size_t) blur_clamp(start_along + i + 1 + m, axis_len) * in_step_along];
-				sum[0] += (int32_t) CA(add) - (int32_t) CA(drop);
-				sum[1] += (int32_t) CR(add) - (int32_t) CR(drop);
-				sum[2] += (int32_t) CG(add) - (int32_t) CG(drop);
-				sum[3] += (int32_t) CB(add) - (int32_t) CB(drop);
-			}
-		}
-	}
-}
-
-// Blur `region` of `src` into a freshly allocated region-sized buffer of
-// PREMULTIPLIED pixels (the form both our storage and ruffle's GPU textures
-// use, so no un/re-multiply round trip belongs here). The result is the source
-// rect's own size — blur.rs' ping-pong targets are exactly source.size, no
-// filter grows the rect.
-//
-// NULL when no pass runs at all (quality 0, or both axes <= 1 texel): ruffle's
-// apply() returns None there and apply_filter leaves the DESTINATION
-// UNTOUCHED, which is not the same as copying the source across.
-static uint32_t* bd_blur_source_region(Avm2Context* ctx, Avm2BitmapDataExt* src,
-                                       const PixelRegion* region,
-                                       const Avm2FilterVal* f)
-{
-	int rw = (int) pr_w(region), rh = (int) pr_h(region);
-	if (rw <= 0 || rh <= 0) return NULL;
-	BlurKernel kx, ky;
-	int has_x = blur_kernel_for((double) f->blur_x / 65536.0, &kx);
-	int has_y = blur_kernel_for((double) f->blur_y / 65536.0, &ky);
-	if (f->quality == 0 || (!has_x && !has_y)) return NULL;
-
-	size_t n = (size_t) rw * (size_t) rh;
-	uint32_t* cur = (uint32_t*) avm2_alloc(ctx, (uint32_t) (n * sizeof(uint32_t)));
-	uint32_t* other = (uint32_t*) avm2_alloc(ctx, (uint32_t) (n * sizeof(uint32_t)));
-	int first = 1;
-	for (uint8_t q = 0; q < f->quality; q++)
-	{
-		for (int axis = 0; axis < 2; axis++)
-		{
-			int horizontal = (axis == 0);
-			if (!(horizontal ? has_x : has_y)) continue;
-			const BlurKernel* k = horizontal ? &kx : &ky;
-			if (first)
-			{
-				blur_axis_pass(src->pixels, (int) src->width, (int) src->width,
-				               (int) src->height, (int) region->x_min,
-				               (int) region->y_min, cur, rw, rh, horizontal, k);
-				first = 0;
-			}
-			else
-			{
-				blur_axis_pass(cur, rw, rw, rh, 0, 0, other, rw, rh, horizontal, k);
-				uint32_t* swap = cur; cur = other; other = swap;
-			}
-		}
-	}
-	heap_free(ctx->app, other);
-	return cur;
 }
 
 // DisplacementMapFilter, on the CPU — the same pass as ruffle's
@@ -3416,6 +3689,813 @@ static uint32_t* bd_displace_source_region(Avm2Context* ctx, Avm2BitmapDataExt* 
 	return out;
 }
 
+// s27 w2b-filter-kernels-residual: the ruffle-port CPU kernels that lived
+// here (BlurKernel / blur_axis_pass / bd_blur_source_region, the fk_* shader
+// helpers and bd_glowlike_source_region; s26 w2-avm2-applyfilter-kernels)
+// went unreached once s27 moved applyFilter and draw() onto the fb_* FLASH
+// model below, and were deleted. Their ruffle sources of record are
+// render/wgpu/src/filters/{blur,glow,drop_shadow,bevel}.rs and
+// shaders/filter/{blur,glow,bevel}.wgsl; git history has the port.
+static int fk_is_glowlike(uint8_t kind)
+{
+	return kind == AVM2_FILTER_GLOW || kind == AVM2_FILTER_DROP_SHADOW
+	       || kind == AVM2_FILTER_BEVEL;
+}
+
+// ---------------------------------------------------------------------------
+// ConvolutionFilter on the CPU — FLASH semantics, not ruffle's.
+//
+// Ruffle has no convolution pass (render/wgpu/src/filters.rs lists it as
+// unsupported) and its applyFilter falls back to a straight copy. Flash
+// convolves. Model, fitted to the Flash golden of avm2/
+// bitmapdata_applyfilter_destpoint_edges cell 7 (sharpen 3x3, destPoint
+// -10,-10) where it reproduces EVERY channel (0 over tolerance 1; the copy
+// fallback is 5035):
+//   * taps read the PREMULTIPLIED storage form (integer, (c*a+127)/255);
+//   * channel = round(sum(m * tap) / divisor + bias), alpha too unless
+//     preserveAlpha (then the centre tap's alpha); colour clamped to
+//     [0, alpha] so the result stays a valid premultiplied pixel;
+//   * taps outside the source rect clamp to its edge (clamp=true) or read the
+//     filter's colour/alpha (clamp=false);
+//   * the OUTPUT grows by the kernel reach: the golden fills the column and
+//     row just past the source's right/bottom edge (a 3x3 reaches one pixel).
+// `ext` receives the left/top/right/bottom growth.
+// ---------------------------------------------------------------------------
+static uint32_t* bd_convolve_source_region(Avm2Context* ctx, Avm2BitmapDataExt* src,
+                                           const PixelRegion* region,
+                                           const Avm2FilterVal* f, int grow,
+                                           int ext[4])
+{
+	int rw = (int) pr_w(region), rh = (int) pr_h(region);
+	int cols = f->conv_cols, rows = f->conv_rows;
+	ext[0] = ext[1] = ext[2] = ext[3] = 0;
+	if (rw <= 0 || rh <= 0 || cols <= 0 || rows <= 0 || f->conv_matrix == NULL
+	    || f->conv_len < (uint32_t) (cols * rows))
+		return NULL;
+	int cx = cols / 2, cy = rows / 2;
+	if (grow)
+	{
+		ext[0] = cols - 1 - cx; ext[1] = rows - 1 - cy;
+		ext[2] = cx;            ext[3] = cy;
+	}
+	int ow = rw + ext[0] + ext[2], oh = rh + ext[1] + ext[3];
+	double div = (double) f->divisor;
+	if (div == 0.0 || !isfinite(div)) div = 1.0;
+	double bias = (double) f->bias;
+	uint32_t oob = premul(CMK(CR(f->color), CG(f->color), CB(f->color), f->alpha), 1);
+	int x0 = (int) region->x_min, y0 = (int) region->y_min;
+	size_t n = (size_t) ow * (size_t) oh;
+	uint32_t* out = (uint32_t*) avm2_alloc(ctx, (uint32_t) (n * sizeof(uint32_t)));
+	for (int oy = 0; oy < oh; oy++)
+	{
+		int py = y0 - ext[1] + oy;
+		for (int ox = 0; ox < ow; ox++)
+		{
+			int px = x0 - ext[0] + ox;
+			double acc[4] = { 0.0, 0.0, 0.0, 0.0 };   // A, R, G, B
+			uint32_t centre = 0;
+			for (int j = 0; j < rows; j++)
+			{
+				for (int i = 0; i < cols; i++)
+				{
+					int tx = px + i - cx, ty = py + j - cy;
+					uint32_t t;
+					int inside = tx >= x0 && tx < x0 + rw && ty >= y0 && ty < y0 + rh;
+					if (inside || f->clamp)
+					{
+						if (tx < x0) tx = x0; else if (tx >= x0 + rw) tx = x0 + rw - 1;
+						if (ty < y0) ty = y0; else if (ty >= y0 + rh) ty = y0 + rh - 1;
+						t = bd_get_raw(src, (uint32_t) tx, (uint32_t) ty);
+					}
+					else
+					{
+						t = oob;
+					}
+					if (i == cx && j == cy) centre = t;
+					double m = (double) f->conv_matrix[j * cols + i];
+					if (m == 0.0) continue;
+					acc[0] += m * (double) CA(t);
+					acc[1] += m * (double) CR(t);
+					acc[2] += m * (double) CG(t);
+					acc[3] += m * (double) CB(t);
+				}
+			}
+			int ch[4];
+			for (int k = 0; k < 4; k++)
+			{
+				double v = floor(acc[k] / div + bias + 0.5);
+				ch[k] = v < 0.0 ? 0 : (v > 255.0 ? 255 : (int) v);
+			}
+			if (f->preserve_alpha) ch[0] = (int) CA(centre);
+			for (int k = 1; k < 4; k++) if (ch[k] > ch[0]) ch[k] = ch[0];
+			out[(size_t) oy * (size_t) ow + (size_t) ox] =
+				CMK((uint32_t) ch[1], (uint32_t) ch[2], (uint32_t) ch[3], (uint32_t) ch[0]);
+		}
+	}
+	return out;
+}
+
+// applyFilter's Convolution arm: convolve the clamped source rect (grown by
+// the kernel reach) and write it at destPoint, the output's source-space
+// origin mapping to destPoint exactly as the other arms map src_region.x_min.
+// An opaque target stores the un-premultiplied colour at alpha 0xFF (the
+// avm2/bitmapdata_applyfilter_identity Flash trace: 0x8000FF00 lands as
+// 0xFF00FF00, not darkened).
+static void bd_apply_convolution(Avm2Context* ctx, Avm2BitmapDataExt* dst,
+                                 Avm2BitmapDataExt* src, int32_t sx, int32_t sy,
+                                 int32_t sw, int32_t sh, int32_t dx, int32_t dy,
+                                 const Avm2FilterVal* f)
+{
+	PixelRegion src_region = pr_for_region_i32(sx, sy, sw, sh);
+	pr_clamp(&src_region, src->width, src->height);
+	int ext[4];
+	uint32_t* conv = bd_convolve_source_region(ctx, src, &src_region, f, 1, ext);
+	if (conv == NULL) return;
+	int ow = (int) pr_w(&src_region) + ext[0] + ext[2];
+	int oh = (int) pr_h(&src_region) + ext[1] + ext[3];
+	for (int oy = 0; oy < oh; oy++)
+	{
+		int64_t ty = (int64_t) dy - ext[1] + oy;
+		if (ty < 0 || ty >= (int64_t) dst->height) continue;
+		for (int ox = 0; ox < ow; ox++)
+		{
+			int64_t tx = (int64_t) dx - ext[0] + ox;
+			if (tx < 0 || tx >= (int64_t) dst->width) continue;
+			uint32_t c = conv[(size_t) oy * (size_t) ow + (size_t) ox];
+			if (!dst->transparency) c = with_alpha(unmul(c), 0xFF);
+			bd_set_raw(dst, (uint32_t) tx, (uint32_t) ty, c);
+		}
+	}
+	heap_free(ctx->app, conv);
+}
+
+// ---------------------------------------------------------------------------
+// applyFilter's Blur / Glow / DropShadow / Bevel: FLASH's model
+// (s26 w2-applyfilter-edge-growth).
+//
+// Fitted offline against three Flash goldens and reproducing each exactly:
+// avm2/bitmapdata_applyfilter_destpoint_edges (all 13 blur-based cells, 0
+// over tolerance 1; ruffle's own render is ~35k), avm2/
+// bitmapdata_filter_sourcerect (max diff 0; was 1603 outliers) and visual/
+// filters/blur_fractional (max diff 0, tolerance 0 on all 100 cells). It
+// does NOT match visual/filters/blur_quality at quality >= 7: that golden
+// disagrees with blur_fractional's on the IDENTICAL filter (BlurFilter(n,1,1)
+// on the same image; +1 on ~95% of channels, compounding per pass), so no
+// single model fits both. Where it departs from ruffle's blur.rs / glow.rs
+// passes (since s27 draw()'s filter layer runs this model too):
+//   * the blur runs over the WHOLE source bitmap, transparent only outside
+//     the bitmap itself (filter_sourcerect: real pixels beyond a sub-rect
+//     sourceRect bleed into the edge), and the OUTPUT is the sourceRect GROWN
+//     by the reach, quality * (m + 1) per axis (ruffle clamps at the texture
+//     edge and crops to the rect);
+//   * the size keeps 6 significant bits (fb_kernel), the fractional outer tap
+//     weighs exactly (radius - m), not floor((radius - m) * 255) / 255, and
+//     each pass is floor(sum / size);
+//   * all quality X passes run first, then all Y passes (not X,Y,X,Y);
+//   * Glow/DS/Bevel sample the blurred alpha BILINEARLY at the true
+//     fractional offset, floored to a whole 0..255 level, and their output
+//     rect is the source rect grown by the blur reach shifted by the
+//     TRUNCATED offset (DropShadow 4 @ 45deg, blur 4: +0 left/top, +4
+//     right/bottom; Bevel the same reach on every side). The colour maths
+//     after the sample is Flash's integer model (fb_glow_composite; s27).
+// Scratch buffers are calloc'd (a quality-15 blur of 255 grows the rect by
+// ~1.9k px per side), and a failed allocation leaves the target untouched.
+// ---------------------------------------------------------------------------
+typedef struct
+{
+	int m;          // unit-weight taps [-m, m]
+	double frac;    // weight of the taps at +-(m + 1)
+	double fs;      // divisor (the blur size)
+} FlashBlurK;
+
+static int fb_kernel(double size, FlashBlurK* k)
+{
+	if (size > 255.0) size = 255.0;
+	if (!(size > 1.0)) return 0;
+	// Flash keeps 6 significant bits of the size (truncated): steps of 1/32
+	// in [1,2), 1/16 in [2,4), 1/8 in [4,8), 1/4 in [8,16) ... Fitted on the
+	// visual/filters/blur_fractional Flash golden, where it reproduces every
+	// channel of all 100 cells exactly (BlurFilter(8.2) == BlurFilter(8)).
+	{
+		int e;
+		frexp(size, &e);                       // size = f * 2^e, f in [0.5, 1)
+		double step = ldexp(1.0, e - 6);
+		size = floor(size / step) * step;
+	}
+	float fs = (float) size;
+	if (!(fs > 1.0f)) return 0;
+	float radius = (fs - 1.0f) * 0.5f;
+	float mf = ceilf(radius) - 1.0f;
+	k->m = (int) mf;
+	k->frac = (double) (radius - mf);
+	k->fs = (double) fs;
+	return 1;
+}
+
+// One axis over a w*h grid, taps outside the grid read 0.
+static void fb_axis_pass(const uint32_t* in, uint32_t* out, int w, int h,
+                         int horizontal, const FlashBlurK* k)
+{
+	int n_along = horizontal ? w : h, n_across = horizontal ? h : w;
+	size_t s_along = horizontal ? 1 : (size_t) w;
+	size_t s_across = horizontal ? (size_t) w : 1;
+	int m = k->m;
+	for (int a = 0; a < n_across; a++)
+	{
+		const uint32_t* line = in + (size_t) a * s_across;
+		uint32_t* oline = out + (size_t) a * s_across;
+#define FB_TAP(j) (((j) < 0 || (j) >= n_along) ? 0u : line[(size_t) (j) * s_along])
+		int32_t sum[4] = { 0, 0, 0, 0 };
+		for (int t = -m; t <= m; t++)
+		{
+			uint32_t c = FB_TAP(t);
+			sum[0] += (int32_t) CA(c); sum[1] += (int32_t) CR(c);
+			sum[2] += (int32_t) CG(c); sum[3] += (int32_t) CB(c);
+		}
+		for (int i = 0; i < n_along; i++)
+		{
+			uint32_t lo = FB_TAP(i - m - 1), hi = FB_TAP(i + m + 1);
+			int32_t edge[4] = {
+				(int32_t) (CA(lo) + CA(hi)), (int32_t) (CR(lo) + CR(hi)),
+				(int32_t) (CG(lo) + CG(hi)), (int32_t) (CB(lo) + CB(hi))
+			};
+			uint32_t ch[4];
+			for (int c = 0; c < 4; c++)
+			{
+				double v = floor(((double) sum[c] + k->frac * (double) edge[c]) / k->fs + 1e-9);
+				ch[c] = v <= 0.0 ? 0u : (v >= 255.0 ? 255u : (uint32_t) v);
+			}
+			oline[(size_t) i * s_along] = CMK(ch[1], ch[2], ch[3], ch[0]);
+			uint32_t add = FB_TAP(i + m + 1), drop = FB_TAP(i - m);
+			sum[0] += (int32_t) CA(add) - (int32_t) CA(drop);
+			sum[1] += (int32_t) CR(add) - (int32_t) CR(drop);
+			sum[2] += (int32_t) CG(add) - (int32_t) CG(drop);
+			sum[3] += (int32_t) CB(add) - (int32_t) CB(drop);
+		}
+#undef FB_TAP
+	}
+}
+
+// Flash's per-quality blur scale (ruffle swf/src/types/blur_filter.rs
+// PASS_SCALES, its display-object dest-rect table).
+static const double FB_PASS_SCALES[15] = {
+	1.0, 2.1, 2.7, 3.1, 3.5, 3.8, 4.0, 4.2, 4.4, 4.6, 5.0, 6.0, 6.0, 7.0, 7.0,
+};
+
+// The OUTPUT growth of `f` per axis; returns 0 when no pass runs at all
+// (quality 0 or both axes <= 1 px), which leaves the target untouched.
+//
+// s27 w2-flash-filter-kernels: the growth is ceil(PASS_SCALES[q - 1] * blur
+// / 2) per side, NOT the pass reach q * (m + 1). Measured on the
+// avm2/bitmapdata_applyfilter_blur Flash capture (sourceRect 10..209 of a
+// source coloured to its edge, so the grown band shows real blurred pixels):
+// BlurFilter(4,4,1) grows 2, (3,3,4) 5, (5,5,3) 7, and even an axis with no
+// pass grows -- (1,10,1) by 1 in x, (10,1,15) by 4 in y. The pass reach
+// gives 2, 4, 6, 0, 0; this formula gives all five. Where the two agree
+// (every blur of the s26 fixtures: destpoint_edges, filter_sourcerect,
+// blur_fractional, the glow_kernels rows) nothing moves.
+static int fb_reach(const Avm2FilterVal* f, FlashBlurK* kx, FlashBlurK* ky,
+                    int* has_x, int* has_y, int* ex, int* ey)
+{
+	int q = f->quality;
+	*has_x = q > 0 && fb_kernel((double) f->blur_x / 65536.0, kx);
+	*has_y = q > 0 && fb_kernel((double) f->blur_y / 65536.0, ky);
+	*ex = *ey = 0;
+	if (!(*has_x || *has_y)) return 0;
+	double sc = FB_PASS_SCALES[(q > 15 ? 15 : q) - 1];
+	double bx = (double) f->blur_x / 65536.0, by = (double) f->blur_y / 65536.0;
+	*ex = bx > 0.0 ? (int) ceil(sc * bx / 2.0 - 1e-9) : 0;
+	*ey = by > 0.0 ? (int) ceil(sc * by / 2.0 - 1e-9) : 0;
+	return 1;
+}
+
+// Blur the WHOLE source bitmap (transparent only outside the bitmap itself:
+// the filter_sourcerect Flash golden bleeds real pixels from beyond a
+// sub-rect sourceRect into the grown edge) and return the calloc'd window
+// `region` grown by (gx, gy) on each side. With no pass, the window is a
+// plain copy. NULL on allocation failure.
+//
+// `invert` (s27 w2-flash-filter-kernels, inner Glow / DropShadow): blur the
+// INVERTED alpha instead (255 - a, and 255 outside the bitmap), one floored
+// level per pass on the inverted value. Flash's inner glow reads this, not
+// 1 - blur(a): the two differ by the per-pass floor, ~1 level x strength,
+// and the inverted form reproduces the glow_kernels Flash rows (the green
+// channel of `glow inner` y=10 is 2 * blur(255 - a) exactly: 0x5c, 0x2e).
+// Only the alpha channel of an inverted window is meaningful.
+static uint32_t* fb_blur_window_ex(Avm2BitmapDataExt* src, const PixelRegion* region,
+                                   const Avm2FilterVal* f, int gx, int gy, int invert)
+{
+	int rw = (int) pr_w(region), rh = (int) pr_h(region);
+	FlashBlurK kx, ky;
+	int has_x, has_y, ex, ey;
+	int any = fb_reach(f, &kx, &ky, &has_x, &has_y, &ex, &ey);
+	int q = f->quality;
+	// The pass reach (not the output growth fb_reach reports).
+	ex = has_x ? q * (kx.m + 1) : 0;
+	ey = has_y ? q * (ky.m + 1) : 0;
+	// Input window: the output window plus the reach of every pass.
+	int ix = gx + ex, iy = gy + ey;
+	int w = rw + 2 * ix, h = rh + 2 * iy;
+	size_t n = (size_t) w * (size_t) h;
+	uint32_t* cur = (uint32_t*) calloc(n, sizeof(uint32_t));
+	uint32_t* other = any ? (uint32_t*) calloc(n, sizeof(uint32_t)) : NULL;
+	if (cur == NULL || (any && other == NULL))
+	{
+		free(cur); free(other);
+		return NULL;
+	}
+	int64_t x0 = (int64_t) region->x_min - ix, y0 = (int64_t) region->y_min - iy;
+	if (invert)
+	{
+		for (size_t i = 0; i < n; i++) cur[i] = 0xFF000000u;
+	}
+	for (int y = 0; y < h; y++)
+	{
+		int64_t sy = y0 + y;
+		if (sy < 0 || sy >= (int64_t) src->height) continue;
+		int64_t a = x0 < 0 ? 0 : x0;
+		int64_t b = x0 + w > (int64_t) src->width ? (int64_t) src->width : x0 + w;
+		if (b <= a) continue;
+		uint32_t* drow = cur + (size_t) y * (size_t) w + (size_t) (a - x0);
+		const uint32_t* srow = src->pixels + (size_t) sy * src->width + (size_t) a;
+		if (invert)
+		{
+			for (int64_t i = 0; i < b - a; i++)
+				drow[i] = (uint32_t) (255u - CA(srow[i])) << 24;
+		}
+		else
+		{
+			memcpy(drow, srow, (size_t) (b - a) * sizeof(uint32_t));
+		}
+	}
+	for (int axis = 0; axis < 2; axis++)
+	{
+		int horizontal = (axis == 0);
+		if (!(horizontal ? has_x : has_y)) continue;
+		for (int p = 0; p < q; p++)
+		{
+			fb_axis_pass(cur, other, w, h, horizontal, horizontal ? &kx : &ky);
+			uint32_t* swap = cur; cur = other; other = swap;
+		}
+	}
+	free(other);
+	// Crop the output window (the input margin's reach band is dropped).
+	int ow = rw + 2 * gx, oh = rh + 2 * gy;
+	uint32_t* out = (uint32_t*) malloc((size_t) ow * (size_t) oh * sizeof(uint32_t));
+	if (out != NULL)
+	{
+		for (int y = 0; y < oh; y++)
+			memcpy(out + (size_t) y * (size_t) ow,
+			       cur + (size_t) (y + ey) * (size_t) w + (size_t) ex,
+			       (size_t) ow * sizeof(uint32_t));
+	}
+	free(cur);
+	return out;
+}
+
+static uint32_t* fb_blur_window(Avm2BitmapDataExt* src, const PixelRegion* region,
+                                const Avm2FilterVal* f, int gx, int gy)
+{
+	return fb_blur_window_ex(src, region, f, gx, gy, 0);
+}
+
+// applyFilter's BlurFilter: the rect grown by the reach. NULL when no pass
+// runs (ruffle leaves the target untouched there too) or on no memory.
+static uint32_t* fb_blur_region(Avm2BitmapDataExt* src, const PixelRegion* region,
+                                const Avm2FilterVal* f, int* ex, int* ey)
+{
+	FlashBlurK kx, ky;
+	int has_x, has_y;
+	*ex = *ey = 0;
+	if (pr_w(region) == 0 || pr_h(region) == 0) return NULL;
+	if (!fb_reach(f, &kx, &ky, &has_x, &has_y, ex, ey)) return NULL;
+	return fb_blur_window(src, region, f, *ex, *ey);
+}
+
+// Bilinear sample of the blurred grid's alpha at grid position (px, py),
+// zero outside, floored to a whole 0..255 level.
+static int fb_alpha_level(const uint32_t* g, int w, int h, double px, double py)
+{
+	double x0f = floor(px), y0f = floor(py);
+	double tx = px - x0f, ty = py - y0f;
+	int x0 = (int) x0f, y0 = (int) y0f;
+	double a[4];
+	for (int j = 0; j < 2; j++)
+	{
+		for (int i = 0; i < 2; i++)
+		{
+			int x = x0 + i, y = y0 + j;
+			a[j * 2 + i] = (x < 0 || y < 0 || x >= w || y >= h)
+			               ? 0.0 : (double) CA(g[(size_t) y * (size_t) w + (size_t) x]);
+		}
+	}
+	double v = (a[0] * (1.0 - tx) + a[1] * tx) * (1.0 - ty) + (a[2] * (1.0 - tx) + a[3] * tx) * ty;
+	v = floor(v + 1e-6);
+	if (v < 0.0) v = 0.0; else if (v > 255.0) v = 255.0;
+	return (int) v;
+}
+
+// x * a / 255, rounded (the 8-bit multiply of the Flash glow composite).
+static uint32_t fb_mul8(uint32_t x, uint32_t a)
+{
+	return (x * a + 127u) / 255u;
+}
+
+// Premultiply a gradient-table colour: (c * (a + 1)) >> 8 (s27
+// w2b-filter-kernels-residual, fitted on the gradientglow `full knockout`
+// Flash rows, where the glow is written bare: every channel of 16 px exact).
+static uint32_t fb_mul_grad(uint32_t c, uint32_t a)
+{
+	return (c * (a + 1u)) >> 8;
+}
+
+// The Flash filter COMPOSITE of a glow layer onto the source pixel `dr`
+// (premultiplied), shared by Glow / DropShadow / Bevel and the two gradient
+// filters (s27 w2b-filter-kernels-residual). The layer is the straight colour
+// cc[] at alpha `ga`, premultiplied by `pmul`. Fitted on the Flash rows of
+// regression/avm2_applyfilter_glow_kernels (23/23 lines but 4 bevel px) and
+// avm2_applyfilter_gradient_opaque_probe:
+//   * INNER (source-atop): a straight-space lerp -- the source is
+//     un-premultiplied with Flash's own factors (unmul), s = (glow_c * 256 +
+//     src_c * (256 - ga)) >> 8, then re-premultiplied by the source alpha,
+//     rounded. A per-channel 8-bit multiply of the stored premultiplied value
+//     (s27 w2-flash-filter-kernels) cannot reproduce Flash: every inner glow /
+//     inner DS px was off by one there (provably no linear rounding fits);
+//     this form fits all 40 inner px of the fixture.
+//   * OUTER (under the source): glow * (256 - da) >> 8, plus the source. The
+//     /255 multiply left `dropshadow default` (9,6) one alpha level high.
+//   * FULL (on top, bevel / gradient "full"): glow + (src * (256 - ga)) >> 8.
+//   * knockout drops the source term; inner knockout is glow * da.
+// `composite` = 0 (DropShadow hideObject) writes the glow alone (inner: the
+// glow clipped to the source alpha).
+static uint32_t fb_glow_composite(const Avm2FilterVal* f, const uint32_t cc[3],
+                                  uint32_t ga, uint32_t dr, int composite,
+                                  uint32_t (*pmul)(uint32_t, uint32_t))
+{
+	uint32_t d[4] = { CA(dr), CR(dr), CG(dr), CB(dr) };
+	uint32_t o[4];
+	if (f->on_top)
+	{
+		o[0] = ga;
+		for (int i = 0; i < 3; i++) o[i + 1] = pmul(cc[i], ga);
+		if (!f->knockout && composite)
+		{
+			for (int i = 0; i < 4; i++) o[i] += (d[i] * (256u - ga)) >> 8;
+		}
+	}
+	else if (f->inner)
+	{
+		if (d[0] == 0) return 0;
+		if (f->knockout || !composite)
+		{
+			uint32_t gA = fb_mul8(ga, d[0]);
+			o[0] = gA;
+			for (int i = 0; i < 3; i++) o[i + 1] = pmul(cc[i], gA);
+		}
+		else
+		{
+			uint32_t s = unmul(dr);
+			uint32_t sc[3] = { CR(s), CG(s), CB(s) };
+			o[0] = d[0];
+			for (int i = 0; i < 3; i++)
+			{
+				uint32_t v = (pmul(cc[i], ga) * 256u + sc[i] * (256u - ga)) >> 8;
+				if (v > 255u) v = 255u;
+				o[i + 1] = fb_mul8(v, d[0]);
+			}
+		}
+	}
+	else
+	{
+		o[0] = ga;
+		for (int i = 0; i < 3; i++) o[i + 1] = pmul(cc[i], ga);
+		if (composite || f->knockout)
+		{
+			for (int i = 0; i < 4; i++)
+			{
+				o[i] = (o[i] * (256u - d[0])) >> 8;
+				if (!f->knockout) o[i] += d[i];
+			}
+		}
+	}
+	for (int i = 0; i < 4; i++) if (o[i] > 255u) o[i] = 255u;
+	return CMK(o[1], o[2], o[3], o[0]);
+}
+
+// The glow amount: round(floor(min(255, level * strength)) * alpha_byte / 255)
+// (s28; was floor(min(255, level * strength) * (a + 1) / 256), s27).
+static uint32_t fb_glow_amount(double amount, uint8_t alpha)
+{
+	if (amount > 255.0) amount = 255.0;
+	if (amount < 0.0) amount = 0.0;
+	// s28 w2-filter-residuals-land: the colour alpha multiplies the
+	// FLOORED amount as an 8-bit byte, rounded: (amt * a + 127) / 255. Fitted
+	// on the FP32 avm1_applyfilter_dropshadow capture (alpha 0.8 -> byte 204;
+	// the old floor(amt * (a + 1) / 256) put 213 px one level low, incl. the
+	// `dt 50,50` probe 0x98 vs Flash 0x99). Every Flash glow / DS / bevel /
+	// gradient row the old rule matched stays exact (glow_kernels, draw_filtered,
+	// gradient_opaque, incl. `glow quality3 alpha.5`: 36 * 127 / 255 -> 18).
+	uint32_t amt = (uint32_t) floor(amount + 1e-9);
+	uint32_t ga = (amt * (uint32_t) alpha + 127u) / 255u;
+	return ga > 255u ? 255u : ga;
+}
+
+// Glow / DropShadow pixel, FLASH integer model (s27 w2-flash-filter-kernels;
+// composites refitted in w2b-filter-kernels-residual). `level` is the floored
+// blur sample (of the INVERTED alpha for an inner glow).
+static uint32_t fb_glow_pixel(const Avm2FilterVal* f, int level, uint32_t dr,
+                              int composite)
+{
+	uint32_t ga = fb_glow_amount((double) level * ((double) f->strength / 256.0), f->alpha);
+	uint32_t cc[3] = { CR(f->color), CG(f->color), CB(f->color) };
+	return fb_glow_composite(f, cc, ga, dr, composite, fb_mul8);
+}
+
+// Bevel pixel, FLASH integer model (s27 w2b-filter-kernels-residual; was the
+// ruffle shader's float maths). b_l / b_r = the floored blur samples at
+// +offset / -offset; their difference times the strength is the highlight
+// (>= 0, colour2 / alpha2) or shadow (< 0, colour / alpha) amount, then
+// fb_glow_amount and the shared composite. Glow_kernels bevel rows: 7 -> 4
+// px off; the 4 left are at fractional offsets where Flash's own sample
+// lands one level the other side of an integer (unresolved).
+static uint32_t fb_bevel_pixel(const Avm2FilterVal* f, int b_l, int b_r, uint32_t dr)
+{
+	int diff = b_l - b_r;
+	double st = (double) f->strength / 256.0;
+	uint32_t col = diff >= 0 ? f->color2 : f->color;
+	uint8_t al = diff >= 0 ? f->alpha2 : f->alpha;
+	uint32_t ga = fb_glow_amount((double) (diff >= 0 ? diff : -diff) * st, al);
+	uint32_t cc[3] = { CR(col), CG(col), CB(col) };
+	return fb_glow_composite(f, cc, ga, dr, 1, fb_mul8);
+}
+
+// GradientGlow / GradientBevel colour table (s27 w2b-filter-kernels-residual,
+// fitted on the avm2_applyfilter_gradient_opaque_probe Flash rows): 256
+// STRAIGHT entries, each channel (alpha included) the floored linear lerp
+// between the two stops whose ratios bracket the index; before the first /
+// after the last stop it is that stop. lut[i] = 0xAARRGGBB.
+static void fb_grad_lut(const Avm2FilterVal* f, uint32_t lut[256])
+{
+	int n = f->grad_count;
+	for (int i = 0; i < 256; i++)
+	{
+		if (n == 0) { lut[i] = 0; continue; }
+		int k = 0;
+		while (k < n && f->grad_ratios[k] < i) k++;
+		int j = k == 0 ? 0 : k - 1;
+		if (k >= n) k = j = n - 1;
+		int rj = f->grad_ratios[j], rk = f->grad_ratios[k];
+		uint32_t c0 = f->grad_colors[j], c1 = f->grad_colors[k];
+		uint32_t v0[4] = { f->grad_alphas[j], CR(c0), CG(c0), CB(c0) };
+		uint32_t v1[4] = { f->grad_alphas[k], CR(c1), CG(c1), CB(c1) };
+		uint32_t v[4];
+		for (int c = 0; c < 4; c++)
+		{
+			if (j == k || rk == rj) v[c] = v1[c];
+			else v[c] = (v0[c] * (uint32_t) (rk - i) + v1[c] * (uint32_t) (i - rj))
+			            / (uint32_t) (rk - rj);
+		}
+		lut[i] = CMK(v[1], v[2], v[3], v[0]);
+	}
+}
+
+// One gradient-filter pixel. GradientGlow indexes the table with
+// min(255, floor(level * strength)), `level` = the blur of the (NOT inverted,
+// also for "inner") alpha at -offset, like DropShadow. GradientBevel indexes
+// it with floor(128 + (b_l - b_r) * strength / 2), the bevel samples. The
+// entry's alpha is the glow amount; table colours premultiply as
+// fb_mul_grad. Probe: all 6 GradientGlow rows and the inner / outer
+// GradientBevel rows exact; `gradientbevel full knockout` 2 px off (the same
+// fractional-offset sample residual as Bevel).
+static uint32_t fb_grad_pixel(const Avm2FilterVal* f, const uint32_t lut[256],
+                              int level, int b_l, int b_r, uint32_t dr)
+{
+	double st = (double) f->strength / 256.0;
+	int idx;
+	if (f->kind == AVM2_FILTER_GRADIENT_GLOW)
+	{
+		double v = floor((double) level * st + 1e-9);
+		idx = v > 255.0 ? 255 : (int) v;
+	}
+	else
+	{
+		double v = floor(128.0 + (double) (b_l - b_r) * st / 2.0 + 1e-9);
+		idx = v < 0.0 ? 0 : (v > 255.0 ? 255 : (int) v);
+	}
+	uint32_t e = lut[idx];
+	uint32_t cc[3] = { CR(e), CG(e), CB(e) };
+	return fb_glow_composite(f, cc, CA(e), dr, 1, fb_mul_grad);
+}
+
+// Bevel / GradientBevel sample offset (s28 w2-filter-residuals-land), fitted
+// on the FP32 avm2_bevel_sample_isolation_probe capture (Flash's blurred grid
+// B is byte-identical to ours there, so every residual was the sample
+// position). Flash samples b_l at +o' and b_r at -o', o' per axis in 1/256 px:
+//   * an INTEGRAL component (0 / 90 / 180 / 270 deg, or d * cos landing on a
+//     1/256 step) is exact. Our angle is Fixed16 radians, so cos(90 deg) came
+//     out -2.5e-6 and the floored bilinear sample lost a level on every
+//     gradient texel (a90 rows: 108 / 358 px); snapping the angle to 0.01 deg
+//     and doing the trig in double removes that;
+//   * a fractional component is floor(o * 256 + 1.4): about +0.9/256 toward
+//     +x / +y on the +o side (and the mirror on -o), for either sign of o.
+//     That is the unique window ([1.34, 1.47)) fitting every isolated sample
+//     of d 2 / 3 at 45 / 135 / 200 deg and d 1.5 at 45 / 200 deg.
+// Probe: 2175 px off -> 177 (18 of 30 cases exact). The residual is d 1.5 at
+// 135 deg (137 px: Flash's x lands on round(o), not this rule) and <= 9 px in
+// each of ten other cases; the mechanism behind the constant is unknown. Closes
+// every bevel line of the glow_kernels / draw_filtered / gradient_opaque
+// Flash probes (4 + 2 + 2 lines -> 0).
+static void fb_bevel_offset(const Avm2FilterVal* f, double* ox, double* oy)
+{
+	double deg = (double) f->angle / 65536.0 * (180.0 / 3.14159265358979323846);
+	deg = floor(deg * 100.0 + 0.5) / 100.0;
+	double rad = deg * (3.14159265358979323846 / 180.0);
+	double dist = (double) f->distance / 65536.0;
+	double v[2] = { cos(rad) * dist * 256.0, sin(rad) * dist * 256.0 };
+	for (int i = 0; i < 2; i++)
+	{
+		double r = floor(v[i] + 0.5);
+		v[i] = fabs(v[i] - r) < 1e-6 ? r : floor(v[i] + 1.4);
+	}
+	*ox = v[0] / 256.0; *oy = v[1] / 256.0;
+}
+
+// Glow / DropShadow / Bevel / GradientGlow / GradientBevel over `region`,
+// Flash model. Returns a calloc'd premultiplied grid of the region grown by
+// g[0..3] = left, top, right, bottom.
+static uint32_t* fb_glowlike_region(Avm2BitmapDataExt* src, const PixelRegion* region,
+                                    const Avm2FilterVal* f, int g[4])
+{
+	int rw = (int) pr_w(region), rh = (int) pr_h(region);
+	g[0] = g[1] = g[2] = g[3] = 0;
+	if (rw <= 0 || rh <= 0) return NULL;
+	FlashBlurK kx, ky;
+	int has_x, has_y, ex, ey;
+	fb_reach(f, &kx, &ky, &has_x, &has_y, &ex, &ey);
+	int is_bevel = f->kind == AVM2_FILTER_BEVEL || f->kind == AVM2_FILTER_GRADIENT_BEVEL;
+	int is_grad = f->kind == AVM2_FILTER_GRADIENT_GLOW || f->kind == AVM2_FILTER_GRADIENT_BEVEL;
+
+	float dist = (float) ((double) f->distance / 65536.0);
+	float ang = (float) ((double) f->angle / 65536.0);
+	float cx_off = 0.0f, cy_off = 0.0f;       // +offset = shadow / highlight-sample side
+	if (f->kind != AVM2_FILTER_GLOW)
+	{
+		cx_off = cosf(ang) * dist;
+		cy_off = sinf(ang) * dist;
+	}
+	int iox = (int) cx_off, ioy = (int) cy_off;   // truncated
+	if (f->kind == AVM2_FILTER_DROP_SHADOW || f->kind == AVM2_FILTER_GRADIENT_GLOW)
+	{
+		// GradientGlow carries a distance / angle and is offset exactly like a
+		// DropShadow (probe `gradientglow outer`: nothing left of x=5, the
+		// glow runs to x=19 on the right).
+		g[0] = ex - iox > 0 ? ex - iox : 0; g[2] = ex + iox > 0 ? ex + iox : 0;
+		g[1] = ey - ioy > 0 ? ey - ioy : 0; g[3] = ey + ioy > 0 ? ey + ioy : 0;
+	}
+	else if (is_bevel)
+	{
+		g[0] = g[2] = ex + (iox < 0 ? -iox : iox);
+		g[1] = g[3] = ey + (ioy < 0 ? -ioy : ioy);
+	}
+	else
+	{
+		g[0] = g[2] = ex;
+		g[1] = g[3] = ey;
+	}
+	int ow = rw + g[0] + g[2], oh = rh + g[1] + g[3];
+	// The blur window must cover every bilinear tap: the grown rect plus the
+	// offset plus one texel.
+	int mx = (g[0] > g[2] ? g[0] : g[2]) + (int) ceilf(fabsf(cx_off)) + 1;
+	int my = (g[1] > g[3] ? g[1] : g[3]) + (int) ceilf(fabsf(cy_off)) + 1;
+	// Only Glow / DropShadow read the inverted blur for "inner"; GradientGlow
+	// inner reads the plain blur (probe `gradientglow inner`: the source is
+	// untouched where the offset sample falls outside the object).
+	int inner_glow = (f->kind == AVM2_FILTER_GLOW || f->kind == AVM2_FILTER_DROP_SHADOW)
+	                 && f->inner;
+	uint32_t* bl = fb_blur_window_ex(src, region, f, mx, my, inner_glow);
+	if (bl == NULL) return NULL;
+	int bw = rw + 2 * mx, bh = rh + 2 * my;
+	uint32_t* out = (uint32_t*) calloc((size_t) ow * (size_t) oh, sizeof(uint32_t));
+	if (out == NULL) { free(bl); return NULL; }
+	uint32_t lut[256];
+	if (is_grad) fb_grad_lut(f, lut);
+	int composite = 1;
+	if (f->kind == AVM2_FILTER_DROP_SHADOW) composite = !f->hide_object;
+
+	for (int oy = 0; oy < oh; oy++)
+	{
+		int ry = oy - g[1];                       // region-relative
+		double by = (double) (ry + my);           // blur-window position
+		int64_t sy = (int64_t) region->y_min + ry;
+		for (int ox = 0; ox < ow; ox++)
+		{
+			int rx = ox - g[0];
+			double bx = (double) (rx + mx);
+			int64_t sx = (int64_t) region->x_min + rx;
+			// The object term reads the real source pixel (whole bitmap, as
+			// the blur does); only outside the bitmap is it transparent.
+			uint32_t dr = 0;
+			if (sx >= 0 && sy >= 0 && sx < (int64_t) src->width && sy < (int64_t) src->height)
+				dr = bd_get_raw(src, (uint32_t) sx, (uint32_t) sy);
+			uint32_t px;
+			if (is_bevel)
+			{
+				double qx, qy;
+				fb_bevel_offset(f, &qx, &qy);
+				int b_l = fb_alpha_level(bl, bw, bh, bx + qx, by + qy);
+				int b_r = fb_alpha_level(bl, bw, bh, bx - qx, by - qy);
+				px = is_grad ? fb_grad_pixel(f, lut, 0, b_l, b_r, dr)
+				             : fb_bevel_pixel(f, b_l, b_r, dr);
+			}
+			else
+			{
+				// The shadow lands at +offset, so it samples the blur at -offset.
+				int level = fb_alpha_level(bl, bw, bh, bx - (double) cx_off,
+				                           by - (double) cy_off);
+				px = is_grad ? fb_grad_pixel(f, lut, level, 0, 0, dr)
+				             : fb_glow_pixel(f, level, dr, composite);
+			}
+			out[(size_t) oy * (size_t) ow + (size_t) ox] = px;
+		}
+	}
+	free(bl);
+	return out;
+}
+
+// Write a grown premultiplied grid whose top-left lands at (x0, y0) in `dst`,
+// clipped to it. An OPAQUE target composites the grid over its own pixel:
+// c + (dst * (255 - a)) >> 8, alpha 0xFF (s27 w2b-filter-kernels-residual,
+// Flash probe `blur trans->opaque`: ff1e253b over a white target, where the
+// old "keep RGB premultiplied" rule -- ruffle's copy_pixels_to_bitmapdata --
+// gave ff060d23; fitted on that one pixel, every channel exact). That form
+// would turn an untouched white texel (a = 0) into 0xFE, so a fully
+// transparent grid texel leaves the opaque target as it is (unmeasured;
+// SWFRecomp-CC-history:SWFRecompDocs/plans/session27-fanout-reports/w2b-filter-kernels-residual-fixtures/
+// avm2_applyfilter_opaque_target_probe asks Flash).
+static void fb_write_grid(Avm2BitmapDataExt* dst, const uint32_t* grid, int w, int h,
+                          int64_t x0, int64_t y0)
+{
+	for (int y = 0; y < h; y++)
+	{
+		int64_t ty = y0 + y;
+		if (ty < 0 || ty >= (int64_t) dst->height) continue;
+		for (int x = 0; x < w; x++)
+		{
+			int64_t tx = x0 + x;
+			if (tx < 0 || tx >= (int64_t) dst->width) continue;
+			uint32_t c = grid[(size_t) y * (size_t) w + (size_t) x];
+			if (!dst->transparency)
+			{
+				if (CA(c) == 0) continue;
+				uint32_t under = bd_get_raw(dst, (uint32_t) tx, (uint32_t) ty);
+				uint32_t inv = 255u - CA(c);
+				uint32_t r = CR(c) + ((CR(under) * inv) >> 8);
+				uint32_t gg = CG(c) + ((CG(under) * inv) >> 8);
+				uint32_t b = CB(c) + ((CB(under) * inv) >> 8);
+				c = CMK(r > 255u ? 255u : r, gg > 255u ? 255u : gg, b > 255u ? 255u : b, 0xFFu);
+			}
+			bd_set_raw(dst, (uint32_t) tx, (uint32_t) ty, c);
+		}
+	}
+}
+
+// Flash-model applyFilter for Blur, Glow/DS/Bevel and the two gradient
+// filters. Returns 1 if handled.
+static int fb_apply_grown(Avm2BitmapDataExt* dst, Avm2BitmapDataExt* src,
+                          int32_t sx, int32_t sy, int32_t sw, int32_t sh,
+                          int32_t dx, int32_t dy, const Avm2FilterVal* f)
+{
+	PixelRegion r = pr_for_region_i32(sx, sy, sw, sh);
+	pr_clamp(&r, src->width, src->height);
+	int rw = (int) pr_w(&r), rh = (int) pr_h(&r);
+	if (rw <= 0 || rh <= 0) return 1;
+	uint32_t* grid;
+	int g[4];
+	if (f->kind == AVM2_FILTER_BLUR)
+	{
+		int ex, ey;
+		grid = fb_blur_region(src, &r, f, &ex, &ey);
+		g[0] = g[2] = ex; g[1] = g[3] = ey;
+	}
+	else
+	{
+		grid = fb_glowlike_region(src, &r, f, g);
+	}
+	if (grid == NULL) return 1;   // no pass / no memory: target untouched
+	// The CLAMPED rect's origin maps to destPoint, as in the other arms
+	// (pr_clamp_intersection with op = src_region.x_min/y_min).
+	int64_t ox = (int64_t) dx - g[0];
+	int64_t oy = (int64_t) dy - g[1];
+	fb_write_grid(dst, grid, rw + g[0] + g[2], rh + g[1] + g[3], ox, oy);
+	free(grid);
+	return 1;
+}
+
+// s27 w2-applyfilter-cm: everything above this line from "applyFilter /
+// generateFilterRect" on is the pixel-kernel block that
+// actionmodern/avm1_filter_kernels.c re-compiles (AVM2_BITMAP_KERNELS_ONLY) for
+// AVM1 BitmapData.applyFilter; the rest of the file is AVM2-only.
+#ifndef AVM2_BITMAP_KERNELS_ONLY
 static Avm2Value bd_apply_filter(Avm2Activation* act)
 {
 	Avm2Context* ctx = act->ctx;
@@ -3466,23 +4546,56 @@ static Avm2Value bd_apply_filter(Avm2Activation* act)
 		return avm2_undefined();
 	}
 
-	// A gradient bevel/glow with no blur AND no distance contributes nothing
-	// over the composited source, so the whole pass is a straight copy. Any
-	// other kind we do not raster stays a no-op (matching the pre-arc stub).
-	int passthrough = (f.kind == AVM2_FILTER_GRADIENT_GLOW
-	                   || f.kind == AVM2_FILTER_GRADIENT_BEVEL)
-	                  && f.blur_x == 0 && f.blur_y == 0 && f.distance == 0;
-	// ConvolutionFilter is in ruffle's unsupported set
-	// (render/wgpu/src/filters.rs), so applyFilter falls through to
-	// copy_on_cpu(merge_alpha = false) -- "until we support these filters,
-	// treat this like a copy". We match that. NOTE: this is RUFFLE parity, not
-	// Flash parity: a non-identity kernel should convolve. See
-	// ruffle-tests/tests/swfs/avm1/_investigation/RUFFLE_COMPAT_TWEAKS.md.
-	passthrough = passthrough || (f.kind == AVM2_FILTER_CONVOLUTION);
+	// An empty-matrix Convolution: ruffle's is_filter_supported is false, so
+	// applyFilter falls through to copy_on_cpu(merge_alpha = false) -- "until
+	// we support these filters, treat this like a copy". Convolution itself
+	// convolves with Flash's semantics (bd_convolve_source_region); see
+	// RUFFLE_VS_FLASH_DIFFERENCES.md. GradientGlow / GradientBevel were the
+	// same pass-through until s27 w2b-filter-kernels-residual; they now run
+	// the Flash kernels (fb_grad_pixel), like Flash and unlike ruffle.
+	int passthrough = 0;
+	int is_conv = (f.kind == AVM2_FILTER_CONVOLUTION);
+	if (is_conv && (f.conv_cols == 0 || f.conv_rows == 0 || f.conv_matrix == NULL))
+	{
+		is_conv = 0;
+		passthrough = 1;
+	}
 	int is_blur = (f.kind == AVM2_FILTER_BLUR);
 	int is_displace = (f.kind == AVM2_FILTER_DISPLACEMENT_MAP);
-	if (f.kind != AVM2_FILTER_COLOR_MATRIX && !passthrough && !is_blur && !is_displace)
+	int is_glow = fk_is_glowlike(f.kind) || f.kind == AVM2_FILTER_GRADIENT_GLOW
+	              || f.kind == AVM2_FILTER_GRADIENT_BEVEL;
+	if (f.kind != AVM2_FILTER_COLOR_MATRIX && !passthrough && !is_blur && !is_displace
+	    && !is_glow && !is_conv)
 	{
+		avm2_filter_release(ctx, &f);
+		return avm2_undefined();
+	}
+	if (is_conv)
+	{
+		bd_apply_convolution(ctx, dst, src, sx, sy, sw, sh, dx, dy, &f);
+		avm2_filter_release(ctx, &f);
+		return avm2_undefined();
+	}
+	// Flash Player 32 throws Error #2077 for a Glow / DropShadow / Bevel /
+	// GradientGlow / GradientBevel onto an OPAQUE target, whatever the source
+	// (avm2_applyfilter_glow_kernels `glow to opaque`: the trace stops there
+	// with "Error: Error #2077: This filter operation cannot be performed with
+	// the specified input parameters."; ruffle writes the pixels). The
+	// avm2_applyfilter_gradient_opaque_probe Flash capture pins the set: every
+	// glow-like kind (inner / knockout too) throws, an opaque SOURCE onto a
+	// transparent target does not, and Blur / ColorMatrix / Convolution onto
+	// an opaque target do not. The target is left untouched.
+	if (is_glow && !dst->transparency)
+	{
+		avm2_filter_release(ctx, &f);
+		avm2_throw_error(ctx, ctx->builtins.error_class,
+		                 "Error #2077: This filter operation cannot be performed "
+		                 "with the specified input parameters.");
+		return avm2_undefined();
+	}
+	if (is_blur || is_glow)
+	{
+		fb_apply_grown(dst, src, sx, sy, sw, sh, dx, dy, &f);
 		avm2_filter_release(ctx, &f);
 		return avm2_undefined();
 	}
@@ -3495,11 +4608,7 @@ static Avm2Value bd_apply_filter(Avm2Activation* act)
 	uint32_t* blurred = NULL;
 	uint32_t blur_ox = src_region.x_min, blur_oy = src_region.y_min;
 	uint32_t blur_pitch = pr_w(&src_region);
-	if (is_blur)
-	{
-		blurred = bd_blur_source_region(ctx, src, &src_region, &f);
-	}
-	else if (is_displace)
+	if (is_displace)
 	{
 		// The map is not in Avm2FilterVal (it round-trips to null); read it off
 		// the AS filter object. No map => ruffle's is_filter_supported is still
@@ -3508,7 +4617,7 @@ static Avm2Value bd_apply_filter(Avm2Activation* act)
 			ctx, avm2_filter_map_bitmap(ctx, fv.u.obj));
 		blurred = bd_displace_source_region(ctx, src, &src_region, &f, map);
 	}
-	if ((is_blur || is_displace) && blurred == NULL)
+	if (is_displace && blurred == NULL)
 	{
 		avm2_filter_release(ctx, &f);
 		return avm2_undefined();
@@ -3753,8 +4862,8 @@ static Avm2Value bd_encode(Avm2Activation* act)
 	return out;
 }
 
-// PROTOTYPE (w1-drift-avm2): compare (Ruffle bitmap_data.rs compare +
-// operations.rs compare). 0 when every unmultiplied pixel matches, -3/-4 on a
+// PROTOTYPE (w1-drift-avm2): compare (Ruffle core/src/avm2/globals/flash/display/bitmap_data.rs compare +
+// core/src/bitmap/operations.rs compare). 0 when every unmultiplied pixel matches, -3/-4 on a
 // width/height mismatch, else a fresh transparent BitmapData of per-pixel
 // differences (RGB delta with alpha 0xFF, or an alpha-only delta splatted to
 // all four channels).
@@ -3799,7 +4908,7 @@ static Avm2Value bd_compare(Avm2Activation* act)
 	return avm2_object_value(obj);
 }
 
-// copyChannel (operations.rs): copy one source channel into a dest channel.
+// copyChannel (Ruffle core/src/bitmap/operations.rs): copy one source channel into a dest channel.
 static Avm2Value bd_copy_channel(Avm2Activation* act)
 {
 	Avm2Context* ctx = act->ctx;
@@ -3845,7 +4954,73 @@ static Avm2Value bd_copy_channel(Avm2Activation* act)
 	return avm2_undefined();
 }
 
-// scroll (operations.rs): in-place shift of all pixels by (x, y).
+// paletteMap (Ruffle core/src/bitmap/operations.rs palette_map): per pixel, look each unmultiplied
+// source channel up in its 256-entry array and wrap-add the four FULL 32-bit
+// entries (no per-channel mask: the AVM1 arm, bitmapDataPaletteMap, is FP32-
+// pinned on avm1/bitmap_data_thorough/paletteMap). A missing / null / non-
+// object array is the identity mapping (i << shift). The sum is premultiplied
+// with the TARGET's transparency, so an opaque target keeps alpha 0xFF and the
+// colour as is (avm2/bitmapdata_palettemap_opaque, upstream 31e07df77).
+// Entries are read as arr[i]. Ruffle's AVM2 arm reads get_enumerant_value(i),
+// which is arr[i-1] (and 0 for i == 0); that off-by-one is NOT replicated.
+static Avm2Value bd_palette_map(Avm2Activation* act)
+{
+	Avm2Context* ctx = act->ctx;
+	Avm2BitmapDataExt* dst = this_bd(act);
+	check_valid(ctx, dst);
+	Avm2BitmapDataExt* src = avm2_bitmapdata_ext_of(ctx, arg(act, 0));
+	if (src == NULL) return avm2_undefined();
+	int32_t sx, sy, sw, sh;
+	rect_to_xywh(ctx, arg(act, 1), &sx, &sy, &sw, &sh);
+	int32_t dx, dy;
+	read_point_i32(ctx, arg(act, 2), &dx, &dy);
+	static const int shifts[4] = {16, 8, 0, 24};
+	uint32_t lut[4][256];
+	for (int ch = 0; ch < 4; ch++)
+	{
+		Avm2Value a = arg(act, 3 + (uint32_t) ch);
+		Avm2Object* o = a.kind == AVM2_VALUE_OBJECT ? a.u.obj : NULL;
+		Avm2Object* arr = (o != NULL && avm2_array_ext(o) != NULL) ? o : NULL;
+		for (uint32_t i = 0; i < 256; i++)
+		{
+			if (o == NULL) { lut[ch][i] = i << shifts[ch]; continue; }
+			Avm2Value v;
+			if (arr != NULL)
+			{
+				v = avm2_array_get(arr, i);
+				if (v.kind == AVM2_VALUE_HOLE) v = avm2_undefined();
+			}
+			else
+			{
+				char key[12];
+				int kl = snprintf(key, sizeof(key), "%u", i);
+				v = avm2_get_public_property(ctx, a, key, (uint32_t) kl, NULL);
+			}
+			lut[ch][i] = avm2_coerce_to_u32(ctx, v);
+		}
+	}
+	PixelRegion source_region = pr_whole(src->width, src->height);
+	PixelRegion dest_region = pr_whole(dst->width, dst->height);
+	pr_clamp_intersection(&dest_region, dx, dy, sx, sy, sw, sh, &source_region);
+	if (pr_w(&dest_region) == 0 || pr_h(&dest_region) == 0) return avm2_undefined();
+	uint32_t rh = pr_h(&dest_region) < pr_h(&source_region)
+		? pr_h(&dest_region) : pr_h(&source_region);
+	uint32_t rw = pr_w(&dest_region) < pr_w(&source_region)
+		? pr_w(&dest_region) : pr_w(&source_region);
+	for (uint32_t y = 0; y < rh; y++)
+		for (uint32_t x = 0; x < rw; x++)
+		{
+			uint32_t sc = unmul(bd_get_raw(src, source_region.x_min + x,
+			                               source_region.y_min + y));
+			uint32_t sum = lut[0][CR(sc)] + lut[1][CG(sc)]
+			             + lut[2][CB(sc)] + lut[3][CA(sc)];
+			bd_set_raw(dst, dest_region.x_min + x, dest_region.y_min + y,
+			           premul(sum, dst->transparency));
+		}
+	return avm2_undefined();
+}
+
+// scroll (Ruffle core/src/bitmap/operations.rs): in-place shift of all pixels by (x, y).
 static Avm2Value bd_scroll(Avm2Activation* act)
 {
 	Avm2Context* ctx = act->ctx;
@@ -3873,7 +5048,7 @@ static Avm2Value bd_scroll(Avm2Activation* act)
 	return avm2_undefined();
 }
 
-// getColorBoundsRect (operations.rs color_bounds_rect).
+// getColorBoundsRect (Ruffle core/src/bitmap/operations.rs color_bounds_rect).
 static Avm2Value bd_get_color_bounds_rect(Avm2Activation* act)
 {
 	Avm2Context* ctx = act->ctx;
@@ -4228,6 +5403,7 @@ BD_MUTATOR(bd_apply_filter)
 BD_MUTATOR(bd_color_transform)
 BD_MUTATOR(bd_copy_channel)
 BD_MUTATOR(bd_copy_pixels)
+BD_MUTATOR(bd_palette_map)
 BD_MUTATOR(bd_dispose)
 BD_MUTATOR(bd_draw)
 BD_MUTATOR(bd_fill_rect)
@@ -4305,7 +5481,7 @@ void avm2_register_bitmap(Avm2Context* ctx)
 	avm2_builtin_add_method(ctx, bd, "applyFilter", bd_apply_filter__mut);
 	avm2_builtin_add_method(ctx, bd, "generateFilterRect", bd_generate_filter_rect);
 	avm2_builtin_add_method(ctx, bd, "merge", bd_noop__mut);
-	avm2_builtin_add_method(ctx, bd, "paletteMap", bd_noop__mut);
+	avm2_builtin_add_method(ctx, bd, "paletteMap", bd_palette_map__mut);
 	avm2_builtin_add_method(ctx, bd, "perlinNoise", bd_noop__mut);
 
 	// flash.display.BitmapDataChannel — the bit flags copyChannel /
@@ -4340,3 +5516,4 @@ void avm2_register_bitmap(Avm2Context* ctx)
 		jpg->instance_init.debug_name = "JPEGEncoderOptions";
 	}
 }
+#endif // AVM2_BITMAP_KERNELS_ONLY

@@ -61,7 +61,13 @@ extern const char* ng_lookupExportName(size_t char_id);
 // ---------------------------------------------------------------------------
 #define MAX_CLONE_DEPTH_ENTRIES 128
 typedef struct { int swf_depth; char name[64]; } CloneDepthEntry;
-static CloneDepthEntry g_clone_depth_table[MAX_CLONE_DEPTH_ENTRIES];
+// s27 w1-timers-robustness (landed w2-timers-land): growable (was a fixed 128 that is
+// only ever emptied by same-depth eviction, so the 129th duplicateMovieClip /
+// CloneSprite at a fresh depth was never registered: a later clone at that
+// depth did not evict the old name, and backward-goto survival lost it).
+// Indexed only (no long-lived entry pointers), so realloc is safe.
+static CloneDepthEntry* g_clone_depth_table = NULL;
+static size_t g_clone_depth_cap = 0;
 static size_t g_clone_depth_count = 0;
 
 extern MovieClip root_movieclip;
@@ -104,6 +110,7 @@ static void clone_depth_evict(SWFAppContext* app_context, int swf_depth, MovieCl
 						evicted = child_mc_cache[ci];
 						evicted->avm1_removed = 1;
 						evicted->depth = INT_MIN;
+						actionDeferDpropsRelease(app_context, evicted);  // registry exit => no GC root (n-collector-uaf)
 						child_mc_cache[ci] = NULL;
 						break;
 					}
@@ -139,7 +146,9 @@ static void clone_depth_evict(SWFAppContext* app_context, int swf_depth, MovieCl
 static void clone_depth_register(SWFAppContext* app_context, int swf_depth, const char* name, MovieClip* keep)
 {
 	clone_depth_evict(app_context, swf_depth, keep);
-	if (g_clone_depth_count < MAX_CLONE_DEPTH_ENTRIES)
+	if (g_clone_depth_count < g_clone_depth_cap
+	    || ng_table_grow((void**)&g_clone_depth_table, &g_clone_depth_cap,
+	                     sizeof(*g_clone_depth_table), MAX_CLONE_DEPTH_ENTRIES))
 	{
 		g_clone_depth_table[g_clone_depth_count].swf_depth = swf_depth;
 		strncpy(g_clone_depth_table[g_clone_depth_count].name, name, 63);
@@ -165,6 +174,26 @@ int ng_clone_get_swf_depth(const char* name)
 		}
 	}
 	return INT_MIN;
+}
+
+// s27 w2-timers-land: forget a clone that was removed (removeMovieClip /
+// RemoveSprite, immediate arm). The table used to keep every removed clone's
+// entry: with growth it was unbounded (bullets / particles at rising depths),
+// and a stale entry made a later clone at that depth "evict" by name a LIVE
+// clip that reused the removed one's name at another depth. `as_depth` is the
+// removed MC's depth before it was cleared; entries are keyed by SWF depth,
+// which the MC stores in either convention (see ng_clone_get_swf_depth).
+void ng_clone_forget(const char* name, int as_depth)
+{
+	if (name == NULL || name[0] == '\0') return;
+	for (size_t i = 0; i < g_clone_depth_count; i++) {
+		if ((g_clone_depth_table[i].swf_depth == as_depth ||
+		     g_clone_depth_table[i].swf_depth == as_depth + 16384) &&
+		    strcmp(g_clone_depth_table[i].name, name) == 0) {
+			g_clone_depth_table[i] = g_clone_depth_table[--g_clone_depth_count];
+			return;
+		}
+	}
 }
 
 // Rewrite a clone's registered SWF depth (no eviction). Used by swapDepths
@@ -373,8 +402,8 @@ void ng_fire_pending_attach_inits(SWFAppContext* app_context)
 // Instance-name binding on a parent's dynamic_props (root included).
 // Instance names are deliberately NOT registered in the global var_map —
 // that store holds only genuine user variables, so a `_name` rename can't
-// destroy a same-named user var (see avm1/_investigation/blocked/
-// INSTANCE_NAME_VS_VARIABLE_BINDING_PLAN.md). The binding is skipped when an
+// destroy a same-named user var (see
+// SWFRecomp-CC-history:ruffle-tests/tests/swfs/avm1/_investigation/complete/INSTANCE_NAME_VS_VARIABLE_BINDING_PLAN.md). The binding is skipped when an
 // existing entry is "authoritative": a pre-existing own property (root
 // timeline vars shadow display children, mirroring Ruffle's no-slot model)
 // or a LIVE MC whose current name still matches the key. Dead MCs
@@ -409,6 +438,31 @@ static void ng_register_instance_on_parent_dprops(SWFAppContext* app_context,
 		            name, name_len, &v);
 	}
 }
+
+#if !defined(NO_GRAPHICS) && !defined(OFFSCREEN_RENDER)
+// Browser-WASM twin of ng_on_place_object2's Phase B for an attachMovie'd
+// subtree: find-or-create the wrapper of every EditText placed in `dl`
+// (recursing through placed sprites, whose wrappers parent the fields).
+static void ng_eager_attached_textfield_wrappers(SWFAppContext* app_context,
+	DisplayObject* dl, size_t dl_max, MovieClip* parent_mc, int nest)
+{
+	extern MovieClip* actionFindOrCreateMovieClip(SWFAppContext*, const char*, MovieClip*);
+	if (dl == NULL || parent_mc == NULL || nest > 32) return;
+	for (size_t d = 1; d <= dl_max; d++) {
+		DisplayObject* obj = &dl[d];
+		if (obj->char_id == 0 || obj->instance_name == NULL) continue;
+		if (ng_find_textfield(obj->char_id) >= 0) {
+			actionFindOrCreateMovieClip(app_context, obj->instance_name, parent_mc);
+		} else if (obj->char_id < INITIAL_DICTIONARY_CAPACITY
+		           && dictionary[obj->char_id].type == CHAR_TYPE_SPRITE
+		           && obj->sprite_display_list != NULL && obj->sprite_max_depth > 0) {
+			MovieClip* smc = actionFindOrCreateMovieClip(app_context, obj->instance_name, parent_mc);
+			ng_eager_attached_textfield_wrappers(app_context, obj->sprite_display_list,
+				obj->sprite_max_depth, smc, nest + 1);
+		}
+	}
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // ng_attachMovie — instantiate an exported library symbol at runtime
@@ -524,6 +578,12 @@ MovieClip* ng_attachMovie(SWFAppContext* app_context, size_t char_id, const char
 
 		// Use the MC's own sprite display list for placement tags
 		DisplayObject* dobj = (DisplayObject*)new_mc->display_obj;
+		// s29 browser-attach-order: an attach is a new instantiation, stamped
+		// BEFORE frame 0 places its timeline children, so they are newer than it
+		// (Ruffle post_instantiation adds the clip to the exec list before its
+		// first frame runs; FP32 regression/avm1_attach_timeline_frame_order:
+		// ap60.pt runs before ap60). A re-attach is a new instance too.
+		if (actionAQOrderMergedEnabled()) { extern size_t g_place_seq; dobj->place_seq = ++g_place_seq; }
 		display_list = dobj->sprite_display_list;
 		max_depth = dobj->sprite_max_depth;
 		display_list_capacity = dobj->sprite_dl_capacity;
@@ -627,8 +687,8 @@ MovieClip* ng_attachMovie(SWFAppContext* app_context, size_t char_id, const char
 		// The globals are still swapped to this clip's list and g_current_context is
 		// the attached MC, so advance_sprite_frames runs each child's just_allocated
 		// frame-0. Done before the content-bounds computation below so nested
-		// content is included in _width/_height. (Only builds unbuilt 1-frame-style
-		// holders; already-built/playing clips are advanced as usual.)
+		// content is included in _width/_height. Build-only: unbuilt holders are
+		// built, already-built clips are NOT advanced (see below).
 		{
 			extern void advance_sprite_frames(SWFAppContext*);
 			extern int g_advance_defer_nested;
@@ -645,9 +705,23 @@ MovieClip* ng_attachMovie(SWFAppContext* app_context, size_t char_id, const char
 			// = 0 → FRadioButton.setLabelPlacement puts the label on top of the
 			// circle). Clear the flag locally so the recursion fully builds the
 			// subtree, then restore.
+			//
+			// BUILD ONLY (s30 browser-attach-child-early): since s27 ported eager
+			// placement init to the browser, funcs[0] already built most timeline
+			// children (sprite_display_list != NULL), so a plain advance here
+			// STEPPED them on the attach tick — the child ran frame 2 on the tick
+			// it was created and stayed one frame ahead of Flash (fixture
+			// regression/avm1_attach_timeline_frame_order, `pt` under ap60).
+			// g_build_only (same as ng_gotoFrameByMC's replay build) builds only
+			// still-unbuilt holders and recurses through built ones without
+			// moving any playhead.
+			extern int g_build_only;
 			int _am_saved_defer = g_advance_defer_nested;
+			int _am_saved_bo = g_build_only;
 			g_advance_defer_nested = 0;
+			g_build_only = 1;
 			advance_sprite_frames(app_context);
+			g_build_only = _am_saved_bo;
 			g_advance_defer_nested = _am_saved_defer;
 		}
 #endif
@@ -680,6 +754,19 @@ MovieClip* ng_attachMovie(SWFAppContext* app_context, size_t char_id, const char
 		display_list = saved_dl;
 		max_depth = saved_max;
 		display_list_capacity = saved_cap;
+
+#if !defined(NO_GRAPHICS) && !defined(OFFSCREEN_RENDER)
+		// Browser-WASM: give the attached subtree's EditTexts their AVM1
+		// wrappers now (n-collector-uaf goal 2). The CI modes create them at
+		// placement (ng_on_place_object2 Phase B), which browser-WASM skips, so
+		// a field nobody named from AS — N's HUD timer (an unnamed field bound
+		// by variableName inside the timeIndicator symbol's "txtbox" sprite) —
+		// had no wrapper: actionIterateTextFieldGlyphs never drew it until
+		// some later lazy path minted one. Same resolver AS member access uses,
+		// run with the root display list restored, as it would be from AS.
+		ng_eager_attached_textfield_wrappers(app_context,
+			dobj->sprite_display_list, dobj->sprite_max_depth, new_mc, 0);
+#endif
 
 #if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
 		// Queue the frame function for deferred script execution
@@ -741,9 +828,9 @@ MovieClip* ng_attachMovie(SWFAppContext* app_context, size_t char_id, const char
 	// sprite_display_list to a ~16400-entry buffer and FREEs the old one — which
 	// a timeline-placed parent shares with its ROOT display_list registration
 	// entry (a distinct DisplayObject struct holding the same buffer pointer),
-	// leaving that entry dangling. finalize_pending_removes_recursive / the
-	// render recursion then walk the freed buffer → "memory access out of
-	// bounds". Surfaced once registered-class constructors began running in
+	// leaving that entry dangling. The render recursion (and, before s30, the
+	// browser pending_remove finalize walk) then walks the freed buffer →
+	// "memory access out of bounds". Surfaced once registered-class constructors began running in
 	// browser-WASM (Minesweeper FRadioButton init attaches frb_states_mc /
 	// fLabel_mc / frb_hitArea_mc onto each level_* radio). The CI modes
 	// (NO_GRAPHICS / OFFSCREEN_RENDER) keep the registration
@@ -802,36 +889,13 @@ MovieClip* ng_attachMovie(SWFAppContext* app_context, size_t char_id, const char
 		ng_record_attached_playable(new_mc);
 	}
 
-#if !defined(NO_GRAPHICS) && !defined(OFFSCREEN_RENDER)
-	// Browser-WASM one-shot particle auto-advance (Metanet "N"). N's
-	// ParticleManager attachMovie's every effect (dust, blood, laser spark/charge,
-	// ...) as "pfx"+depth into a cyclic ring buffer and relies on each clip's OWN
-	// timeline playing forward to a final-frame this.removeMovieClip() to clean
-	// itself up. (s24: every OTHER attached clip now plays its real timeline via
-	// the shared ng_advance_attached_clip_playheads pump; that pump SKIPS
-	// natural_oneshot clips for the morph-ratio reason in
-	// advance_attached_clip_natural.) Before this flag, browser-WASM had no
-	// auto-advance for attachMovie'd clips' own timelines, so a particle FROZE
-	// on frame 1 forever — leaving the "leftover
-	// laser/death lines" the user sees AND a permanent pile of full-opacity
-	// particle sprites whose overdraw is N's dominant GPU cost (user A/B-confirmed:
-	// skipping particle draws recovers fps far more than skipping the tile grid).
-	// Flag genuine auto-play particles (attached during normal play, not catch-up;
-	// multi-frame) so advance_attached_clip_natural plays them forward (placement
-	// tags) and removes them on wrap. NAME-gated to "pfx*" to stay surgical: it
-	// cannot touch GUI/HUD clips (the v1 broad auto-advance exploded timeIndicator
-	// `bar`), and it matches exactly the clips the user's SkipParticles A/B hid.
-	if (!catch_up_mode && new_mc->display_obj != NULL && new_name != NULL
-	    && strncmp(new_name, "pfx", 3) == 0
-	    && dictionary[char_id].sprite_frame_count > 1) {
-		extern size_t g_tick_count;
-		DisplayObject* pdo = (DisplayObject*)new_mc->display_obj;
-		pdo->natural_oneshot = 1;
-		pdo->sprite_is_playing = 1;
-		pdo->sprite_current_frame = 1;        // frame 0 shown at attach; frame 1 next
-		pdo->placed_at_tick = g_tick_count;   // show frame 1 this tick, advance next
-	}
-#endif
+	// (s26 n-browser-pfx: browser-WASM used to flag "pfx*" clips natural_oneshot
+	// here and count them down placement-free outside the shared pump, because
+	// attached morphs could not draw per-instance ratios. c948d0e61 fixed that,
+	// so N's particles now play their real timeline -- frame scripts included,
+	// so their own last-frame removeMovieClip() -- like every other attached clip
+	// and like native/Ruffle. The countdown ran 1 tick late and removed on wrap,
+	// 2 ticks late. Probe: wasm_probes/attach_from_stopped_root_enterframe.)
 
 	return new_mc;
 }
@@ -976,7 +1040,19 @@ void ng_on_place_object2(SWFAppContext* app_context, size_t depth, size_t char_i
 			extern MovieClip root_movieclip;
 			int is_path_var = (strchr(var_name, '.') != NULL);
 			MovieClip* tf_parent = g_current_context ? g_current_context : &root_movieclip;
-			if (is_path_var || tf_parent == &root_movieclip)
+			if (is_path_var && tf_parent->is_button_mc) {
+				// A path resolves from the field's first non-button ancestor
+				// (Ruffle try_bind_text_field_variable), not from the button
+				// clip whose state function is placing it (regression
+				// avm1_button_textfield_path_binding).
+				MovieClip* scope = tf_parent;
+				while (scope->is_button_mc && scope->parent != NULL)
+					scope = scope->parent;
+				MovieClip* saved_ctx = g_current_context;
+				actionSetCurrentContext(scope);
+				actionInitTextFieldVariable(app_context, var_name, init_text);
+				actionSetCurrentContext(saved_ctx);
+			} else if (is_path_var || tf_parent == &root_movieclip)
 				actionInitTextFieldVariable(app_context, var_name, init_text);
 		}
 	}
@@ -1141,6 +1217,25 @@ void ng_playCurrentSprite(void)
 		g_current_sprite_obj->sprite_is_playing = 1;
 }
 
+// The movie's app context, for the opcode-goto entry points below that the
+// action layer calls without one (ng_gotoFrameCurrentSprite). Set by swfStart.
+static SWFAppContext* g_ng_stub_app = NULL;
+void ng_setStubAppContext(SWFAppContext* app_context) { g_ng_stub_app = app_context; }
+
+// The MovieClip whose display_obj is this unnamed holder: an attachMovie'd
+// clip's root entry (ng_attachMovie never names the holder). NULL otherwise.
+static MovieClip* ng_mc_for_unnamed_holder(DisplayObject* obj)
+{
+	if (obj == NULL || obj->instance_name != NULL) return NULL;
+	extern MovieClip* child_mc_cache[];
+	extern int child_mc_count;
+	for (int i = 0; i < child_mc_count; i++) {
+		MovieClip* c = child_mc_cache[i];
+		if (c != NULL && c->display_obj == (void*)obj && c->depth != INT_MIN) return c;
+	}
+	return NULL;
+}
+
 void ng_gotoFrameCurrentSprite(u16 frame)
 {
 	DisplayObject* obj = g_current_sprite_obj;
@@ -1151,6 +1246,71 @@ void ng_gotoFrameCurrentSprite(u16 frame)
 	// Clamp to last frame
 	if (frame >= ch->sprite_frame_count)
 		frame = (u16)(ch->sprite_frame_count - 1);
+	// A goto to the frame the clip already shows -- or to the frame its pending
+	// self-goto already targets, whose script is the one running now -- is a
+	// no-op beyond stop (a trailing Play opcode resumes), in every build (Flash
+	// Player 32; Ruffle's AVM1 no_op_goto; ng_gotoFrameByMC's same-frame rule,
+	// s29 c91637b7a). The record + queue below re-queued this very frame's
+	// script into the running drain, so a 1-frame clip whose frame script is
+	// `gotoAndPlay(1)` looped forever (s29 browser-dj-freeze: Doodle Jump's
+	// `coin`/`Inverse` items hung the page through ng_gotoFrameByMC before
+	// c91637b7a; the timeline-placed form still hung here).
+	// sprite_current_frame is the NEXT frame ((shown+1)%fc), so un-wrap it.
+	// sprite_needs_init: only 1 means frame 0 never ran; 2/3 (eager init, the
+	// timeline-placed clip's state while its queued frame-0 script runs) already
+	// placed frame 0's tags.
+	// Fixture: regression/avm1_selfgoto_current_frame_opcode.
+	if (!catch_up_mode && obj->sprite_needs_init != 1)
+	{
+		size_t fc = ch->sprite_frame_count;
+		size_t shown = obj->sprite_manual_next_frame
+			? obj->sprite_next_frame
+			: (obj->sprite_current_frame + fc - 1) % fc;
+		if (shown == frame)
+		{
+			obj->sprite_is_playing = 0;
+			return;
+		}
+	}
+	// An attachMovie'd clip's OWN frame script navigating itself (GotoFrame /
+	// GoToLabel opcode): apply it NOW, through the same path as the method
+	// form (`this.gotoAndPlay(n)` -> ng_gotoFrameByMC). Flash moves the playhead
+	// inline: the rest of the script and every later script this tick read the
+	// target's _currentframe, and the target's DoAction runs after the calling
+	// script, once. Left to the post-drain apply pass, the root read the
+	// issuing frame and the target DoAction ran under it (both CI modes); the
+	// browser's deferred tagShowFrame pass also ran it a second time.
+	// gotoAndStop semantics (play=0): gotoAndPlay's trailing Play opcode resumes
+	// via ng_playCurrentSprite on g_current_sprite_obj, which is restored here.
+	// Fixture: regression/avm1_attached_clip_selfgoto_trace (Flash 32 golden).
+	// A TIMELINE sprite's own GotoFrame opcode takes the same inline path (s30
+	// browser-timeline-self-goto): its frame script runs with the clip bound as
+	// g_current_context. Before, it was left to the post-drain apply pass, so
+	// the root script of the same tick read the issuing frame and the target's
+	// new children did not exist yet (Flash 32: they do). Only when
+	// ng_gotoFrameByMC's by-name lookup cannot land on a DIFFERENT entry: it
+	// searches the global (root) list by name first, so a nested clip that
+	// shares a root clip's name keeps the deferred path.
+	// Fixture: regression/avm1_timeline_selfgoto_child_replace (Flash 32 golden).
+	if (!catch_up_mode && g_ng_stub_app != NULL)
+	{
+		MovieClip* att = ng_mc_for_unnamed_holder(obj);
+		if (att == NULL && g_current_context != NULL
+		    && g_current_context->display_obj == (void*)obj
+		    && g_current_context->name != NULL)
+		{
+			size_t by_name = ng_findDisplayEntryByName(g_current_context->name);
+			if (by_name == SIZE_MAX || &display_list[by_name] == obj)
+				att = g_current_context;
+		}
+		if (att != NULL)
+		{
+			DisplayObject* saved_sprite_obj = g_current_sprite_obj;
+			int ok = ng_gotoFrameByMC(g_ng_stub_app, att, frame, 0);
+			g_current_sprite_obj = saved_sprite_obj;
+			if (ok) return;
+		}
+	}
 	obj->sprite_manual_next_frame = 1;
 	obj->sprite_next_frame = frame;
 	obj->sprite_is_playing = 0;
@@ -1159,13 +1319,11 @@ void ng_gotoFrameCurrentSprite(u16 frame)
 	// scripts are queued and drained AFTER advance_sprite_frames, so the manual
 	// flag is set too late for that pass — left to the next tick it produces a
 	// one-tick-late goto + a stutter. See ng_apply_pending_sprite_self_gotos.
-	// Scoped to the two modes whose pump calls the apply pass (swf_core.c /
-	// swf.c-OFFSCREEN_RENDER); browser-WASM keeps the established deferred path so
-	// the recorder never accumulates stale entries no apply pass would clear.
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
+	// Every build: the browser's swf.c calls the apply pass too (s28
+	// browser-attached-goto for attachMovie'd roots, s30 browser-timeline-
+	// self-goto for timeline sprites).
 	extern void ng_record_sprite_self_goto(DisplayObject* obj);
 	ng_record_sprite_self_goto(obj);
-#endif
 
 	// Phase B (GOTO_FIFO_UNIFICATION_INCREMENTAL): record the resolved
 	// target-frame script onto the deferred sprite-script queue. Nothing
@@ -1392,12 +1550,9 @@ int ng_gotoFrameByMC(SWFAppContext* app_context, MovieClip* mc, u16 frame, int p
 			}
 			catch_up_mode = _gfbmc_saved_cm;
 		}
-		else
+		else if (obj->sprite_needs_init)
 		{
-			// Same frame: execute this frame's tags. Handles the case where
-			// sprite_current_frame was bumped after init but the target frame's
-			// tags were never actually executed (sprite was stopped before
-			// advance_sprite_frames could run them).
+			// Same frame on a clip whose frame 0 has not run yet: execute it.
 			// Increment place_gen so placement tags don't conflict with
 			// entries placed during the previous frame's execution.
 			extern size_t g_place_gen;
@@ -1405,36 +1560,13 @@ int ng_gotoFrameByMC(SWFAppContext* app_context, MovieClip* mc, u16 frame, int p
 			if (frame < fc && ch->sprite_frame_funcs[frame] != NULL)
 				exec_sprite_frame(app_context, obj, ch->sprite_frame_funcs[frame]);
 		}
-
-#if !defined(NO_GRAPHICS) && !defined(OFFSCREEN_RENDER)
-		// Finalize deferred removes from the synchronous replay. In browser-WASM,
-		// tagRemoveObject2 only marks pending_remove=1 (it does
-		// NOT clear char_id) and relies on tagShowFrame's later pending-remove walk
-		// to finalize. This replay has no such pass, so a frame's RemoveObject2 left
-		// the old entry live: e.g. the Tetris `block` sprite swaps its colour shape
-		// between depth 1 and depth 2 (frames 3/5/6/7 remove one depth and place the
-		// other), so without finalizing, a goto landed with BOTH colour depths
-		// occupied and the higher depth rendered on top — the wrong-colour squares
-		// (purple on the orange I-piece). A re-place at the same depth already
-		// consumed its own pending_remove (tagPlaceObject2's consume path), so only
-		// genuinely-removed depths remain flagged here. Clear them to reflect the
-		// target frame's true state. (NO_GRAPHICS/OFFSCREEN clear inline in
-		// tagRemoveObject2, so they never hit this.)
-		for (size_t j = 1; j <= max_depth; ++j)
-		{
-			if (display_list[j].pending_remove)
-			{
-				if (display_list[j].sprite_display_list != NULL)
-				{
-					ng_freeSpriteDL(app_context, display_list[j].sprite_display_list,
-				                display_list[j].sprite_dl_capacity);
-					display_list[j].sprite_display_list = NULL;
-				}
-				display_list[j].char_id = 0;
-				display_list[j].pending_remove = 0;
-			}
-		}
-#endif
+		// else: a goto to the frame the clip already shows is a no-op beyond the
+		// stop/play below, in every build (Flash Player 32; Ruffle's AVM1
+		// no_op_goto). Re-running the frame's tags re-placed timeline children
+		// over script edits (Doodle Jump's breakable piece snapped back to _y=0 on
+		// every block.gotoAndStop(4)), and re-running its DoAction re-hit the
+		// frame's stop() so gotoAndPlay(current) never played on.
+		// Fixture: regression/avm1_goto_current_frame_clip (s29).
 
 #if !defined(NO_GRAPHICS) && !defined(OFFSCREEN_RENDER)
 		// Build the nested sprites the replayed target frame just placed (run
@@ -2133,7 +2265,7 @@ int ng_hitTestShapeFromDL(DisplayObject* dl, size_t dl_max,
 // Depth manipulation (swapDepths, updateDepth)
 // ---------------------------------------------------------------------------
 
-void ng_updateDisplayDepth(const char* name, int new_as_depth)
+void ng_updateDisplayDepth(SWFAppContext* app_context, const char* name, int new_as_depth)
 {
 	size_t new_swf_depth = (size_t)(new_as_depth + 16384);
 
@@ -2155,16 +2287,30 @@ void ng_updateDisplayDepth(const char* name, int new_as_depth)
 	DisplayObject* udd_old_dl = display_list;
 	if (new_swf_depth >= display_list_capacity)
 	{
-		// Grow display_list using HCALLOC (copy + free old)
-		size_t new_cap = new_swf_depth + 64;
-		DisplayObject* new_dl = (DisplayObject*) calloc(new_cap, sizeof(DisplayObject));
-		if (new_dl == NULL) return;
-		memcpy(new_dl, display_list, (max_depth + 1) * sizeof(DisplayObject));
-		// Note: can't FREE the original HCALLOC'd list safely here,
-		// but we need to update the pointer. In practice swapDepths
-		// to very high depths is rare and the old memory will leak.
-		display_list = new_dl;
-		display_list_capacity = new_cap;
+		if (new_swf_depth < AVM_CLONE_SLOT_CAP)
+		{
+			// Grow with the aliased-pointer rebase (g_root_dl_backup, MC
+			// display_obj, queued payloads, ...; tag.c). The old raw calloc
+			// grow rebased nothing, so a swapDepths(>= 0) from a sprite script
+			// was undone at the end of the script (s27 browser-parked-frame).
+			extern void ng_displayListGrowKeepOld(SWFAppContext* app_context, size_t new_cap);
+			ng_displayListGrowKeepOld(app_context, new_swf_depth + 64);
+			if (new_swf_depth >= display_list_capacity) return;  // OOM
+		}
+		else
+		{
+			// Huge depths (AS depth >= 16384, up to 2130690044): the custom
+			// heap exits on a multi-GB request, so keep the pre-s27 raw calloc,
+			// which simply fails for those and leaves the entry where it is
+			// (avm1/movieclip_depth_methods: swapDepths(2130690044)).
+			size_t new_cap = new_swf_depth + 64;
+			DisplayObject* new_dl = (DisplayObject*) calloc(new_cap, sizeof(DisplayObject));
+			if (new_dl == NULL) return;
+			memcpy(new_dl, display_list, (max_depth + 1) * sizeof(DisplayObject));
+			// The old HCALLOC'd list leaks (cannot be FREEd safely here).
+			display_list = new_dl;
+			display_list_capacity = new_cap;
+		}
 	}
 
 	if (display_list[new_swf_depth].char_id != 0)
@@ -2225,10 +2371,33 @@ void ng_updateDisplayDepth(const char* name, int new_as_depth)
 		memset(&display_list[old_depth], 0, sizeof(DisplayObject));
 	}
 
+	// The entries moved, so every MovieClip.display_obj aimed at either slot
+	// follows its entry (s27 browser-parked-frame). Before the rebasing grow,
+	// a move past the capacity left these pointing into the leaked pre-grow
+	// buffer, which still held the entry at its old slot -- right by accident
+	// for the mover, and still wrong for in-capacity moves (negative depths).
+	{
+		extern int child_mc_count;
+		extern MovieClip* child_mc_cache[];
+		DisplayObject* udd_a = &display_list[old_depth];
+		DisplayObject* udd_b = &display_list[new_swf_depth];
+		for (int _ci = 0; _ci < child_mc_count; _ci++)
+		{
+			MovieClip* _m = child_mc_cache[_ci];
+			if (_m == NULL) continue;
+			if (_m->display_obj == (void*)udd_a) _m->display_obj = udd_b;
+			else if (_m->display_obj == (void*)udd_b) _m->display_obj = udd_a;
+		}
+	}
+
 	// Update max_depth
 	if (new_swf_depth > max_depth) max_depth = new_swf_depth;
 	// Shrink max_depth if we just cleared the last entry
 	while (max_depth > 0 && display_list[max_depth].char_id == 0) max_depth--;
+	{
+		extern void ng_rootDLBackupNoteMax(const DisplayObject* dl, size_t new_max);
+		ng_rootDLBackupNoteMax(display_list, max_depth);
+	}
 
 	// The grow above strands the root sentinel (root_movieclip.display_obj,
 	// ng_shared.c) on the OLD buffer, which is leaked, not freed, and still
@@ -2242,9 +2411,154 @@ void ng_updateDisplayDepth(const char* name, int new_as_depth)
 		extern void* ng_get_root_display_obj(void);
 		extern void ng_sync_root_display_obj(void);
 		DisplayObject* udd_root = (DisplayObject*)ng_get_root_display_obj();
-		if (udd_root != NULL && udd_root->sprite_display_list == udd_old_dl)
+		// The rebasing grow (s27 browser-parked-frame) already repointed the
+		// sentinel's base at the new buffer, but not its sprite_max_depth:
+		// re-sync either way, or name lookups through the sentinel stop at
+		// the pre-move max depth and the moved clip resolves to undefined.
+		if (udd_root != NULL && (udd_root->sprite_display_list == udd_old_dl
+		                         || udd_root->sprite_display_list == display_list))
 			ng_sync_root_display_obj();
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Non-root clips: depth moves / removal inside the PARENT sprite's list
+// ---------------------------------------------------------------------------
+// ng_updateDisplayDepth / ng_swapDisplayDepths / removeMovieClip's slot clear
+// all work on the GLOBAL display_list by instance name, i.e. on the root list
+// (or on the sprite list swapped in while that sprite's own frame script
+// runs). A sprite's timeline child moved or removed from any OTHER script --
+// `_root.h.d.swapDepths(100); _root.h.d.removeMovieClip()` from a root frame --
+// never touched the entry in h's sprite_display_list, so `h.d` re-resolved to
+// that entry and conjured a fresh clip (s30 browser-nested-swapdepths-remove,
+// regression/avm1_nested_child_swapdepths_remove, Flash FP32 golden). Worse,
+// the by-name root lookup could move/clear an unrelated ROOT clip of the same
+// name.
+//
+// ng_nestedDLSlotOf: returns the DisplayObject that OWNS mc's entry (the
+// parent's display_obj, holder of sprite_display_list) and its index, or NULL
+// when mc is a root child, its parent has no list of its own, the entry cannot
+// be located, or the parent's list is the one currently swapped into the global
+// display_list (the by-name global paths already handle that case).
+DisplayObject* ng_nestedDLSlotOf(MovieClip* mc, size_t* out_idx)
+{
+	if (mc == NULL || mc->parent == NULL || mc->parent == &root_movieclip) return NULL;
+	DisplayObject* holder = (DisplayObject*)mc->parent->display_obj;
+	if (holder == NULL || holder->sprite_display_list == NULL) return NULL;
+	DisplayObject* base = holder->sprite_display_list;
+	if (base == display_list) return NULL;
+	size_t cap = holder->sprite_dl_capacity;
+	size_t idx = SIZE_MAX;
+	DisplayObject* own = (DisplayObject*)mc->display_obj;
+	if (own != NULL && own >= base && own < base + cap)
+		idx = (size_t)(own - base);
+	else if (mc->name[0] && mc->depth != INT_MIN)
+	{
+		long long d = (long long)mc->depth + 16384;
+		if (d >= 0 && (size_t)d < cap && (size_t)d <= holder->sprite_max_depth &&
+		    base[d].char_id != 0 && base[d].instance_name != NULL &&
+		    swf_name_match(base[d].instance_name, mc->name))
+			idx = (size_t)d;
+	}
+	if (idx == SIZE_MAX || base[idx].char_id == 0) return NULL;
+	*out_idx = idx;
+	return holder;
+}
+
+// Re-aim every cached clip's display_obj that pointed at slot a/b of `base`.
+static void nested_dl_retarget(DisplayObject* a, DisplayObject* b)
+{
+	extern int child_mc_count;
+	extern MovieClip* child_mc_cache[];
+	for (int _ci = 0; _ci < child_mc_count; _ci++)
+	{
+		MovieClip* _m = child_mc_cache[_ci];
+		if (_m == NULL) continue;
+		if (_m->display_obj == (void*)a) _m->display_obj = b;
+		else if (_m->display_obj == (void*)b) _m->display_obj = a;
+	}
+}
+
+// swapDepths(number) for a non-root clip. Returns 1 when handled (the caller
+// must NOT also run the global by-name ng_updateDisplayDepth), 0 to fall back.
+// Same slot semantics as ng_updateDisplayDepth: placed_at_frame / place_gen
+// stay with the depth, both slots become depth_swapped.
+int ng_nestedUpdateDisplayDepth(SWFAppContext* app_context, MovieClip* mc, int new_as_depth)
+{
+	size_t old_idx;
+	DisplayObject* holder = ng_nestedDLSlotOf(mc, &old_idx);
+	if (holder == NULL) return 0;
+	size_t new_idx = (size_t)((long long)new_as_depth + 16384);
+	if (new_idx == old_idx) return 1;
+	if (new_idx >= holder->sprite_dl_capacity)
+	{
+		if (new_idx >= AVM_CLONE_SLOT_CAP) return 1;  // as the root path: leave it
+		ng_spriteDLRealloc(app_context, &holder->sprite_display_list,
+		                   &holder->sprite_dl_capacity, new_idx + 64);
+		if (new_idx >= holder->sprite_dl_capacity) return 1;  // OOM
+	}
+	DisplayObject* dl = holder->sprite_display_list;
+	extern size_t current_frame;
+	extern size_t g_place_gen;
+	if (new_idx <= holder->sprite_max_depth && dl[new_idx].char_id != 0)
+	{
+		size_t paf_old = dl[old_idx].placed_at_frame, paf_new = dl[new_idx].placed_at_frame;
+		size_t pg_old = dl[old_idx].place_gen, pg_new = dl[new_idx].place_gen;
+		DisplayObject tmp = dl[old_idx];
+		dl[old_idx] = dl[new_idx];
+		dl[new_idx] = tmp;
+		dl[old_idx].placed_at_frame = paf_old;
+		dl[new_idx].placed_at_frame = paf_new;
+		dl[old_idx].place_gen = pg_old;
+		dl[new_idx].place_gen = pg_new;
+		dl[old_idx].depth_swapped = 1;
+		dl[new_idx].depth_swapped = 1;
+		// The displaced clip (same parent) takes mc's old depth.
+		extern int child_mc_count;
+		extern MovieClip* child_mc_cache[];
+		for (int _ci = 0; _ci < child_mc_count; _ci++)
+		{
+			MovieClip* _m = child_mc_cache[_ci];
+			if (_m != NULL && _m != mc && _m->parent == mc->parent &&
+			    _m->display_obj == (void*)&dl[new_idx])
+			{
+				_m->depth = (int)old_idx - 16384;
+				break;
+			}
+		}
+	}
+	else
+	{
+		dl[new_idx] = dl[old_idx];
+		dl[new_idx].placed_at_frame = current_frame;
+		dl[new_idx].place_gen = g_place_gen;
+		dl[new_idx].depth_swapped = 1;
+		memset(&dl[old_idx], 0, sizeof(DisplayObject));
+	}
+	nested_dl_retarget(&dl[old_idx], &dl[new_idx]);
+	if (new_idx > holder->sprite_max_depth) holder->sprite_max_depth = new_idx;
+	while (holder->sprite_max_depth > 0 && dl[holder->sprite_max_depth].char_id == 0)
+		holder->sprite_max_depth--;
+	return 1;
+}
+
+// removeMovieClip for a non-root clip: clear its entry in the parent's list.
+// Returns 1 when handled (the caller must skip the global by-name slot clear).
+// The entry's own child list is left unreferenced, exactly as the root path's
+// memset does (freeing it would need ng_freeSpriteDL's alias scrub, and the
+// removed clip's display_obj still names it until the caller NULLs it).
+int ng_nestedRemoveDisplayEntry(MovieClip* mc)
+{
+	size_t idx;
+	DisplayObject* holder = ng_nestedDLSlotOf(mc, &idx);
+	if (holder == NULL) return 0;
+	DisplayObject* dl = holder->sprite_display_list;
+	if (dl[idx].instance_name_owned && dl[idx].instance_name != NULL)
+		free(dl[idx].instance_name);
+	memset(&dl[idx], 0, sizeof(DisplayObject));
+	while (holder->sprite_max_depth > 0 && dl[holder->sprite_max_depth].char_id == 0)
+		holder->sprite_max_depth--;
+	return 1;
 }
 
 void ng_swapDisplayDepths(const char* name1, const char* name2)

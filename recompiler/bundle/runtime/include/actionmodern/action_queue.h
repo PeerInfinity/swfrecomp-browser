@@ -3,7 +3,7 @@
 #include <libswf/swf.h>
 #include <actionmodern/action.h>
 
-// Action queue priorities (match Ruffle's ActionQueue / context.rs).
+// Action queue priorities (match Ruffle's ActionQueue / ActionPriority, core/src/context.rs).
 // Higher number = higher priority. Drain scans highest-first, FIFO within.
 typedef enum {
 	AQ_PRIORITY_NORMAL     = 0,
@@ -101,6 +101,18 @@ void actionDrainOnloadAndScriptOne(SWFAppContext* app_context);
 // Returns the current number of entries in the action queue. Used as a
 // snapshot value for actionDrainOnloadScriptAbove.
 size_t actionAQCount(void);
+
+// s29 browser-attach-order: natural-advance exec-list order (see action_queue.c).
+typedef struct { size_t count; size_t pops; size_t key; } ActionQueueOrderMark;
+size_t actionAQSetOrderKey(size_t key);   // returns the previous key
+size_t actionAQGetOrderKey(void);
+int actionAQOrderMergedEnabled(void);   // SWF_EXEC_ORDER_MERGED (default 1)
+void actionAQOrderMark(ActionQueueOrderMark* m);
+void actionAQOrderSortSince(const ActionQueueOrderMark* m);
+// s30 w1-exec-order: per-clip enterFrame before its own queued script.
+int actionAQExecEFEnabled(void);        // SWF_EXEC_ORDER_EF (default 1; needs MERGED)
+int actionAQExecHasPending(void);
+void actionAQRunExecNewer(SWFAppContext* app_context, size_t bound);
 
 // Drain ONLOAD + SCRIPT entries whose queue index is >= `floor`. Used by
 // actionCall to isolate a called frame's drain from the outer drain's

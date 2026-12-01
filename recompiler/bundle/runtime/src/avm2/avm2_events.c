@@ -5,11 +5,11 @@
 // semantics (per-type priority buckets, capture split, dedup by
 // (listener, useCapture)) and the 3-phase DOM dispatch algorithm
 // (events.rs dispatch_event), plus the FP broadcast-event registry
-// (avm2.rs BROADCAST_WHITELIST / broadcast_event) that the frame
+// (core/src/avm2.rs BROADCAST_WHITELIST / broadcast_event) that the frame
 // lifecycle (tranche 3) drives.
 //
 // Sources of truth: Ruffle core/src/avm2/events.rs,
-// globals/flash/events/{Event,EventDispatcher}.as + event*.rs.
+// core/src/avm2/globals/flash/events/{Event,EventDispatcher}.as + event*.rs.
 
 #include <math.h>
 #include <stdio.h>
@@ -362,7 +362,7 @@ static int ed_list_has_type(EDListener* head, const Avm2String* type)
 }
 
 // ---------------------------------------------------------------------------
-// Broadcast registry (Ruffle avm2.rs BROADCAST_WHITELIST / broadcast_list)
+// Broadcast registry (Ruffle core/src/avm2.rs BROADCAST_WHITELIST / broadcast_list)
 // ---------------------------------------------------------------------------
 
 static const char* const k_broadcast_whitelist[4] = {
@@ -1618,6 +1618,7 @@ static Avm2Value nfe_to_string(Avm2Activation* act)
 // avm2_io_error_event_new), which the Loader pipeline dispatches from.
 static Avm2Class* g_progress_event_class;
 static Avm2Class* g_io_error_event_class;
+static Avm2Class* g_security_error_event_class;
 static Avm2Class* g_status_event_class;
 static Avm2Class* g_async_error_event_class;
 static Avm2Class* g_http_status_event_class;
@@ -1663,6 +1664,7 @@ static void register_net_events(Avm2Context* ctx)
 
 	Avm2Class* sec = avm2_builtin_class(ctx, "flash.events",
 	                                    "SecurityErrorEvent", er);
+	g_security_error_event_class = sec;
 	sec->instance_init.fn = error_event_init;
 	sec->instance_init.debug_name = "SecurityErrorEvent";
 	event_override_method(ctx, sec, "toString", sece_to_string);
@@ -1794,6 +1796,29 @@ Avm2Object* avm2_async_error_event_new(Avm2Context* ctx, const Avm2String* text,
 	args[4] = (error_obj != NULL) ? avm2_object_value(error_obj) : avm2_null();
 	Avm2Value v = avm2_class_construct(ctx, g_async_error_event_class, args, 5);
 	return v.kind == AVM2_VALUE_OBJECT ? v.u.obj : NULL;
+}
+
+// flash.events.SecurityErrorEvent, same shape as IOErrorEvent (s29).
+Avm2Object* avm2_security_error_event_new(Avm2Context* ctx, const Avm2String* type,
+                                          const Avm2String* text, int32_t error_id)
+{
+	if (g_security_error_event_class == NULL) return NULL;
+	Avm2Value args[5];
+	args[0] = avm2_string(type);
+	args[1] = avm2_bool(0);
+	args[2] = avm2_bool(0);
+	args[3] = avm2_string(text);
+	args[4] = avm2_integer(error_id);
+	Avm2Value v = avm2_class_construct(ctx, g_security_error_event_class, args, 5);
+	return v.kind == AVM2_VALUE_OBJECT ? v.u.obj : NULL;
+}
+
+// Does `obj` itself carry a listener for `type` (hasEventListener)?
+int avm2_dispatcher_has_listener(Avm2Context* ctx, Avm2Object* obj,
+                                 const Avm2String* type)
+{
+	Avm2EventDispatcherExt* ext = avm2_dispatcher_ext_of(ctx, obj);
+	return ext != NULL && ed_list_has_type(ext->head, type) != 0;
 }
 
 Avm2Object* avm2_io_error_event_new(Avm2Context* ctx, const Avm2String* type,
@@ -2317,7 +2342,7 @@ void avm2_register_events(Avm2Context* ctx)
 	avm2_builtin_add_method(ctx, event, "stopPropagation", event_stop_propagation);
 	avm2_builtin_add_method(ctx, event, "stopImmediatePropagation",
 	                        event_stop_immediate_propagation);
-	// Static const inventory from Ruffle Event.as.
+	// Static const inventory from Ruffle core/src/avm2/globals/flash/events/Event.as.
 	static const struct { const char* name; const char* v; } consts[] = {
 		{ "ACTIVATE", "activate" }, { "ADDED", "added" },
 		{ "ADDED_TO_STAGE", "addedToStage" },

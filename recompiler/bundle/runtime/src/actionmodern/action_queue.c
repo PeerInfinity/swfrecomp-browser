@@ -9,7 +9,7 @@
 // Single dynamic-growth array. Drain scans for highest-priority non-empty
 // bucket. For tens-of-entries scale (typical frame queue is <20 entries)
 // this beats three separate ring buffers on simplicity with negligible cost.
-// See ACTION_QUEUE_PLAN.md §"Data structure" for the rationale.
+// See SWFRecomp-CC-history:ruffle-tests/tests/swfs/from_shumway/_investigation/complete/ACTION_QUEUE_PLAN.md §"Data structure" for the rationale.
 
 typedef struct {
 	ActionQueueFn fn;
@@ -19,6 +19,8 @@ typedef struct {
 	int is_unload;
 	int queued_in_catchup;  // captured catch_up_mode at queue time
 	ActionQueueKind kind;
+	size_t order_key;       // s29 browser-attach-order: advancing clip's place_seq (0 = none)
+	size_t exec_key;        // s30 w1-exec-order: order_key kept after the block sort (0 = none)
 } ActionQueueEntry;
 
 // Read from libswf — global goto-catchup flag set during ng_executeGotoCatchUp.
@@ -27,11 +29,28 @@ extern int catch_up_mode;
 static ActionQueueEntry* g_aq = NULL;
 static size_t g_aq_count = 0;
 static size_t g_aq_cap = 0;
+// s29 browser-attach-order: pops since start (a mark is valid only while no
+// entry was removed) and the order key stamped on every new entry.
+static size_t g_aq_pops = 0;
+static size_t g_aq_order_key = 0;
 
 // Drain-suppress depth (Path A foundation for GOTO_FIFO_UNIFICATION).
 // Counter, not flag — see action_queue.h's docstring on
 // actionDrainSuppressEnter for rationale.
 static int g_drain_suppress_depth = 0;
+
+// s26 n-exec-order: fire _root's deferred onEnterFrame (action.c
+// g_defer_root_enterframe) right before the first root DoAction of the tick
+// pops, so every child frame script queued ahead of it has already run —
+// Ruffle's exec-list order (clips newest-first, _root last; per clip
+// enterFrame THEN frame script).
+static void aq_dispatch_script(SWFAppContext* app_context, void* user);
+extern void actionFireDeferredRootEnterFrame(SWFAppContext* app_context);
+static inline void aq_pre_dispatch(SWFAppContext* app_context, const ActionQueueEntry* e)
+{
+	if (e->fn == aq_dispatch_script && !e->is_unload)
+		actionFireDeferredRootEnterFrame(app_context);
+}
 
 void actionDrainSuppressEnter(void) { g_drain_suppress_depth++; }
 void actionDrainSuppressLeave(void) { g_drain_suppress_depth--; }
@@ -92,6 +111,8 @@ void actionQueueCallbackEx(SWFAppContext* app_context,
 	e->is_unload = is_unload ? 1 : 0;
 	e->queued_in_catchup = catch_up_mode ? 1 : 0;
 	e->kind = kind;
+	e->order_key = g_aq_order_key;
+	e->exec_key = 0;
 }
 
 void actionQueueCallback(SWFAppContext* app_context,
@@ -153,7 +174,7 @@ static void aq_drain(SWFAppContext* app_context, const DrainFilter* f)
 			memmove(&g_aq[idx], &g_aq[idx + 1],
 			        (g_aq_count - (size_t)idx - 1) * sizeof(*g_aq));
 		}
-		g_aq_count--;
+		g_aq_count--; g_aq_pops++;
 
 		// is_unload gating: skip if clip was removed before this entry ran,
 		// unless this entry is itself an unload event.
@@ -179,6 +200,7 @@ static void aq_drain(SWFAppContext* app_context, const DrainFilter* f)
 				continue;
 			}
 		}
+		aq_pre_dispatch(app_context, &entry);
 		entry.fn(app_context, entry.user);
 	}
 }
@@ -298,6 +320,9 @@ void actionDrainAllInPriorityOrder(SWFAppContext* app_context)
 		}
 		aq_drain_one_onload_or_script(app_context);
 	}
+	// No root DoAction this tick (or it already ran): fire any still-deferred
+	// root onEnterFrame now, after the drained child scripts.
+	actionFireDeferredRootEnterFrame(app_context);
 }
 
 // Pop and dispatch a single ONLOAD/SCRIPT entry (highest priority, FIFO).
@@ -323,12 +348,13 @@ static int aq_drain_one_onload_or_script(SWFAppContext* app_context)
 		memmove(&g_aq[best], &g_aq[best + 1],
 		        (g_aq_count - (size_t)best - 1) * sizeof(*g_aq));
 	}
-	g_aq_count--;
+	g_aq_count--; g_aq_pops++;
 	if (!entry.is_unload && entry.clip) {
 		if (entry.clip->avm1_removed || entry.clip->pending_removal) {
 			return 1;
 		}
 	}
+	aq_pre_dispatch(app_context, &entry);
 	entry.fn(app_context, entry.user);
 	if (entry.is_unload) {
 		int has_more_unload = 0;
@@ -356,6 +382,152 @@ void actionDrainOnloadAndScriptOne(SWFAppContext* app_context)
 size_t actionAQCount(void)
 {
 	return g_aq_count;
+}
+
+// ---------------------------------------------------------------------------
+// s29 browser-attach-order: one AVM1 exec list for the natural advance.
+// Flash (FP32 fixture regression/avm1_attach_timeline_frame_order) and Ruffle
+// (avm1/runtime.rs run_frame: clip_exec_list, newest-instantiated first, _root
+// last) run every child clip's natural-advance frame script in ONE order:
+// newest instantiation (place_seq) first, whether the clip is timeline-placed,
+// nested or attachMovie'd. Our per-tick advance runs three passes (nested
+// early, timeline sprites, the attached pump), each sorted by place_seq on its
+// own, so their scripts landed as three blocks (timeline before attached).
+// The advance loops stamp every entry they queue with the advancing clip's
+// place_seq (actionAQSetOrderKey); the frame loop marks the queue before the
+// pre-frame-func advance block and stable-sorts the block's entries by that key
+// (desc) after it. Entries queued while a clip advances (its own frame script,
+// a newly placed child's init script) keep that clip's slot, as in Ruffle,
+// where run_frame_avm1 queues them at the clip's position in the walk.
+// Kill switch SWF_EXEC_ORDER_MERGED=0 (A/B only).
+// ---------------------------------------------------------------------------
+size_t actionAQSetOrderKey(size_t key)
+{
+	size_t prev = g_aq_order_key;
+	g_aq_order_key = key;
+	return prev;
+}
+
+size_t actionAQGetOrderKey(void) { return g_aq_order_key; }
+
+int actionAQOrderMergedEnabled(void)
+{
+	static int s = -1;
+#ifdef SWF_EXEC_ORDER_MERGED_OFF
+	s = 0;  // browser A/B build (no env there): EMCC_CFLAGS=-DSWF_EXEC_ORDER_MERGED_OFF
+#endif
+	if (s < 0) { const char* e = getenv("SWF_EXEC_ORDER_MERGED"); s = !(e && e[0] == '0'); }
+	return s;
+}
+
+void actionAQOrderMark(ActionQueueOrderMark* m)
+{
+	m->count = g_aq_count;
+	m->pops = g_aq_pops;
+	m->key = actionAQSetOrderKey(0);
+}
+
+void actionAQOrderSortSince(const ActionQueueOrderMark* m)
+{
+	g_aq_order_key = m->key;
+	if (!actionAQOrderMergedEnabled()) return;
+	// Something drained (or reset) the queue inside the block: the mark's
+	// index no longer names the block's first entry. Leave the order alone.
+	if (g_aq_pops != m->pops || g_aq_count < m->count) return;
+	size_t n = g_aq_count - m->count;
+	if (n == 0) return;
+	ActionQueueEntry* b = &g_aq[m->count];
+	// An entry queued with no advancing clip (key 0) rides with the entry before it.
+	for (size_t i = 1; i < n; i++)
+		if (b[i].order_key == 0) b[i].order_key = b[i - 1].order_key;
+	// Stable insertion sort, key DESC (blocks are tens of entries).
+	for (size_t i = 1; i < n; i++) {
+		ActionQueueEntry t = b[i];
+		size_t j = i;
+		while (j > 0 && b[j - 1].order_key < t.order_key) { b[j] = b[j - 1]; j--; }
+		b[j] = t;
+	}
+	for (size_t i = 0; i < n; i++) { b[i].exec_key = b[i].order_key; b[i].order_key = 0; }
+}
+
+// ---------------------------------------------------------------------------
+// s30 w1-exec-order: per-clip enterFrame immediately before that clip's own
+// queued frame script (SWFRecomp-CC-history:SWFRecompDocs/plans/n-exec-order-report.md section 2b, reqs 1 and 3).
+// Flash (gnash misc-ming action_order/action_execution_order_test11, Flash-
+// verified) and Ruffle (avm1/runtime.rs run_frame -> movie_clip.rs
+// run_frame_avm1) walk ONE exec list, newest instantiation first: each clip's
+// enterFrame (clip event + onEnterFrame), THEN what its advance queued (its
+// frame script, a newly placed child's onClipEvent(load)). Ours advances every
+// clip first (the s29-sorted exec block, entries tagged exec_key = advancing
+// clip's place_seq) and fires every enterFrame later, at the pre-DoAction
+// flush. The enterFrame dispatchers call actionAQRunExecNewer(bound) right
+// before each enterFrame with place_seq p, bound = max(p, every enterFrame
+// still pending this pass): it runs the queue-front ONLOAD/SCRIPT entries the
+// drain would pop next anyway, while their exec_key > bound. The queue order
+// itself never changes; only the enterFrames move later, between the block
+// entries. Kill switch SWF_EXEC_ORDER_EF=0 (browser -DSWF_EXEC_ORDER_EF_OFF);
+// also off with SWF_EXEC_ORDER_MERGED=0 (no exec block).
+// ---------------------------------------------------------------------------
+int actionAQExecEFEnabled(void)
+{
+	static int s = -1;
+#ifdef SWF_EXEC_ORDER_EF_OFF
+	s = 0;
+#endif
+	if (s < 0) {
+		const char* e = getenv("SWF_EXEC_ORDER_EF");
+		s = !(e && e[0] == '0') && actionAQOrderMergedEnabled();
+	}
+	return s;
+}
+
+int actionAQExecHasPending(void)
+{
+	if (!actionAQExecEFEnabled()) return 0;
+	for (size_t i = 0; i < g_aq_count; i++)
+		if (g_aq[i].exec_key != 0
+		    && (g_aq[i].kind == AQ_KIND_ONLOAD || g_aq[i].kind == AQ_KIND_SCRIPT)) return 1;
+	return 0;
+}
+
+void actionAQRunExecNewer(SWFAppContext* app_context, size_t bound)
+{
+	static int s_active = 0;
+	if (s_active || g_drain_suppress_depth > 0 || !actionAQExecEFEnabled()) return;
+	s_active = 1;
+	// Queued actions run outside the enterFrame dispatch window (the goto
+	// deferral rules key on it), as they do in the drain.
+	extern int g_inside_enterframe_dispatch;
+	int saved_inside = g_inside_enterframe_dispatch;
+	g_inside_enterframe_dispatch = 0;
+	for (;;) {
+		// Mirror actionDrainAllInPriorityOrder: construction kinds first.
+		int ctor = 0;
+		for (size_t i = 0; i < g_aq_count; i++) {
+			ActionQueueKind k = g_aq[i].kind;
+			if (k == AQ_KIND_CLIP_INIT || k == AQ_KIND_CLIP_CONSTRUCT
+			    || k == AQ_KIND_REGISTER_CTOR) { ctor = 1; break; }
+		}
+		if (g_unify_sprite_drain_flag)
+			actionFlushPendingSpriteScriptsToScriptQueue(app_context);
+		// The entry the drain pops next (aq_drain_one_onload_or_script).
+		int best = -1, best_pri = -1;
+		for (size_t i = 0; i < g_aq_count; i++) {
+			const ActionQueueEntry* e = &g_aq[i];
+			if (e->kind != AQ_KIND_ONLOAD && e->kind != AQ_KIND_SCRIPT) continue;
+			if ((int)e->priority > best_pri) { best_pri = (int)e->priority; best = (int)i; }
+		}
+		if (best < 0 || g_aq[best].exec_key <= bound) break;
+		if (ctor) {
+			actionDrainActionQueueByKind(app_context, AQ_KIND_CLIP_INIT);
+			actionDrainActionQueueByKind(app_context, AQ_KIND_CLIP_CONSTRUCT);
+			actionDrainActionQueueByKind(app_context, AQ_KIND_REGISTER_CTOR);
+			continue;
+		}
+		aq_drain_one_onload_or_script(app_context);
+	}
+	g_inside_enterframe_dispatch = saved_inside;
+	s_active = 0;
 }
 
 // Drain ONLOAD + SCRIPT entries whose queue index is >= `floor`. Used by
@@ -390,12 +562,13 @@ void actionDrainOnloadScriptAbove(SWFAppContext* app_context, size_t floor)
 			memmove(&g_aq[best], &g_aq[best + 1],
 			        (g_aq_count - (size_t)best - 1) * sizeof(*g_aq));
 		}
-		g_aq_count--;
+		g_aq_count--; g_aq_pops++;
 		if (!entry.is_unload && entry.clip) {
 			if (entry.clip->avm1_removed || entry.clip->pending_removal) {
 				continue;
 			}
 		}
+		aq_pre_dispatch(app_context, &entry);
 		entry.fn(app_context, entry.user);
 		if (entry.is_unload) {
 			int has_more_unload = 0;
@@ -463,12 +636,13 @@ void actionDrainOnloadAndScript(SWFAppContext* app_context)
 			memmove(&g_aq[best], &g_aq[best + 1],
 			        (g_aq_count - (size_t)best - 1) * sizeof(*g_aq));
 		}
-		g_aq_count--;
+		g_aq_count--; g_aq_pops++;
 		if (!entry.is_unload && entry.clip) {
 			if (entry.clip->avm1_removed || entry.clip->pending_removal) {
 				continue;
 			}
 		}
+		aq_pre_dispatch(app_context, &entry);
 		entry.fn(app_context, entry.user);
 		// After dispatching an UNLOAD, if no more unload entries remain in the
 		// queue, fire pending Mark/Invalidate so the next SCRIPT sees the
@@ -494,6 +668,8 @@ void actionDrainActionQueueByKind(SWFAppContext* app_context,
 		.is_unload_filter = -1,
 	};
 	aq_drain(app_context, &f);
+	if (kind_filter == AQ_KIND_SCRIPT)
+		actionFireDeferredRootEnterFrame(app_context);
 }
 
 void* actionQueuePopMatching(ActionQueueKind kind_filter,
@@ -522,14 +698,14 @@ void* actionQueuePopMatching(ActionQueueKind kind_filter,
 		memmove(&g_aq[best], &g_aq[best + 1],
 		        (g_aq_count - (size_t)best - 1) * sizeof(*g_aq));
 	}
-	g_aq_count--;
+	g_aq_count--; g_aq_pops++;
 	return user;
 }
 
 void actionResetActionQueue(SWFAppContext* app_context)
 {
 	(void)app_context;
-	g_aq_count = 0;
+	g_aq_count = 0; g_aq_pops++;
 }
 
 size_t actionActionQueuePending(void)

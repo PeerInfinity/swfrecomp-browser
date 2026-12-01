@@ -4,7 +4,7 @@
 // (setInterval / setTimeout / clearInterval / clearTimeout).
 //
 // Carved out of action.c per
-// SWFRecompDocs/plans/split-action-c-math-first.md (fourth subsystem,
+// SWFRecomp-CC-history:SWFRecompDocs/plans/split-action-c-math-first.md (fourth subsystem,
 // after Math / Date / registerClass).
 //
 // Note: the frame-loop integration hooks `processTimers` and

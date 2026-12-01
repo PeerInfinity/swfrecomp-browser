@@ -11,6 +11,7 @@
 
 #include <common.h>
 #include <render_webgpu.h>
+#include <stroke_snap.h>
 #include <swf.h>
 #include <heap.h>
 
@@ -102,6 +103,132 @@ EM_JS(void, swf_render_stats, (double wb_calls, double wb_bytes, double draws, d
 // Embedded WGSL shader sources
 // ---------------------------------------------------------------------------
 
+// s28 w2-lowq-sample-point: Flash Player's quality=LOW vector rasteriser
+// (Flash 32 captures: SWFRecomp-CC-history:SWFRecompDocs/plans/session28-fanout-reports/w1-local-oracles/
+// w1-avm2-vector-flash/lowq_sample_point.low.png and
+// SWFRecomp-CC-history:SWFRecompDocs/plans/n-stroke-snap-captures/fill_edges/flash_low.png; regression fixtures
+// lowq_sample_point_probe and lowq_fill_edges).
+// - Slanted edges cross a scanline at its TOP (sample (x + 0.5, y)), while
+//   the rows a horizontal edge covers follow the pixel-centre rule, an exact
+//   .5 included (y = 5.25 / 5.5 cover row 5, y = 5.55 starts at row 6).
+//   GPU equivalent (1 sample): move each vector vertex to
+//   y' = min(y, ceil(y - 0.5)) + 0.5 in device px. Integer vertices get the
+//   plain +0.5 shift (the top sample); a vertex in the upper half of a pixel
+//   is pulled onto the pixel line first, so its horizontal edge keeps the
+//   centre-rule row. x keeps the GPU centre rule (ties included).
+// - Only solid / gradient fills (strokes are solid fills) move. Bitmap fills
+//   and Bitmap quads keep the GPU rule (probe row 3: a Bitmap at x.5 / y.5
+//   starts on the floor pixel), and so do draws flagged in the transform's
+//   z column (transform[2].w != 0: a scrollRect crop or an unfiltered
+//   cacheAsBitmap subtree, tag.c; the column multiplies z = 0, so the flag
+//   moves nothing).
+// - Gradient paint is fixed in screen space and evaluated at the pixel's
+//   top-left corner with the object's translation snapped (lq_paint below;
+//   s28 lowq-corner-rule).
+// The target size W x H rides in the stage matrix's unused z column
+// (m[8], m[9], lowq_put_target; m[11] = the paint snap flag); vs_main resets
+// the column to (0, 0, 1, 0)
+// before using the matrix, so the projection itself is unchanged.
+// Everything here is preprocessor-dead at MSAA_SAMPLES != 1.
+#if MSAA_SAMPLES == 1
+#ifndef LOWQ_VS_COND
+#define LOWQ_VS_COND "(out.v_style_type & 0xF0u) != 0x40u && (in.style.x & 0x1000u) == 0u && transform[2].w == 0.0"
+#endif
+// s30 w2-lowq-land (w1-lowq-residues prototype C + the x half): Flash LOW
+// resolves an exact pixel-centre tie of a VERTEX (geometry, not translation)
+// as exclusive at the top / left edge and inclusive at the bottom / right
+// edge (regression/lowq_tsnap_tie_probe row 5 c6 / c7: rect 5.5..25.5 covers
+// rows 6..25 in Flash, 6..24 under the GPU rule; from_gnash morph_test1's
+// 1-twip outline). = vertex biased by +eps (1/256 px, the lavapipe subpixel
+// step) before the LOW snap. eps rides the stage matrix's free m[10]
+// (lowq_put_target; a negative m[10] also biases x). Kill switches
+// SWF_LOWQ_TIE_EPS=0 (off), SWF_LOWQ_TIE_EPS_X=0 (y only). Glyph / text soups
+// (render_webgpu_draw_text_tris, style bit 16) are exempt: text rows moved
+// away from their FP32 goldens under the bias (visual/edittext/edittext_underline).
+// So is a bitmap-cached subtree whose blit snap moved it (transform m[10] = 2,
+// tag.c cab_tie_exempt): that snap shifts Flash's cache-space geometry onto
+// manufactured ties (visual/cache_as_bitmap/scroll_rect).
+#ifndef LOWQ_SNAP_X
+#define LOWQ_SNAP_X "d.x + lq_ex"
+#endif
+#ifndef LOWQ_SNAP_Y
+#define LOWQ_SNAP_Y "min(d.y + lq_ey, ceil(d.y + lq_ey - 0.5)) + 0.5"
+#endif
+#define LOWQ_POS_DECL "var"
+// s28 lowq-corner-rule: gradient paint (lowq_gradient_orient_probe, Flash 32
+// LOW captures; lowq-corner-rule-report.md). The paint is fixed in screen
+// space (vertex snapping moves no paint) and Flash evaluates it
+//   - at the pixel's TOP-LEFT corner (every linear orientation, mirror, skew
+//     and placement; radials too),
+//   - with the object's device-px translation T rounded half-down,
+//     ceil(T - 0.5) (a placement at x.5 paints as if at x, x.75 as x + 1;
+//     lowq-corner-rule/sweep_placement). Main pass only (stage m[11] = 1,
+//     lowq_put_target): inside a blend / filter layer the snap moved
+//     visual/blend_modes/* and filters/bevel_* AWAY from Flash (add 3978 ->
+//     5347, bevel_full 87305 -> 92572 channels), so layers paint unsnapped,
+// so lq_paint is the local position of (centre - 0.5 - snap) for this
+// vertex's screen position. Reflect / repeat spreads add a further term in
+// the gradient branch (LOWQ_SPREAD_FIX).
+// Style bit 0x8000 (opaqueBackground rect, render_webgpu_draw_rect_ex with
+// RECT_LOWQ_OUTWARD): Flash LOW fills device pixels floor(min) .. ceil(max)
+// INCLUSIVE (visual/opaque_background: bounds 272.5..487.5 x 59.5..329.45
+// cover 272..488 x 59..330); bits 0x2000 / 0x4000 mark the vertex as the
+// rect's max x / max y. Axis-aligned, unflipped transforms only.
+#define LOWQ_VS_POSITION \
+"  var lq_stage = stage_transform.matrix;\n" \
+"  let lq_wh = lq_stage[2].xy;\n" \
+"  let lq_snap_t = lq_stage[2].w;\n" \
+"  let lq_eps = lq_stage[2].z;\n" \
+"  let lq_ey = select(abs(lq_eps), 0.0, (in.style.x & 0x10000u) != 0u || transform[2].z > 1.5);\n" \
+"  let lq_ex = select(0.0, lq_ey, lq_eps < 0.0 && (in.style.x & 0x20000u) == 0u);\n" \
+"  lq_stage[2] = vec4f(0.0, 0.0, 1.0, 0.0);\n" \
+"  out.position = lq_stage * transform * pos;\n" \
+"  var lq_paint = pos;\n" \
+"  if (lq_wh.x > 0.0) {\n" \
+"    let p = out.position;\n" \
+"    let d = vec2f((p.x / p.w * 0.5 + 0.5) * lq_wh.x, (0.5 - p.y / p.w * 0.5) * lq_wh.y);\n" \
+"    var q = d;\n" \
+"    if (" LOWQ_VS_COND ") {\n" \
+"      q = vec2f(" LOWQ_SNAP_X ", " LOWQ_SNAP_Y ");\n" \
+"      out.position = vec4f((q.x / lq_wh.x * 2.0 - 1.0) * p.w, (1.0 - q.y / lq_wh.y * 2.0) * p.w, p.z, p.w);\n" \
+"    }\n" \
+"    let lq_m = lq_stage * transform;\n" \
+"    let a00 = lq_m[0].x * 0.5 * lq_wh.x; let a10 = -lq_m[0].y * 0.5 * lq_wh.y;\n" \
+"    let a01 = lq_m[1].x * 0.5 * lq_wh.x; let a11 = -lq_m[1].y * 0.5 * lq_wh.y;\n" \
+"    let det = a00 * a11 - a01 * a10;\n" \
+"    if ((in.style.x & 0x8000u) != 0u && a10 == 0.0 && a01 == 0.0 && a00 > 0.0 && a11 > 0.0) {\n" \
+"      q = vec2f(select(floor(d.x + 0.001), ceil(d.x - 0.001) + 1.0, (in.style.x & 0x2000u) != 0u),\n" \
+"                select(floor(d.y + 0.001), ceil(d.y - 0.001) + 1.0, (in.style.x & 0x4000u) != 0u));\n" \
+"      out.position = vec4f((q.x / lq_wh.x * 2.0 - 1.0) * p.w, (1.0 - q.y / lq_wh.y * 2.0) * p.w, p.z, p.w);\n" \
+"    }\n" \
+"    if (abs(det) > 1e-12) {\n" \
+"      let lq_o4 = lq_m * vec4f(0.0, 0.0, 0.0, 1.0);\n" \
+"      let lq_o = vec2f((lq_o4.x / lq_o4.w * 0.5 + 0.5) * lq_wh.x, (0.5 - lq_o4.y / lq_o4.w * 0.5) * lq_wh.y);\n" \
+"      let pp = q - d - 0.5 - lq_snap_t * (ceil(lq_o - 0.5) - lq_o);\n" \
+"      let dp = (q - d) * p.w;\n" \
+"      let dq = pp * p.w;\n" \
+"      lq_paint = vec4f(pos.x + (a11 * dq.x - a01 * dq.y) / det, pos.y + (a00 * dq.y - a10 * dq.x) / det, 0.0, 1.0);\n" \
+"      pos = vec4f(pos.x + (a11 * dp.x - a01 * dp.y) / det, pos.y + (a00 * dp.y - a10 * dp.x) / det, 0.0, 1.0);\n" \
+"    }\n" \
+"  }\n"
+// Reflect / repeat gradients: Flash uses the gradient matrix's translation
+// scaled by 255/256 (shape-local; the law fits every spread cell of the probe
+// pixel-exact, from 0.03 to 40 ramp entries, and gradients/gradients' reflect
+// field: +1.52 entries). inv_mats maps local -> [0,1]^2 with the gradient
+// origin at 0.5, so the shift is (0.5 - M * 0) / 256. Pad fills: no term.
+#define LOWQ_PAINT_POS "lq_paint"
+#define LOWQ_SPREAD_FIX \
+"    if (spread_mode != 0u) {\n" \
+"      let lq_c = inv_mats[out.v_style_id][3].xy;\n" \
+"      inv_pos = vec4f(inv_pos.xy + (vec2f(0.5) - lq_c) / 256.0, inv_pos.zw);\n" \
+"    }\n"
+#else
+#define LOWQ_POS_DECL "let"
+#define LOWQ_VS_POSITION "  out.position = stage_transform.matrix * transform * pos;\n"
+#define LOWQ_PAINT_POS "pos"
+#define LOWQ_SPREAD_FIX ""
+#endif
+
 static const char* vertex_wgsl =
 "@group(0) @binding(0) var<storage, read> transforms: array<mat4x4f>;\n"
 "@group(0) @binding(1) var<storage, read> colors: array<vec4f>;\n"
@@ -138,20 +265,21 @@ static const char* vertex_wgsl =
 "  let transform_id = instance_id & 0xFFFFu;\n"
 "  let cxform_id = instance_id >> 16u;\n"
 "  let transform = transforms[transform_id];\n"
-"  let pos = vec4f(in.position, 0.0, 1.0);\n"
+"  " LOWQ_POS_DECL " pos = vec4f(in.position, 0.0, 1.0);\n"
 "  let spread_mode = (in.style.x >> 8u) & 0x3u;\n"
 "  let is_linear_rgb = (in.style.x >> 10u) & 0x1u;\n"
 "  out.v_style_type = in.style.x & 0xFFu;\n"
 "  out.v_style_id = in.style.y & 0xFFFFu;\n"
 "  let style_upper = (in.style.y >> 16u) & 0xFFFFu;\n"
-"  out.position = stage_transform.matrix * transform * pos;\n"
+LOWQ_VS_POSITION
 "  if (out.v_style_type == 0x00u) {\n"
 "    out.v_args = colors[out.v_style_id];\n"
 "  } else if ((out.v_style_type & 0xF0u) == 0x10u) {\n"
-"    let inv_pos = inv_mats[out.v_style_id] * pos;\n"
+"    " LOWQ_POS_DECL " inv_pos = inv_mats[out.v_style_id] * " LOWQ_PAINT_POS ";\n"
+LOWQ_SPREAD_FIX
 "    var focal_z = 0.0;\n"
 "    if (out.v_style_type == 0x13u) {\n"
-"      focal_z = (f32(style_upper) - 32768.0) / 16384.0;\n"
+"      focal_z = clamp((f32(style_upper) - 32768.0) / 16384.0, -0.98, 0.98);\n"
 "    }\n"
 "    out.v_args = vec4f(inv_pos.xy, focal_z, f32(spread_mode) + f32(is_linear_rgb) * 4.0);\n"
 "  } else if ((out.v_style_type & 0xF0u) == 0x40u) {\n"
@@ -187,6 +315,30 @@ static const char* vertex_wgsl =
 "  out.v_cxform_id = cxform_id;\n"
 "  return out;\n"
 "}\n";
+
+// s28 lowq-corner-rule: radial / focal ramps are read at round(256 t),
+// linear ones at floor(256 t) (probe lowq_gradient_orient_probe: rad_c /
+// rad_frac / refl_rad fit round; every linear and step cell fits floor, an
+// exact integer tie reading the upper entry on axis-aligned ramps; rotated
+// ramps' ties go down from Flash's fixed-point error, not modelled). The
+// corner evaluation point moved to the vertex stage (LOWQ_VS_POSITION).
+#if MSAA_SAMPLES == 1
+#define LOWQ_RAD_BIAS " + 0.001953125"
+#else
+#define LOWQ_RAD_BIAS ""
+#endif
+
+// s28 w2-lowq-sample-point: Flash quality=low reads the 256-entry ramp at
+// the NEAREST-BELOW entry, floor(t * 256) (probe row 2: pixel k of a 32-px
+// black->white ramp is exactly 8k), not the hardware-linear lerp.
+#if MSAA_SAMPLES == 1
+#define LOWQ_GRADIENT_LOOKUP \
+"  if (row >= 0) {\n" \
+"    return textureLoad(gradient_tex, vec2i(i32(clamp(floor(clamp(t, 0.0, 1.0) * 256.0 + 0.001), 0.0, 255.0)), row), 0);\n" \
+"  }\n"
+#else
+#define LOWQ_GRADIENT_LOOKUP ""
+#endif
 
 static const char* fragment_wgsl =
 "@group(0) @binding(4) var<storage, read> cxforms: array<vec4f>;\n"
@@ -243,9 +395,9 @@ static const char* fragment_wgsl =
 "\n"
 "// UVs are now in [0,1] range (normalization baked into inverse matrix)\n"
 "fn linear_t(v_args: vec4f) -> f32 { return apply_spread(v_args.x, v_args.w); }\n"
-"fn radial_t(v_args: vec4f) -> f32 { return apply_spread(length(v_args.xy * 2.0 - 1.0), v_args.w); }\n"
+"fn radial_t(v_args: vec4f) -> f32 { return apply_spread(length(v_args.xy * 2.0 - 1.0)" LOWQ_RAD_BIAS ", v_args.w); }\n"
 "fn focal_radial_t(v_args: vec4f) -> f32 {\n"
-"  // Match Ruffle's focal gradient formula exactly (gradient.wgsl)\n"
+"  // Match Ruffle's focal gradient formula exactly (render/wgpu/shaders/gradient.wgsl)\n"
 "  let f = v_args.z;\n"
 "  let uv = v_args.xy * 2.0 - 1.0;\n"
 "  var d = vec2f(f, 0.0) - uv;\n"
@@ -254,7 +406,7 @@ static const char* fragment_wgsl =
 "  d = d / l;\n"
 "  let denom = sqrt(max(1.0 - f * f * d.y * d.y, 0.0)) + f * d.x;\n"
 "  if (abs(denom) < 0.00001) { return 0.0; }\n"
-"  return apply_spread(l / denom, v_args.w);\n"
+"  return apply_spread(l / denom" LOWQ_RAD_BIAS ", v_args.w);\n"
 "}\n"
 "\n"
 "fn linear_to_srgb_ch(c: f32) -> f32 {\n"
@@ -282,6 +434,7 @@ static const char* fragment_wgsl =
 "// and we lerp along U by hand to keep the smooth ramp. `t` is already in [0,1]\n"
 "// (spread/clamp applied by the *_t helpers).\n"
 "fn sample_gradient(t: f32, row: i32) -> vec4f {\n"
+LOWQ_GRADIENT_LOOKUP
 "  // Replicate Ruffle's HARDWARE linear sampler on a 256-texel ramp with\n"
 "  // clamp-to-edge addressing: texcoord t maps to texel-space coord t*256, with\n"
 "  // texel centers at i+0.5, so the effective fractional index is t*256-0.5\n"
@@ -303,6 +456,108 @@ static const char* fragment_wgsl =
 // Sample one bitmap pool at (uv, layer). WGSL cannot index a binding by a
 // runtime value, so this is a switch; textureSampleLevel with an explicit LOD
 // has no uniformity requirement, so being inside a non-uniform branch is fine.
+// s27 w1-render-bitmap-leads PROTOTYPE (premultiplied sampling, static pools):
+// static bitmaps are stored STRAIGHT alpha, so the hardware LINEAR filter
+// blends colour unweighted by alpha (dark/transparent texels bleed into the
+// edge). Flash and Ruffle filter PREMULTIPLIED texels. Where the hardware
+// sample is translucent, redo the 2x2 bilinear by hand with alpha weights.
+"fn static_texel(pool: u32, ij: vec2i, layer: i32) -> vec4f {\n"
+"  switch (pool) {\n"
+"    case 0u: { return textureLoad(bitmap_pool0, ij, layer, 0); }\n"
+"    case 1u: { return textureLoad(bitmap_pool1, ij, layer, 0); }\n"
+"    case 2u: { return textureLoad(bitmap_pool2, ij, layer, 0); }\n"
+"    case 3u: { return textureLoad(bitmap_pool3, ij, layer, 0); }\n"
+"    case 4u: { return textureLoad(bitmap_pool4, ij, layer, 0); }\n"
+"    case 5u: { return textureLoad(bitmap_pool5, ij, layer, 0); }\n"
+"    case 6u: { return textureLoad(bitmap_pool6, ij, layer, 0); }\n"
+"    case 7u: { return textureLoad(bitmap_pool7, ij, layer, 0); }\n"
+"    default: { return vec4f(0.0); }\n"
+"  }\n"
+"}\n"
+"fn static_dims(pool: u32) -> vec2i {\n"
+"  switch (pool) {\n"
+"    case 0u: { return vec2i(textureDimensions(bitmap_pool0)); }\n"
+"    case 1u: { return vec2i(textureDimensions(bitmap_pool1)); }\n"
+"    case 2u: { return vec2i(textureDimensions(bitmap_pool2)); }\n"
+"    case 3u: { return vec2i(textureDimensions(bitmap_pool3)); }\n"
+"    case 4u: { return vec2i(textureDimensions(bitmap_pool4)); }\n"
+"    case 5u: { return vec2i(textureDimensions(bitmap_pool5)); }\n"
+"    case 6u: { return vec2i(textureDimensions(bitmap_pool6)); }\n"
+"    case 7u: { return vec2i(textureDimensions(bitmap_pool7)); }\n"
+"    default: { return vec2i(1, 1); }\n"
+"  }\n"
+"}\n"
+"fn static_premul_bilinear(pool: u32, uv: vec2f, layer: i32) -> vec4f {\n"
+"  let dim = static_dims(pool);\n"
+"  let p = uv * vec2f(dim) - vec2f(0.5);\n"
+"  let i0 = vec2i(floor(p));\n"
+"  let f = p - floor(p);\n"
+"  let mx = dim - vec2i(1);\n"
+"  let a = static_texel(pool, clamp(i0, vec2i(0), mx), layer);\n"
+"  let b = static_texel(pool, clamp(i0 + vec2i(1, 0), vec2i(0), mx), layer);\n"
+"  let c = static_texel(pool, clamp(i0 + vec2i(0, 1), vec2i(0), mx), layer);\n"
+"  let d = static_texel(pool, clamp(i0 + vec2i(1, 1), vec2i(0), mx), layer);\n"
+"  let pa = vec4f(a.rgb * a.a, a.a); let pb = vec4f(b.rgb * b.a, b.a);\n"
+"  let pc = vec4f(c.rgb * c.a, c.a); let pd = vec4f(d.rgb * d.a, d.a);\n"
+"  let r = mix(mix(pa, pb, f.x), mix(pc, pd, f.x), f.y);\n"
+"  if (r.a <= 0.0) { return vec4f(0.0); }\n"
+"  return vec4f(r.rgb / r.a, r.a);\n"
+"}\n"
+// s27 w2b-jpeg-refine: NON-smoothed bitmap fills (0x42 / 0x43) take the
+// texel floor(coord + TIE) by textureLoad instead of the hardware Nearest
+// sampler. A pixel centre that falls exactly on a texel boundary (scale 1.5,
+// 3, ...) is a tie; the hardware resolves it from the interpolated UV, which
+// lands a hair on either side of the boundary (lavapipe: neither rule). Flash
+// takes the UPPER texel: its draw() capture of the s27 fixture
+// regression/avm1_bitmap_nearest_tie_stage (scale exactly 1.5, 80 tie pixels)
+// equals the ties-up prediction at 0 px, and the CPU nearest sampler
+// (avm2_cpu_raster.c bmp_sample) already uses ties-up against the Flash golden
+// of avm2/pixelbender_dithering. NEAREST_TIE is in texels and deliberately
+// tiny: bias 0 reproduces the hardware sampler bit-for-bit; 1e-4 already
+// settles the fixture; 1e-3 also moves from_shumway/acid/acid-blend's
+// periodic NEAR-tie columns (4 -> 275 outliers vs its Ruffle golden), where
+// Flash's behaviour is unmeasured. The moved set is monotone in the bias.
+"fn pool_texel(pool: u32, ij: vec2i, layer: i32) -> vec4f {\n"
+"  switch (pool) {\n"
+"    case 0u: { return textureLoad(bitmap_pool0, ij, layer, 0); }\n"
+"    case 1u: { return textureLoad(bitmap_pool1, ij, layer, 0); }\n"
+"    case 2u: { return textureLoad(bitmap_pool2, ij, layer, 0); }\n"
+"    case 3u: { return textureLoad(bitmap_pool3, ij, layer, 0); }\n"
+"    case 4u: { return textureLoad(bitmap_pool4, ij, layer, 0); }\n"
+"    case 5u: { return textureLoad(bitmap_pool5, ij, layer, 0); }\n"
+"    case 6u: { return textureLoad(bitmap_pool6, ij, layer, 0); }\n"
+"    case 7u: { return textureLoad(bitmap_pool7, ij, layer, 0); }\n"
+"    case 8u: { return textureLoad(bitmap_pool8, ij, layer, 0); }\n"
+"    case 9u: { return textureLoad(bitmap_pool9, ij, layer, 0); }\n"
+"    case 10u: { return textureLoad(bitmap_pool10, ij, layer, 0); }\n"
+"    case 11u: { return textureLoad(bitmap_pool11, ij, layer, 0); }\n"
+"    default: { return vec4f(0.0); }\n"
+"  }\n"
+"}\n"
+"fn pool_dims(pool: u32) -> vec2i {\n"
+"  switch (pool) {\n"
+"    case 8u: { return vec2i(textureDimensions(bitmap_pool8)); }\n"
+"    case 9u: { return vec2i(textureDimensions(bitmap_pool9)); }\n"
+"    case 10u: { return vec2i(textureDimensions(bitmap_pool10)); }\n"
+"    case 11u: { return vec2i(textureDimensions(bitmap_pool11)); }\n"
+"    default: { return static_dims(pool); }\n"
+"  }\n"
+"}\n"
+"const NEAREST_TIE: f32 = 1e-5;\n"
+// 0x42: xy counts bitmap repeats; ratio = bitmap / layer size.
+"fn bitmap_nearest_repeat(pool: u32, xy: vec2f, ratio: vec2f, layer: i32) -> vec4f {\n"
+"  let dim = vec2f(pool_dims(pool));\n"
+"  let bd = max(round(ratio * dim), vec2f(1.0));\n"
+"  let t = floor(xy * bd + vec2f(NEAREST_TIE));\n"
+"  let w = t - floor(t / bd) * bd;\n"
+"  return pool_texel(pool, clamp(vec2i(w), vec2i(0), vec2i(dim) - vec2i(1)), layer);\n"
+"}\n"
+// 0x43: uv is layer-normalised; clamp-to-edge like the Nearest sampler.
+"fn bitmap_nearest_clamp(pool: u32, uv: vec2f, layer: i32) -> vec4f {\n"
+"  let dim = pool_dims(pool);\n"
+"  let t = floor(uv * vec2f(dim) + vec2f(NEAREST_TIE));\n"
+"  return pool_texel(pool, clamp(vec2i(t), vec2i(0), dim - vec2i(1)), layer);\n"
+"}\n"
 "fn sample_bitmap(pool: u32, uv: vec2f, layer: i32, smoothed: bool) -> vec4f {\n"
 "  var c = vec4f(0.0);\n"
 "  if (smoothed) {\n"
@@ -338,11 +593,11 @@ static const char* fragment_wgsl =
 "      default: {}\n"
 "    }\n"
 "  }\n"
+"  if (smoothed && pool < 8u && c.a < 0.999) { c = static_premul_bilinear(pool, uv, layer); }\n"
 "  return c;\n"
 "}\n"
 "\n"
-"@fragment\n"
-"fn fs_main(in: FragmentInput) -> @location(0) vec4f {\n"
+"fn shade_main(in: FragmentInput) -> vec4f {\n"
 "  // Compute ONLY the texture sample the fill type actually needs, so a solid-colour\n"
 "  // fragment does zero texture ops (the common case for fill-heavy/high-overdraw\n"
 "  // content). Two WGSL facts make this legal inside non-uniform branches:\n"
@@ -370,12 +625,20 @@ static const char* fragment_wgsl =
 "    color = sample_gradient(focal_radial_t(in.v_args), i32(in.v_style_id));\n"
 "  } else if (ftype == 0x40u || ftype == 0x42u) {\n"
 "    let bm_ratio = max(in.v_args.zw, vec2f(0.001));\n"
-"    let uv = fract(in.v_args.xy) * bm_ratio;\n"
-"    color = sample_bitmap(in.v_style_id >> 16u, uv, i32(in.v_style_id & 0xFFFFu), ftype == 0x40u);\n"
+"    if (ftype == 0x42u) {\n"
+"      color = bitmap_nearest_repeat(in.v_style_id >> 16u, in.v_args.xy, bm_ratio, i32(in.v_style_id & 0xFFFFu));\n"
+"    } else {\n"
+"      let uv = fract(in.v_args.xy) * bm_ratio;\n"
+"      color = sample_bitmap(in.v_style_id >> 16u, uv, i32(in.v_style_id & 0xFFFFu), true);\n"
+"    }\n"
 "  } else if (ftype == 0x41u || ftype == 0x43u) {\n"
 "    var uv = in.v_args.xy;\n"
 "    if ((in.v_style_type & 0x100u) != 0u) { uv = clamp(uv, vec2f(0.0), in.v_args.zw); }\n"
-"    color = sample_bitmap(in.v_style_id >> 16u, uv, i32(in.v_style_id & 0xFFFFu), ftype == 0x41u);\n"
+"    if (ftype == 0x43u) {\n"
+"      color = bitmap_nearest_clamp(in.v_style_id >> 16u, uv, i32(in.v_style_id & 0xFFFFu));\n"
+"    } else {\n"
+"      color = sample_bitmap(in.v_style_id >> 16u, uv, i32(in.v_style_id & 0xFFFFu), true);\n"
+"    }\n"
 "  } else {\n"
 "    color = vec4f(0.0);\n"
 "  }\n"
@@ -392,6 +655,18 @@ static const char* fragment_wgsl =
 "  // without the guard that column masked at 25 percent instead of 0.\n"
 "  if ((in.v_style_type & 0xF0u) == 0x40u && color.a <= 0.0) { return color; }\n"
 "  return apply_cxform(color, in.v_cxform_id);\n"
+"}\n"
+"\n"
+"@fragment\n"
+"fn fs_main(in: FragmentInput) -> @location(0) vec4f { return shade_main(in); }\n"
+"\n"
+// s25 layer groups: ruffle's alpha/erase blend shaders (render/wgpu/shaders/blend/{alpha,erase}.wgsl) `discard` where the
+// child's (8-bit) layer alpha is 0, leaving the group untouched there.
+"@fragment\n"
+"fn fs_alpha_layer(in: FragmentInput) -> @location(0) vec4f {\n"
+"  let c = shade_main(in);\n"
+"  if (c.a * 255.0 < 0.5) { discard; }\n"
+"  return c;\n"
 "}\n";
 
 static const char* compute_wgsl =
@@ -587,7 +862,7 @@ static void on_device_ready(WGPURequestDeviceStatus status,
 // The browser can take the device away at any time. Headless Chromium on
 // SwiftShader does it at the FIRST canvas present of every page (the GPU
 // process finds no shared-image backing for the WebGPU swapchain when the
-// compositor runs on ANGLE-SwiftShader GL; SWFRecompDocs/status/
+// compositor runs on ANGLE-SwiftShader GL; SWFRecomp-CC-history:SWFRecompDocs/status/
 // browser-webgpu-device-lost.md). A lost device is not an error state for the
 // API: every call on it stays valid and does nothing, so the render walk keeps
 // running and keeps its side effects. What breaks is anything that WAITS on the
@@ -1802,27 +2077,317 @@ static void build_static_bitmap_pools(WebGPURenderContext* ctx)
 extern u32 __attribute__((weak)) stroke_run_count;
 extern u32 __attribute__((weak)) stroke_run_data[][5];
 extern u32 __attribute__((weak)) stroke_centre_data[][2];
+// s28 n-stroke-snap: per run LINESTYLE2 flags (bit 0 pixelHinting, bit 1
+// noHScale, bit 2 noVScale); per centre vertex axis flags (bit 0 = ends a
+// vertical segment, bit 1 = a horizontal one). Older generated code lacks
+// them: no snapping, the historical min-1px pass only.
+extern u32 __attribute__((weak)) stroke_run_flags[];
+extern unsigned char __attribute__((weak)) stroke_snap_data[];
 #endif
 
 static u32 hairline_run_n = 0;
 static const u32 (*hairline_runs)[5] = NULL;
 static const u32 (*hairline_centres)[2] = NULL;
+static const u32* hairline_run_flags = NULL;
+static const unsigned char* hairline_snap = NULL;
+// s28 w2b-stroke-width-merge: Flash's device-space width model on top of the
+// snap pass (single noH/noV flags, device round joins/caps on non-similar
+// matrices). Kill switch SWF_STROKE_FLASH_WIDTH=0 (restores the n-stroke-snap
+// pass bit for bit); SWF_STROKE_SNAP=0 turns off both.
+static int hairline_flash_width = 1;
 // CPU copy of every xform_buffer slot and of the current stage_to_ndc uniform,
 // i.e. the matrices the vertex shader composes for a draw.
 static float* hairline_xform = NULL;
 static u32 hairline_xform_slots = 0;
 static float hairline_stage[16];
+// Drawing-API stroke snap on/off (SWF_STROKE_SNAP=0 turns both passes off,
+// SWF_STROKE_SNAP_DRAWAPI=0 only this one).
+static int stroke_snap_dyn_on = 1;
+// s28 n-join-disc corner/cap rule (stroke_snap_place); SWF_STROKE_JOIN_RULE=0 off.
+static int stroke_join_rule = 1;
+// s29 n-seam-caps: place a closed seam's two caps as caps (stroke_seam_flags);
+// SWF_STROKE_SEAM_CAPS=0 places them as the old snapped corner; =N caps only
+// W <= N. Default 2: W = 3 seam caps are Flash's geometry but our 4-sample
+// MSAA renders them farther from Flash's 16-sample raster than the corner
+// (n-seam-caps report §4, avm1_stroke_seam_caps 1824 -> 1836 at N = 3).
+static int stroke_seam_caps = 2;
+// s29 n-seam-caps: a pixelHinting END snaps along its axis too (Flash:
+// identical output for every sub-pixel offset within a half pixel,
+// regression/avm1_stroke_hinting_caps). SWF_STROKE_HINT_ENDS=0 off.
+static int stroke_hint_ends = 1;
+// s29 n-seam-caps: W = 3 snapped caps as Flash's octagon (stroke_snap_place);
+// SWF_STROKE_CAP_OCTAGON=0 keeps the disc.
+static int stroke_cap_octagon = 1;
+#if MSAA_SAMPLES == 1
+// s29 w2b-lowq-stroke: quality LOW strokes a 1-px noScale hairline with the
+// UNSNAPPED translation: the TSNAP shift tag.c (lowq_tsnap_slot_xform) left
+// in the slot's z-column x / y is taken back off its device centres in
+// hairline_restage (from_shumway/acid/acid-stroke-0). SWF_LOWQ_HAIR_UNSNAP=0 off.
+static int lowq_hair_unsnap = 1;
+// s29 w2b-lowq-stroke: Flash Player 32's quality-LOW stroke raster
+// (regression/lowq_stroke_probe, FP32 LNX == WIN == --screen; report §2):
+//  - the device width is quantised to W = round(w) (w = 4 / 4.5 / 5 / 5.25
+//    render identically, so do 5.5 / 5.75 / 6);
+//  - W <= 5 is the THIN regime: a pen of n = min(W, 4) px along the
+//    segment's minor device axis, butt ends (W = 5 draws as 4: 0-degree band
+//    4 px, 45-degree run 4 px);
+//  - W >= 6 is the polygon of width W (round caps / joins, as at HIGH);
+//  - an axis-aligned band covers [lo, lo + n), lo = p - floor(n / 2) with
+//    p = ceil(c - 1/2) (c = device centreline), EXCEPT n = 3, whose extra
+//    pixel sits RIGHT of travel (y down): travel up / right lo = p - 1,
+//    down / left lo = p - 2 (48 band cells, W = 1..6, c + 0 / .25 / .5 / .75,
+//    cw and ccw; drawing_order's 12 band edges);
+//  - a thin diagonal is the same pen along the minor axis (n = 3: 30 / 45 /
+//    60 degrees, 3 px per column / row, its centre 1/2 px right of travel).
+// lowq_stroke_place applies it per vertex. SWF_LOWQ_STROKE=0 restores the
+// HIGH-calibrated rule at LOW (byte-identical to the s29 baseline).
+static int lowq_stroke_rule = 1;
+static double lowq_n4_poly = 4.5;   // SWF_LOWQ_N4=<width> (A/B only)
+// Thin pen n (0 = polygon regime); *W = snapped band width (0 = AA),
+// *target = the device width to re-expand the stroke to.
+static inline int lowq_stroke_width(double w_px, int* W, double* target)
+{
+	// Round half up on the quarter-pixel grid (u = round(4 w)): 5.5 -> 6.
+	int Wq = ((int) floor(4.0 * w_px + 0.5) + 2) / 4;
+	if (Wq < 1) Wq = 1;
+	if (Wq <= 5)
+	{
+		const int n = (Wq > 4) ? 4 : Wq;
+		*W = n;
+		*target = (double) n;
+		return n;
+	}
+	*W = (Wq % 2 == 0) ? Wq : 0;
+	*target = (double) Wq;
+	return 0;
+}
+// Band centre of an axis-aligned LOW band of width W around device c; r = +1
+// when right-of-travel is the +axis direction (y down), -1 otherwise.
+// A run thinner than one device pixel (a hairline under a down-scaling stage,
+// from_shumway/gradientTransform at w = 0.993: FP32 LOW keeps the band at
+// col 0 for c = 0.75) keeps the HIGH placement L = floor(E / 4); the probe's
+// exactly-1-px bands round half down (c = 8.75 -> 9). Set per run.
+static int lowq_subpx_hair = 0;
+static inline double stroke_snap_centre(double e, int W);
+static inline double lowq_band_centre(double c, int W, int r)
+{
+	if (W == 1 && lowq_subpx_hair) return stroke_snap_centre(c, 1);
+	const double p = ceil(c - 0.5);
+	if (W % 2 == 0) return p;
+	if (W == 3 && r < 0) return p - 0.5;
+	return p + 0.5;
+}
+// Per-run direction scratch (lowq_run_dirs).
+typedef struct { u32 kx, ky; float dx, dy; signed char rh, rv; } LowqDirSlot;
+static LowqDirSlot* lowq_dir_tab = NULL;
+static size_t lowq_dir_cap = 0;
+static float* lowq_vdir = NULL;
+static size_t lowq_vdir_cap = 0;
+static LowqDirSlot* lowq_dir_find(u32 kx, u32 ky, size_t mask, int insert)
+{
+	size_t h = ((size_t) kx * 2654435761u ^ (size_t) ky * 40503u) & mask;
+	for (;;)
+	{
+		LowqDirSlot* e = &lowq_dir_tab[h];
+		if (e->kx == kx && e->ky == ky && (e->rh != 2)) return e;
+		if (e->rh == 2) { if (!insert) return NULL; e->kx = kx; e->ky = ky; e->rh = 0; e->rv = 0; e->dx = 0; e->dy = 0; return e; }
+		h = (h + 1) & mask;
+	}
+}
+// Centre i of a run: the recompiler's table (u32 float bits) or a drawing-API
+// soup (floats).
+typedef struct { size_t ci0; const float* fcen; } LowqCen;
+static inline void lowq_cen_get(const LowqCen* c, size_t i, u32 out[2])
+{
+	if (c->fcen != NULL) memcpy(out, &c->fcen[2 * i], 2 * sizeof(u32));
+	else { out[0] = hairline_centres[c->ci0 + i][0]; out[1] = hairline_centres[c->ci0 + i][1]; }
+}
+// Device direction of every vertex's own segment, plus per centre the
+// right-of-travel sign of the horizontal (rh) / vertical (rv) segment through
+// it (for join / cap vertices). Segment quads: the recompiler's drawLines
+// emits (A+n, A-n, B+n), (B-n, A-n, B+n) and the drawing-API builders
+// (A+n, A-n, B+n), (A-n, B-n, B+n): with vertices 1 / 2 on distinct centres
+// they are start / end, otherwise vertices 0 / 1 are. Returns 0 when the
+// scratch cannot be allocated.
+static int lowq_run_dirs(const LowqCen* cs, size_t rn, double Ax, double Bx, double Ay, double By)
+{
+	if (rn > lowq_vdir_cap)
+	{
+		float* nv = (float*) realloc(lowq_vdir, rn * 2 * sizeof(float));
+		if (nv == NULL) return 0;
+		lowq_vdir = nv; lowq_vdir_cap = rn;
+	}
+	size_t cap = 16;
+	while (cap < 2 * rn) cap <<= 1;
+	if (cap > lowq_dir_cap)
+	{
+		LowqDirSlot* nt = (LowqDirSlot*) realloc(lowq_dir_tab, cap * sizeof(LowqDirSlot));
+		if (nt == NULL) return 0;
+		lowq_dir_tab = nt; lowq_dir_cap = cap;
+	}
+	for (size_t i = 0; i < cap; i++) lowq_dir_tab[i].rh = 2;   // empty
+	const size_t mask = cap - 1;
+	for (size_t t = 0; t + 2 < rn; t += 3)
+	{
+		u32 k0[2], k1[2], k2[2];
+		lowq_cen_get(cs, t, k0);
+		lowq_cen_get(cs, t + 1, k1);
+		lowq_cen_get(cs, t + 2, k2);
+		const u32* c1 = k1;
+		const u32* c2 = k2;
+		if (cs->fcen != NULL && k1[0] == k2[0] && k1[1] == k2[1]) { c1 = k0; c2 = k1; }
+		float dx = 0.0f, dy = 0.0f;
+		if (c1[0] != c2[0] || c1[1] != c2[1])
+		{
+			union { float f; u32 u; } ax, ay, bx, by;
+			ax.u = c1[0]; ay.u = c1[1]; bx.u = c2[0]; by.u = c2[1];
+			const double ex = (double) bx.f - ax.f, ey = (double) by.f - ay.f;
+			dx = (float) (Ax * ex + Bx * ey);
+			dy = (float) (Ay * ex + By * ey);
+			const u32* ends[2] = { c1, c2 };
+			for (int k = 0; k < 2; k++)
+			{
+				LowqDirSlot* e = lowq_dir_find(ends[k][0], ends[k][1], mask, 1);
+				if (e->dx == 0.0f && e->dy == 0.0f) { e->dx = dx; e->dy = dy; }
+				const double adx = fabs(dx), ady = fabs(dy);
+				if (ady <= 1e-6 * adx && e->rh == 0) e->rh = (dx > 0) ? 1 : -1;
+				if (adx <= 1e-6 * ady && e->rv == 0) e->rv = (dy > 0) ? -1 : 1;
+			}
+		}
+		for (int k = 0; k < 3; k++) { lowq_vdir[2 * (t + k)] = dx; lowq_vdir[2 * (t + k) + 1] = dy; }
+	}
+	for (size_t v = rn - rn % 3; v < rn; v++) { lowq_vdir[2 * v] = 0.0f; lowq_vdir[2 * v + 1] = 0.0f; }
+	return 1;
+}
+// One stroke vertex under the LOW rule (device px; see lowq_stroke_rule).
+// n = thin pen (0 = polygon regime), W = snapped band width (0 = none),
+// axis_ok = the matrix is axis-aligned (fx / fy meaningful), (vdx, vdy) =
+// own segment direction (0 = a join / cap vertex: taken from its centre).
+static void lowq_stroke_place(double* cdx, double* cdy, double* odx, double* ody,
+                              int n, int W, int axis_ok, int fx, int fy, unsigned sf,
+                              double vdx, double vdy, const LowqDirSlot* ce)
+{
+	if (vdx == 0.0 && vdy == 0.0 && ce != NULL) { vdx = ce->dx; vdy = ce->dy; }
+	const double avx = fabs(vdx), avy = fabs(vdy);
+	const int seg_h = (avy <= 1e-6 * avx) && avx > 0.0;
+	const int seg_v = (avx <= 1e-6 * avy) && avy > 0.0;
+	if (axis_ok && W != 0 && (fx || fy))
+	{
+		// Axis-aligned band(s): the centre snaps on each flagged axis.
+		int rh = ce ? ce->rh : 0, rv = ce ? ce->rv : 0;
+		if (seg_h) rh = (vdx > 0) ? 1 : -1;
+		if (seg_v) rv = (vdy > 0) ? -1 : 1;
+		if (fx) *cdx = lowq_band_centre(*cdx, W, rv ? rv : 1);
+		if (fy) *cdy = lowq_band_centre(*cdy, W, rh ? rh : 1);
+		// Thin regime: butt ends (the band stops at the quantised end).
+		if (n != 0 && (sf & STROKE_SNAP_END) && (fx ^ fy))
+		{
+			if (fy) *odx = 0.0; else *ody = 0.0;
+		}
+		return;
+	}
+	if (n == 0 || (avx == 0.0 && avy == 0.0)) return;
+	// A device-horizontal / -vertical segment under a non-axis matrix (a
+	// shear keeps x-parallel edges horizontal): the band rule on its minor
+	// axis, the pen n px across it, butt ends.
+	if (seg_h || seg_v)
+	{
+		const double h0 = 0.5 * n;
+		if (seg_h)
+		{
+			const double s0 = (*ody > 1e-9) ? 1.0 : (*ody < -1e-9) ? -1.0 : 0.0;
+			*cdy = lowq_band_centre(*cdy, n, (vdx > 0) ? 1 : -1);
+			*odx = 0.0; *ody = s0 * h0;
+		}
+		else
+		{
+			const double s0 = (*odx > 1e-9) ? 1.0 : (*odx < -1e-9) ? -1.0 : 0.0;
+			*cdx = lowq_band_centre(*cdx, n, (vdy > 0) ? -1 : 1);
+			*ody = 0.0; *odx = s0 * h0;
+		}
+		return;
+	}
+	// n = 4 is a pen only on an exact 45-degree diagonal (4 px per row /
+	// column, probe rows 0 / 2); at 26.6 / 30 / 60 degrees Flash draws a
+	// round-capped polygon ~4.5 px wide (per-column extent fits a half-width
+	// of 2.55..2.6 px / cos at 30 degrees): re-expand the offset to that.
+	if (n == 4 && fabs(avx - avy) > 1e-3 * (avx + avy))
+	{
+		const double k = lowq_n4_poly / 4.0;
+		*odx *= k; *ody *= k;
+		return;
+	}
+	// Thin diagonal: a pen of n px along the minor device axis, the
+	// segment's ends butt. n = 3 sits 1/2 px right of travel.
+	const double h = 0.5 * n;
+	// Minor axis y for a mostly-horizontal segment; an exact 45-degree tie
+	// takes the x pen (the LOW vertex snap only moves y, so a 1-px y pen on a
+	// 45-degree edge can sample to nothing).
+	if (avx > avy * (1.0 + 1e-3))
+	{
+		const double s = (*ody > 1e-9) ? 1.0 : (*ody < -1e-9) ? -1.0 : 0.0;
+		*odx = 0.0; *ody = s * h;
+		if (n == 3) *cdy += (vdx > 0) ? 0.5 : -0.5;
+	}
+	else
+	{
+		const double s = (*odx > 1e-9) ? 1.0 : (*odx < -1e-9) ? -1.0 : 0.0;
+		*ody = 0.0; *odx = s * h;
+		if (n == 3) *cdx += (vdy > 0) ? -0.5 : 0.5;
+	}
+}
+#endif
+// s28 n-join-disc goal 2: a single no*Scale flag scales the width by the
+// SIGNED device component of v = M*(1,1) (NoVScale v.x, NoHScale v.y, y
+// down), clamped at 0 -> hairline. Flash 32, 34 cells
+// (SWFRecomp-CC-history:SWFRecompDocs/plans/n-join-disc-report.md §2): diag(-1,2) NoVScale is a
+// hairline, not 8 px; R45*diag(1,2) (v.x = -0.71) is acid-stroke-0's
+// hairline cell. SWF_STROKE_NOSCALE_SIGNED=0 restores |v.x| / |v.y|.
+static int stroke_noscale_signed = 1;
+static inline double stroke_noscale_axis(double v)
+{
+	if (!stroke_noscale_signed) return fabs(v);
+	return (v > 0.0) ? v : 0.0;
+}
+
+static void stroke_snap_cache_clear(void);
 
 static void hairline_init(WebGPURenderContext* ctx)
 {
 	hairline_run_n = 0;
+	stroke_snap_cache_clear();
 	free(hairline_xform);
 	hairline_xform = NULL;
 	hairline_xform_slots = 0;
-#ifndef DYNAMIC_HOST
-	if (&stroke_run_count == NULL || stroke_run_data == NULL || stroke_centre_data == NULL)
-		return;
-	if (stroke_run_count == 0 || ctx->xform_slot_count == 0)
+	{
+		// SWF_STROKE_SNAP=0: both passes off. SWF_STROKE_SNAP_DRAWAPI=0: only
+		// the drawing-API pass (prices it apart from the timeline pass).
+		const char* e = getenv("SWF_STROKE_SNAP");
+		const char* e2 = getenv("SWF_STROKE_SNAP_DRAWAPI");
+		stroke_snap_dyn_on = !(e != NULL && e[0] == '0') && !(e2 != NULL && e2[0] == '0');
+		const char* e3 = getenv("SWF_STROKE_JOIN_RULE");
+		stroke_join_rule = !(e3 != NULL && e3[0] == '0');
+		const char* e4 = getenv("SWF_STROKE_NOSCALE_SIGNED");
+		stroke_noscale_signed = !(e4 != NULL && e4[0] == '0');
+		const char* e5 = getenv("SWF_STROKE_SEAM_CAPS");
+		stroke_seam_caps = (e5 != NULL && e5[0] >= '0' && e5[0] <= '9') ? e5[0] - '0' : 2;
+		const char* e7 = getenv("SWF_STROKE_HINT_ENDS");
+		stroke_hint_ends = !(e7 != NULL && e7[0] == '0');
+		const char* e6 = getenv("SWF_STROKE_CAP_OCTAGON");
+		stroke_cap_octagon = !(e6 != NULL && e6[0] == '0');
+#if MSAA_SAMPLES == 1
+		const char* e8 = getenv("SWF_LOWQ_HAIR_UNSNAP");
+		lowq_hair_unsnap = !(e8 != NULL && e8[0] == '0');
+		const char* e9 = getenv("SWF_LOWQ_STROKE");
+		lowq_stroke_rule = !(e9 != NULL && e9[0] == '0');
+		const char* e10 = getenv("SWF_LOWQ_N4");
+		lowq_n4_poly = (e10 != NULL && atof(e10) > 0.0) ? atof(e10) : 4.5;
+#endif
+	}
+	// The CPU xform mirror also serves the drawing-API stroke snap
+	// (render_webgpu_stroke_snap), so it exists whether or not the movie has
+	// timeline strokes.
+	if (ctx->xform_slot_count == 0)
 		return;
 	hairline_xform = (float*) calloc((size_t) ctx->xform_slot_count * 16, sizeof(float));
 	if (hairline_xform == NULL)
@@ -1837,8 +2402,21 @@ static void hairline_init(WebGPURenderContext* ctx)
 	}
 	if (ctx->stage_to_ndc)
 		memcpy(hairline_stage, ctx->stage_to_ndc, sizeof(hairline_stage));
+#ifndef DYNAMIC_HOST
+	if (&stroke_run_count == NULL || stroke_run_data == NULL || stroke_centre_data == NULL)
+		return;
+	if (stroke_run_count == 0)
+		return;
 	hairline_runs = (const u32 (*)[5]) stroke_run_data;
 	hairline_centres = (const u32 (*)[2]) stroke_centre_data;
+	hairline_run_flags = (&stroke_run_flags[0] != NULL) ? stroke_run_flags : NULL;
+	hairline_snap = (&stroke_snap_data[0] != NULL) ? stroke_snap_data : NULL;
+	{
+		const char* e = getenv("SWF_STROKE_SNAP");
+		if (e != NULL && e[0] == '0') { hairline_run_flags = NULL; hairline_snap = NULL; }
+		const char* fw = getenv("SWF_STROKE_FLASH_WIDTH");
+		hairline_flash_width = !(fw != NULL && fw[0] == '0');
+	}
 	hairline_run_n = stroke_run_count;
 #else
 	(void) ctx;
@@ -2389,7 +2967,7 @@ static void create_pipelines(WebGPURenderContext* ctx)
 	assert(ctx->stencil_test_pipeline != NULL);
 
 	// --- Stencil clear pipeline: lowers the clip level, no color output ---
-	// ruffle MaskState::ClearMaskStencil (pipelines.rs:406-414). Drawn as the
+	// ruffle MaskState::ClearMaskStencil (render/wgpu/src/pipelines.rs:406-414). Drawn as the
 	// full-screen NDC quad above, so it needs no vertex buffer — but it keeps
 	// the render pipeline LAYOUT, so the three bind groups the pass set at
 	// open time stay bound (a pipeline with an incompatible layout would unset
@@ -2521,6 +3099,30 @@ static void create_pipelines(WebGPURenderContext* ctx)
 		rp_desc.fragment = &fs_sub;
 		ctx->blend_subtract_pipeline = wgpuDeviceCreateRenderPipeline(ctx->device, &rp_desc);
 		assert(ctx->blend_subtract_pipeline != NULL);
+	}
+
+	// s25 layer groups. Alpha (11): dst *= src.a; Erase (12): dst *= 1 - src.a,
+	// on colour AND alpha (ruffle render/wgpu/shaders/blend/{alpha,erase}.wgsl). Only ever
+	// bound inside a LAYER group's offscreen pass (tag.c g_layer_group_depth).
+	for (int ae = 0; ae < 2; ae++)
+	{
+		WGPUBlendFactor f = ae == 0 ? WGPUBlendFactor_SrcAlpha : WGPUBlendFactor_OneMinusSrcAlpha;
+		WGPUBlendState bs = {0};
+		bs.color.srcFactor = WGPUBlendFactor_Zero;
+		bs.color.dstFactor = f;
+		bs.color.operation = WGPUBlendOperation_Add;
+		bs.alpha = bs.color;
+		WGPUColorTargetState ct_ae = color_target;
+		ct_ae.blend = &bs;
+		WGPUFragmentState fs_ae = frag_state;
+		fs_ae.targets = &ct_ae;
+		fs_ae.entryPoint.data = "fs_alpha_layer";
+		fs_ae.entryPoint.length = 14;
+		rp_desc.label = WGPU_LABEL(ae == 0 ? "blend_alpha_pipeline" : "blend_erase_pipeline");
+		rp_desc.fragment = &fs_ae;
+		WGPURenderPipeline pl = wgpuDeviceCreateRenderPipeline(ctx->device, &rp_desc);
+		assert(pl != NULL);
+		if (ae == 0) ctx->blend_alpha_pipeline = pl; else ctx->blend_erase_pipeline = pl;
 	}
 
 	// Premultiplied alpha (for attached BitmapData): One / OneMinusSrcAlpha
@@ -2824,12 +3426,49 @@ void render_webgpu_set_background(WebGPURenderContext* ctx, u8 r, u8 g, u8 b)
 	ctx->blue = b;
 }
 
+#if MSAA_SAMPLES == 1
+// s28 w2-lowq-sample-point: hand vs_main the render target's size in the stage
+// matrix's z column (see the LOWQ_VS_POSITION comment).
+static void lowq_put_target(float* t, int w, int h, int snap_translation)
+{
+	t[8] = (float) w;
+	t[9] = (float) h;
+	// s28 lowq-corner-rule: m[11] = 1 enables the gradient paint's translation
+	// snap (see LOWQ_VS_POSITION); 0 inside blend / filter layers.
+	t[11] = snap_translation ? 1.0f : 0.0f;
+	// s30 w2-lowq-land: m[10] = the LOW vertex tie bias (LOWQ_VS_POSITION):
+	// |m[10]| = 1/256 px on y; a NEGATIVE m[10] biases x too. Kill switches
+	// SWF_LOWQ_TIE_EPS=0 (both axes off), SWF_LOWQ_TIE_EPS_X=0 (y only).
+	static int eps_on = -1, eps_x = -1;
+	if (eps_on < 0)
+	{
+		const char* e = getenv("SWF_LOWQ_TIE_EPS");
+		eps_on = !(e != NULL && e[0] == '0');
+		const char* ex = getenv("SWF_LOWQ_TIE_EPS_X");
+		eps_x = !(ex != NULL && ex[0] == '0');
+	}
+	t[10] = !eps_on ? 0.0f : eps_x ? -(1.0f / 256.0f) : (1.0f / 256.0f);
+}
+#endif
+
+static void lowq_upload_stage(WebGPURenderContext* ctx, const float* m)
+{
+#if MSAA_SAMPLES == 1
+	float t[16];
+	memcpy(t, m, sizeof(t));
+	lowq_put_target(t, ctx->width, ctx->height, 1);
+	wgpuQueueWriteBuffer(ctx->queue, ctx->stage_to_ndc_buf, 0, t, 16 * sizeof(float));
+#else
+	wgpuQueueWriteBuffer(ctx->queue, ctx->stage_to_ndc_buf, 0, m, 16 * sizeof(float));
+#endif
+}
+
 // Overwrites the stage_to_ndc uniform buffer. Called from tag.c after
 // render_webgpu_open_pass when _root has an AS-set transform to compose
 // (e.g. _root._x = 200 shifting the whole scene).
 void render_webgpu_upload_stage_transform(WebGPURenderContext* ctx, const float matrix[16])
 {
-	wgpuQueueWriteBuffer(ctx->queue, ctx->stage_to_ndc_buf, 0, matrix, 16 * sizeof(float));
+	lowq_upload_stage(ctx, matrix);
 	hairline_note_stage(matrix);
 }
 
@@ -3030,8 +3669,7 @@ void render_webgpu_open_pass(WebGPURenderContext* ctx)
 	wgpuRenderPassEncoderSetBindGroup(ctx->render_pass, 2, ctx->fragment_sampler_bg, 0, NULL);
 
 	// Upload stage_to_ndc uniform
-	wgpuQueueWriteBuffer(ctx->queue, ctx->stage_to_ndc_buf, 0,
-	                     ctx->stage_to_ndc, 16 * sizeof(float));
+	lowq_upload_stage(ctx, ctx->stage_to_ndc);
 	hairline_note_stage(ctx->stage_to_ndc);
 	wgpuRenderPassEncoderSetBindGroup(ctx->render_pass, 1, ctx->vertex_uniform_bg, 0, NULL);
 
@@ -3098,6 +3736,280 @@ static size_t mask_stencil_vert_count(const WebGPURenderContext* ctx,
 static inline void stage_dyn_verts(WebGPURenderContext* ctx, u32 vert_base,
 	const void* verts, u32 vcount);
 
+// Flash Player 32's stroke rule in device pixels (s28 n-stroke-snap; pinned
+// with the Flash oracle, SWFRecomp-CC-history:SWFRecompDocs/plans/n-stroke-snap-report.md):
+//   u = round(4 * device width)             (width in quarter pixels)
+//   pixelHinting: SNAP, W = max(1, u / 4)
+//   else:         SNAP when u <= 4 (W = 1) or u == 8 (W = 2) or u == 12 (W = 3)
+//                 otherwise plain AA at width 2*floor(u/2)/4 (min 1 px)
+// A SNAPPED stroke covers whole pixels: an edge at device e (quarter-pixel
+// E = round(4e)) becomes the band [L, L + W), L = floor((E - 2W + 2) / 4).
+// Only segments that are exactly horizontal / vertical in device space
+// snap; curves and diagonals stay AA. Applies to the x (resp. y) of every
+// centre flagged as ending a vertical (resp. horizontal) path segment, so a
+// rect's joins snap with both of its edges.
+static inline double stroke_snap_centre(double e, int W)
+{
+	const double E = floor(4.0 * e + 0.5);
+	const double L = floor((E - 2.0 * W + 2.0) / 4.0);
+	return L + 0.5 * W;
+}
+
+// s28 n-join-disc: Flash's ends and corners of a SNAPPED stroke (HIGH quality;
+// pinned with the Flash oracle, SWFRecomp-CC-history:SWFRecompDocs/plans/n-join-disc-report.md).
+// Flash draws each snapped axis-aligned segment as its band (perpendicular
+// axis snapped) running between its QUANTISED, unsnapped endpoints, plus:
+//  - an open end (cap): W = 1 nothing (butt); W >= 2 a disc of radius W/2 on
+//    the snapped centreline at the quantised end, so it reaches past the
+//    band end along the axis;
+//  - a corner (join) between a vertical and a horizontal segment: the end
+//    discs of BOTH segments, (Xs, y_q) and (x_q, Ys), clipped to the corner
+//    square (the intersection of the two bands);
+//  - the seam of a CLOSED contour: Flash does not join it, it caps both ends
+//    there, so the two discs are NOT clipped (they paint up to half a pixel
+//    outside the bands; W = 1: nothing).
+// Implemented per vertex (stroke_snap_place): caps exactly; corners as the
+// join fan's arc points pushed onto that union, inside the corner square. The
+// seam is emitted by the builders as two real caps (s29 n-seam-caps,
+// STROKE_SNAP_SEAM; stroke_seam_flags), so it takes the cap rule. W = 1..3.
+// Kill switch SWF_STROKE_JOIN_RULE=0 restores the n-stroke-snap placement
+// (every vertex of a corner snapped on both axes).
+
+// Distance from P along unit u to the boundary of the disc (cx, cy, r); 0
+// when the ray misses.
+static inline double stroke_ray_disc(double px, double py, double ux, double uy,
+                                     double cx, double cy, double r)
+{
+	const double qx = px - cx, qy = py - cy;
+	const double b = ux * qx + uy * qy;
+	const double c = qx * qx + qy * qy - r * r;
+	const double disc = b * b - c;
+	if (disc <= 0.0) return 0.0;
+	const double t = -b + sqrt(disc);
+	return (t > 0.0) ? t : 0.0;
+}
+
+// s29 n-seam-caps: the effective STROKE_SNAP_* flags of one vertex of a
+// snapped run of width W. A seam-cap vertex (STROKE_SNAP_SEAM, emitted by the
+// builders for a closed contour's seam) is its own segment's open end where
+// the cap rule applies (HIGH, W = 1..3): only that segment's axis snaps and
+// the cap sits at the quantised end (Flash, n-join-disc §1.3). Elsewhere it
+// keeps the seam's corner flags, so it lands on the snapped corner as the old
+// join did (two round caps on one centre cover exactly a round join there).
+// Flash's rule (s29 Flash probe, report §1): the seam is two caps exactly
+// when snapping moves the first segment's start and the last one's end apart
+// ((x_q, Ys) vs (Xs, y_q) at an L seam); when they coincide it is a join. For
+// round caps + round join the cap placement gives both cases by itself. A
+// pixelHinting seam always joins in Flash (round corner around the snapped
+// vertex, no spill: avm1_drawapi_stroke_snap right half, W = 2 / 3 at every
+// offset), consistent with hinting snapping the ends along their axis too.
+static inline unsigned stroke_seam_flags(unsigned sf, int W, int hinted)
+{
+	if (!(sf & STROKE_SNAP_SEAM)) return sf;
+	int caps = stroke_join_rule && !hinted && W >= 1 && W <= 3 && W <= stroke_seam_caps;
+#if MSAA_SAMPLES == 1
+	caps = 0;
+#endif
+	if (!caps) return sf & (STROKE_SNAP_VERT | STROKE_SNAP_HORZ | STROKE_SNAP_CLOSE);
+	return ((sf & STROKE_SNAP_OWN_V) ? STROKE_SNAP_VERT : 0u)
+	     | ((sf & STROKE_SNAP_OWN_H) ? STROKE_SNAP_HORZ : 0u)
+	     | STROKE_SNAP_END;
+}
+
+// Place one stroke vertex of a snapped run (W >= 1) in device px. In: the
+// quantised device centre (*cdx, *cdy), the device offset re-expanded to the
+// run's width (*odx, *ody), the device-axis snap flags fx / fy and the
+// centre's STROKE_SNAP_END / STROKE_SNAP_CLOSE bits. Out: snapped centre and
+// offset (vertex = centre + offset).
+static inline void stroke_snap_place(double* cdx, double* cdy, double* odx, double* ody,
+                                     int W, int fx, int fy, unsigned sf, int hinted)
+{
+	// pixelHinting, W >= 2: an open end snaps along its axis as well, so its
+	// cap sits on the fully snapped end (Flash W = 4..6 caps and corners are
+	// identical for every sub-pixel offset within a half pixel; W = 2 / 3
+	// hinted seams join around the snapped vertex). W = 1 unmeasured.
+#if MSAA_SAMPLES == 1
+	const int hend = 0;    // LOW is a different raster (report §1.4 of n-join-disc)
+	(void) hinted;
+#else
+	const int hend = hinted && stroke_hint_ends && W >= 2 && (sf & STROKE_SNAP_END) && (fx ^ fy);
+#endif
+	const double xq = *cdx, yq = *cdy;
+	const double Xs = (fx || hend) ? stroke_snap_centre(xq, W) : xq;
+	const double Ys = (fy || hend) ? stroke_snap_centre(yq, W) : yq;
+	*cdx = Xs; *cdy = Ys;
+	if (stroke_join_rule == 0) return;
+#if MSAA_SAMPLES == 1
+	// quality LOW is a different raster (every cap butt, every corner
+	// square; report §1.4), owned by the LOW slots: keep the n-stroke-snap
+	// placement there.
+	return;
+#endif
+	const double h = 0.5 * W;
+	const double ol = sqrt((*odx) * (*odx) + (*ody) * (*ody));
+	if (W > 3) return;   // the rule is pinned for W = 1..3 only (pixelHinting W >= 4 unmeasured)
+	if (fx && fy)
+	{
+		// Only round-join ARC points move. The segment sides and the arc's two
+		// end points (axis-aligned offsets) stay at the snapped corner: they
+		// are shared with the stroke quads, and pulling a quad end back to
+		// x_q / y_q opens holes inside the corner square (the join fan only
+		// sweeps the outer quadrant). Inner corner / miter vertices
+		// (|offset| != h) keep the square too.
+		if (!(ol > 1e-9) || fabs(ol / h - 1.0) > 0.02) return;
+		const double ux = *odx / ol, uy = *ody / ol;
+		const double ax = fabs(ux), ay = fabs(uy);
+		if (ax < 1e-3 || ay < 1e-3) return;
+		// Each arc point goes to the farthest of, along its ray from the
+		// snapped corner: the horizontal band reaching x_q, the vertical band
+		// reaching y_q (the quads stop at the snapped corner, so the fan
+		// carries the bands' quantised ends), and the two end discs
+		// (Xs, y_q) / (x_q, Ys) -- not at a W = 1 closed seam, which Flash
+		// caps butt. Clipped to the corner square: Flash's closed seam spills
+		// past it ALONG the axes (two caps), which this topology cannot place
+		// without moving the shared quad ends; a diagonal spill would be wrong.
+		const int closed = (sf & STROKE_SNAP_CLOSE) != 0;
+		double t = 0.0;
+		const double dh = (xq - Xs) * ((ux > 0.0) ? 1.0 : -1.0);
+		const double dv = (yq - Ys) * ((uy > 0.0) ? 1.0 : -1.0);
+		if (dh > 0.0) { const double tb = fmin(h / ay, dh / ax); if (tb > t) t = tb; }
+		if (dv > 0.0) { const double tb = fmin(h / ax, dv / ay); if (tb > t) t = tb; }
+		if (!(closed && W == 1))
+		{
+			const double t1 = stroke_ray_disc(Xs, Ys, ux, uy, Xs, yq, h);
+			const double t2 = stroke_ray_disc(Xs, Ys, ux, uy, xq, Ys, h);
+			if (t1 > t) t = t1;
+			if (t2 > t) t = t2;
+		}
+		const double tsq = h / ((ax > ay) ? ax : ay);
+		if (t > tsq) t = tsq;
+		*odx = ux * t; *ody = uy * t;
+		return;
+	}
+	// W = 1 open end: no cap (the band stops at the quantised end).
+	if (W == 1 && (sf & STROKE_SNAP_END) && (fx ^ fy))
+	{
+		if (fy) *odx = 0.0;    // end of a horizontal segment
+		else    *ody = 0.0;    // end of a vertical one
+	}
+	// W = 3 cap: Flash's shape is a regular octagon of circumradius 1.5 with
+	// vertices on the axes and diagonals (n-join-disc §1.1: 37 vs 446 error
+	// units for the disc). Push each cap arc point onto it.
+	if (W == 3 && stroke_cap_octagon && (sf & STROKE_SNAP_END) && (fx ^ fy)
+	    && ol > 1e-9 && fabs(ol / h - 1.0) <= 0.02)
+	{
+		const double s8 = 0.78539816339744830962;
+		double a = atan2(*ody, *odx);
+		a -= s8 * floor(a / s8);
+		const double r = h * cos(0.39269908169872415481) / cos(a - 0.39269908169872415481);
+		*odx *= r / ol; *ody *= r / ol;
+	}
+}
+
+// s28 w2-flash-stroke-width: one stroke vertex offset d (local twips, from its
+// centreline point) re-expanded to Flash's device-space stroke of half-width
+// hw (device px) under M = [[m00 m01],[m10 m11]] (local twips -> device px).
+// Every vertex the recompiler emits is centre + d with d.n = h_e for the
+// normal(s) n of the edge(s) it offsets:
+//  - |d| = h_e: ONE normal n = d/|d| (a segment side, or a round join/cap arc
+//    point). It goes to the point whose DEVICE offset is hw along the DEVICE
+//    normal N = M^-T n / |M^-T n|, i.e. d' = M^-1 (hw N). On a segment that is
+//    the exact device-space offset line; on an arc, n sweeping n1..n2 maps
+//    monotonically onto N1..N2, so the join/cap becomes a true device circle
+//    of radius hw (Flash) instead of a local circle stretched by M (which
+//    bulged acid-stroke-0's sheared round joins to 115x50 vs Flash's 111x49).
+//  - |d| > h_e: a miter / inner-join vertex with TWO normals, recoverable from
+//    d alone (n = cos(phi) d^ +- sin(phi) d^perp, cos(phi) = h_e/|d|); solve
+//    d'.n_i = hw |M^-T n_i| for both (the intersection of the two device
+//    offset lines).
+static void hairline_flash_offset(double m00, double m01, double m10, double m11,
+                                  double det, double h_e, double hw,
+                                  double* io_dx, double* io_dy)
+{
+	const double dx = *io_dx, dy = *io_dy;
+	const double len = sqrt(dx * dx + dy * dy);
+	if (len < 1e-9) return;
+	const double ux = dx / len, uy = dy / len;
+	const double rr = len / h_e;
+	// |M^-T n| for a unit local normal n (M^-T n = (m11 nx - m10 ny,
+	// -m01 nx + m00 ny) / det).
+	#define HL_NT_X(nx_, ny_) (m11 * (nx_) - m10 * (ny_))
+	#define HL_NT_Y(nx_, ny_) (-m01 * (nx_) + m00 * (ny_))
+	#define HL_NSCALE(nx_, ny_) (hw * sqrt(HL_NT_X(nx_, ny_) * HL_NT_X(nx_, ny_) \
+	                                     + HL_NT_Y(nx_, ny_) * HL_NT_Y(nx_, ny_)) / fabs(det))
+	double ox, oy;
+	if (rr < 1.0 + 1e-3)
+	{
+		// N = M^-T n normalised (the 1/det keeps its sign), then M^-1 (hw N).
+		double qx = HL_NT_X(ux, uy), qy = HL_NT_Y(ux, uy);
+		const double ql = sqrt(qx * qx + qy * qy);
+		if (ql < 1e-18) return;
+		const double sg = (det > 0.0) ? 1.0 : -1.0;
+		qx *= sg * hw / ql; qy *= sg * hw / ql;     // device offset, px
+		ox = ( m11 * qx - m01 * qy) / det;
+		oy = (-m10 * qx + m00 * qy) / det;
+	}
+	else
+	{
+		const double cphi = 1.0 / rr, sphi = sqrt(1.0 - cphi * cphi);
+		const double n1x = cphi * ux - sphi * uy, n1y = cphi * uy + sphi * ux;
+		const double n2x = cphi * ux + sphi * uy, n2y = cphi * uy - sphi * ux;
+		const double t1 = HL_NSCALE(n1x, n1y), t2 = HL_NSCALE(n2x, n2y);
+		const double dd = n1x * n2y - n1y * n2x;
+		if (fabs(dd) < 1e-9) { const double f = HL_NSCALE(ux, uy); ox = ux * f; oy = uy * f; }
+		else { ox = (t1 * n2y - t2 * n1y) / dd; oy = (n1x * t2 - n2x * t1) / dd; }
+	}
+	#undef HL_NSCALE
+	#undef HL_NT_Y
+	#undef HL_NT_X
+	*io_dx = ox; *io_dy = oy;
+}
+
+// Drawing-API stroke snap cache (render_webgpu_stroke_snap), keyed on the
+// soup generation + device affine: a static drawing restages (and, when
+// translucent, re-unions) once instead of every frame.
+typedef struct {
+	unsigned long long gen;
+	double key[7];
+	float* xy;        // NULL = empty
+	unsigned n;
+	int lq;           // s30 w2-lowq-land: restaged under the LOW stroke rule
+} StrokeSnapCacheEntry;
+#define STROKE_SNAP_CACHE_SLOTS 1024u
+static StrokeSnapCacheEntry* stroke_snap_cache = NULL;
+static float* stroke_snap_scratch = NULL;
+static int stroke_snap_cache_on = -1;
+
+static void stroke_snap_cache_clear(void)
+{
+	if (stroke_snap_cache != NULL)
+	{
+		for (u32 i = 0; i < STROKE_SNAP_CACHE_SLOTS; i++) free(stroke_snap_cache[i].xy);
+		memset(stroke_snap_cache, 0, STROKE_SNAP_CACHE_SLOTS * sizeof(StrokeSnapCacheEntry));
+	}
+}
+
+// s30 w2-lowq-land: style bit 17 marks a stroke vertex placed by the LOW
+// stroke rule (lowq_stroke_place); the LOW vertex tie bias skips its x
+// (LOWQ_VS_POSITION). That rule's pens were fitted on the GPU centre rule:
+// the x bias moved from_shumway/acid/acid-stroke-0's 1-px "\" diagonals 1 px
+// right of Flash (+101 channels) and left "/" unchanged. y keeps the bias.
+// Kill switch SWF_LOWQ_TIE_X_STROKE=1 (bias stroke x too).
+#if MSAA_SAMPLES == 1
+static u32 lowq_stroke_tie_bit(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		const char* e = getenv("SWF_LOWQ_TIE_X_STROKE");
+		on = !(e != NULL && e[0] == '1');
+	}
+	return on ? 0x20000u : 0u;
+}
+#endif
+// The next render_webgpu_draw_tris soup is a LOW-rule stroke restaged by
+// render_webgpu_stroke_snap (consumed by that draw; cleared by the gradient /
+// bitmap tris draws, which carry no such bit).
+static int g_lowq_stroke_soup_next = 0;
 static size_t hairline_restage(WebGPURenderContext* ctx, size_t offset,
                                size_t num_verts, u32 transform_id)
 {
@@ -3115,9 +4027,8 @@ static size_t hairline_restage(WebGPURenderContext* ctx, size_t offset,
 	}
 	if (lo >= hairline_run_n || hairline_runs[lo][0] >= end) return offset;
 
-	// Local twips -> device px: diag(W/2, H/2) * (stage_to_ndc * xform), the
-	// 2x2 part of the column-major mat4s. Ruffle's matrix is twips -> device
-	// twips, hence the 20.
+	// Local twips -> device px: diag(W/2, -H/2) * (stage_to_ndc * xform) plus
+	// the viewport offset, from the column-major mat4s.
 	const float* t = &hairline_xform[(size_t) transform_id * 16];
 	const float* p = hairline_stage;
 	const double a = (double) p[0] * t[0] + (double) p[4] * t[1];
@@ -3128,15 +4039,51 @@ static size_t hairline_restage(WebGPURenderContext* ctx, size_t offset,
 	const double hh = 20.0 * 0.5 * (double) ctx->height;
 	const double sx = fabs(hw * (a + c));
 	const double sy = fabs(hh * (b + d));
-	const double scale = sqrt((sx * sx + sy * sy) / 2.0);
+	const double scale = sqrt((sx * sx + sy * sy) / 2.0);  // device twips per local twip
 	const double min_twips = (scale > 1e-6) ? 20.0 / scale : 20.0;
 
-	int changed = 0;
-	for (u32 r = lo; r < hairline_run_n && hairline_runs[r][0] < end; r++)
+	// Device px affine (x_d = Ax*x + Bx*y + Cx, y_d = Ay*x + By*y + Cy).
+	const double Wh = 0.5 * (double) ctx->width, Hh = 0.5 * (double) ctx->height;
+	const double Ax = Wh * a, Bx = Wh * c;
+	const double Cx = Wh * ((double) p[0] * t[12] + (double) p[4] * t[13] + (double) p[12] + 1.0);
+	const double Ay = -Hh * b, By = -Hh * d;
+	const double Cy = Hh * (1.0 - ((double) p[1] * t[12] + (double) p[5] * t[13] + (double) p[13]));
+	const double det = Ax * By - Bx * Ay;
+#if MSAA_SAMPLES == 1
+	// s29 w2b-lowq-stroke: device shift of the slot's TSNAP (z-column x / y,
+	// twips; lowq_tsnap_slot_xform), 0 when the slot carries none.
+	const double tsnap_dx = lowq_hair_unsnap ? Wh * ((double) p[0] * t[8] + (double) p[4] * t[9]) : 0.0;
+	const double tsnap_dy = lowq_hair_unsnap ? -Hh * ((double) p[1] * t[8] + (double) p[5] * t[9]) : 0.0;
+#endif
+	const double ax_x = fabs(Ax) + fabs(Bx), ax_y = fabs(Ay) + fabs(By);
+	// 0 = no snapping (rotated / skewed / singular), 1 = axis-aligned, 2 = 90deg.
+	int axis = 0;
+	if (hairline_snap != NULL && fabs(det) > 1e-12)
+	{
+		if (fabs(Bx) <= 1e-6 * ax_x && fabs(Ay) <= 1e-6 * ax_y) axis = 1;
+		else if (fabs(Ax) <= 1e-6 * ax_x && fabs(By) <= 1e-6 * ax_y) axis = 2;
+	}
+	// Stage-only scale (noScale strokes): device twips per stage twip.
+	const double stage_scale = sqrt(((hw * p[0]) * (hw * p[0]) + (hh * p[5]) * (hh * p[5])) / 2.0);
+	// s28 w2b-stroke-width-merge (w2-flash-stroke-width / w1-acid-flash P2):
+	// v = M*(1,1) in device twips per local twip; `scale` above is |v|/sqrt2.
+	// A matrix that is not a similarity (non-uniform scale or skew) gets its
+	// stroke offsets rebuilt in device space (hairline_flash_offset) instead
+	// of stretched by M.
+	const double v_x = 20.0 * (Ax + Bx), v_y = 20.0 * (Ay + By);
+	const double m_mag = fabs(Ax) + fabs(Bx) + fabs(Ay) + fabs(By);
+	const int similar = (fabs(Ax - By) + fabs(Bx + Ay) <= 1e-6 * m_mag)
+	                 || (fabs(Ax + By) + fabs(Bx - Ay) <= 1e-6 * m_mag);
+	const int flash_dev = hairline_flash_width && !similar && fabs(det) > 1e-12;
+
+	// With the snap tables every stroke run may move (snap or width
+	// quantisation); without them only the historical min-1px re-expansion.
+	int changed = (hairline_snap != NULL);
+	for (u32 r = lo; !changed && r < hairline_run_n && hairline_runs[r][0] < end; r++)
 	{
 		double w = (double) hairline_runs[r][3];
 		if (w < min_twips) w = min_twips;
-		if (fabs(w / (double) hairline_runs[r][4] - 1.0) > 1e-4) { changed = 1; break; }
+		if (fabs(w / (double) hairline_runs[r][4] - 1.0) > 1e-4) changed = 1;
 	}
 	if (!changed) return offset;
 
@@ -3149,20 +4096,133 @@ static size_t hairline_restage(WebGPURenderContext* ctx, size_t offset,
 
 	for (u32 r = lo; r < hairline_run_n && hairline_runs[r][0] < end; r++)
 	{
-		double w = (double) hairline_runs[r][3];
-		if (w < min_twips) w = min_twips;
-		const float k = (float) (w / (double) hairline_runs[r][4]);
+		const double emitted = (double) hairline_runs[r][4];
 		const size_t rs = hairline_runs[r][0], rn = hairline_runs[r][1];
+		const u32 rf = hairline_run_flags ? hairline_run_flags[r] : 0;
+
+		if (hairline_snap == NULL)
+		{
+			double w = (double) hairline_runs[r][3];
+			if (w < min_twips) w = min_twips;
+			const float k = (float) (w / emitted);
+			for (size_t v = 0; v < rn; v++)
+			{
+				const size_t gv = rs + v;
+				if (gv < offset || gv >= end) continue;
+				const u32* cen = hairline_centres[hairline_runs[r][2] + v];
+				u32* dst = &verts[(gv - offset) * 4];
+				union { float f; u32 u; } vx, vy, cx, cy;
+				vx.u = dst[0]; vy.u = dst[1]; cx.u = cen[0]; cy.u = cen[1];
+				vx.f = cx.f + k * (vx.f - cx.f);
+				vy.f = cy.f + k * (vy.f - cy.f);
+				dst[0] = vx.u; dst[1] = vy.u;
+			}
+			continue;
+		}
+
+		// Device width in px. noHScale + noVScale ("none"): the stage scale
+		// only; a single no*Scale flag keeps the normal scale (Flash scales a
+		// uniformly scaled noHScale / noVScale stroke; measured).
+		const int no_scale = (rf & 6u) == 6u;
+		double s_dev = no_scale ? stage_scale : scale;
+		// s28 w2b: a SINGLE no*Scale flag scales with the other device axis
+		// of v: NoVScale (bit 2) |v.x|, NoHScale (bit 1) |v.y| (equal to the
+		// normal |v|/sqrt2 under a uniform scale, as n-stroke-snap measured).
+		if (hairline_flash_width && !no_scale)
+		{
+			if (rf & 4u) s_dev = stroke_noscale_axis(v_x);
+			else if (rf & 2u) s_dev = stroke_noscale_axis(v_y);
+		}
+		const double dev_per_twip = s_dev / 20.0;
+		const double w_px = (double) hairline_runs[r][3] * dev_per_twip;
+		const int u = (int) floor(4.0 * w_px + 0.5);
+		int W = 0;  // snapped integer width, 0 = AA
+		if (rf & 1u) W = (u / 4 < 1) ? 1 : u / 4;
+		else if (u <= 4) W = 1;
+		else if (u == 8) W = 2;
+		else if (u == 12) W = 3;
+		double target_px = W ? (double) W : 2.0 * floor(u / 2.0) / 4.0;
+		if (target_px < 1.0) target_px = 1.0;
+#if MSAA_SAMPLES == 1
+		// s29 w2b-lowq-stroke: the LOW width quantisation (lowq_stroke_width).
+		int lq_n = 0;
+		const LowqCen lq_cs = { hairline_runs[r][2], NULL };
+		const int lq_on = lowq_stroke_rule && fabs(det) > 1e-12
+		                  && lowq_run_dirs(&lq_cs, rn, Ax, Bx, Ay, By);
+		const size_t lq_mask = lowq_dir_cap - 1;
+		if (lq_on) lq_n = lowq_stroke_width(w_px, &W, &target_px);
+		lowq_subpx_hair = (w_px < 1.0 - 1e-6);
+#endif
+		// Uniform re-expansion factor (emitted local width -> target device).
+		const double k_uni = target_px / (emitted * (scale / 20.0));
+		const int snap_ok = (W != 0 && axis != 0);
+		if (fabs(det) <= 1e-12)
+		{
+			// Singular matrix: nothing visible to place; keep the emitted geometry.
+			continue;
+		}
+		// Per device axis: px per local twip along that axis.
+		const double sdx = sqrt(Ax * Ax + Bx * Bx), sdy = sqrt(Ay * Ay + By * By);
+		const double kx = (sdx > 1e-12) ? target_px / (emitted * sdx) : k_uni;
+		const double ky = (sdy > 1e-12) ? target_px / (emitted * sdy) : k_uni;
+
 		for (size_t v = 0; v < rn; v++)
 		{
 			const size_t gv = rs + v;
 			if (gv < offset || gv >= end) continue;
-			const u32* cen = hairline_centres[hairline_runs[r][2] + v];
+			const size_t ci = hairline_runs[r][2] + v;
+			const u32* cen = hairline_centres[ci];
 			u32* dst = &verts[(gv - offset) * 4];
 			union { float f; u32 u; } vx, vy, cx, cy;
 			vx.u = dst[0]; vy.u = dst[1]; cx.u = cen[0]; cy.u = cen[1];
-			vx.f = cx.f + k * (vx.f - cx.f);
-			vy.f = cy.f + k * (vy.f - cy.f);
+			const int hinted = (rf & 1u) != 0;
+			const unsigned sf = stroke_seam_flags(hairline_snap[ci], W, hinted);
+			const int fx = (axis == 1) ? (sf & 1) : (sf >> 1) & 1;  // device-x snappable
+			const int fy = (axis == 1) ? (sf >> 1) & 1 : (sf & 1);  // device-y snappable
+			// Device centre and offset. Flash strokes in DEVICE space: one
+			// scalar width whatever the matrix, so on an axis-aligned matrix
+			// the offset is re-expanded per device axis (a 2x1-scaled stroke
+			// is as wide horizontally as vertically); otherwise uniformly.
+			double cdx = Ax * cx.f + Bx * cy.f + Cx;
+			double cdy = Ay * cx.f + By * cy.f + Cy;
+#if MSAA_SAMPLES == 1
+			// s29 w2b-lowq-stroke: a 1-px noScale hairline under a non-axis
+			// matrix strokes at the unsnapped translation.
+			if (no_scale && W == 1 && axis == 0) { cdx -= tsnap_dx; cdy -= tsnap_dy; }
+#endif
+			const double ox = vx.f - cx.f, oy = vy.f - cy.f;
+			double odx = Ax * ox + Bx * oy;
+			double ody = Ay * ox + By * oy;
+			if (flash_dev)
+			{
+				// Device-space offset line / device-circle joins and caps of
+				// half-width target_px/2 (the snap below moves only the centre).
+				double lx = ox, ly = oy;
+				hairline_flash_offset(Ax, Bx, Ay, By, det, 0.5 * emitted, 0.5 * target_px, &lx, &ly);
+				odx = Ax * lx + Bx * ly;
+				ody = Ay * lx + By * ly;
+			}
+			else if (axis != 0) { odx *= kx; ody *= ky; }
+			else { odx *= k_uni; ody *= k_uni; }
+			// Flash rasterises on a quarter-pixel grid: centres land on it
+			// (with the half width a multiple of 1/4, so do the edges).
+			cdx = floor(4.0 * cdx + 0.5) * 0.25;
+			cdy = floor(4.0 * cdy + 0.5) * 0.25;
+#if MSAA_SAMPLES == 1
+			if (lq_on)
+			{
+				const LowqDirSlot* ce = lowq_dir_find(cen[0], cen[1], lq_mask, 0);
+				lowq_stroke_place(&cdx, &cdy, &odx, &ody, lq_n, W, axis != 0, fx, fy, sf,
+				                  lowq_vdir[2 * v], lowq_vdir[2 * v + 1], ce);
+				dst[2] |= lowq_stroke_tie_bit();
+			}
+			else
+#endif
+			if (snap_ok) stroke_snap_place(&cdx, &cdy, &odx, &ody, W, fx, fy, sf, hinted);
+			const double ndx = cdx + odx - Cx, ndy = cdy + ody - Cy;
+			// Back to local.
+			vx.f = (float) (( By * ndx - Bx * ndy) / det);
+			vy.f = (float) ((-Ay * ndx + Ax * ndy) / det);
 			dst[0] = vx.u; dst[1] = vy.u;
 		}
 	}
@@ -3170,6 +4230,225 @@ static size_t hairline_restage(WebGPURenderContext* ctx, size_t offset,
 	stage_dyn_verts(ctx, vert_base, verts, (u32) num_verts);
 	free(verts);
 	return vert_base;
+}
+
+// Local twips -> device px affine for `transform_id` (the matrices the vertex
+// shader composes; same expressions as hairline_restage) plus the stage-only
+// scale. Returns 0 for an unknown slot.
+static int stroke_device_affine(const WebGPURenderContext* ctx, u32 transform_id,
+                                double k[7], double* out_scale)
+{
+	if (hairline_xform == NULL || transform_id >= hairline_xform_slots) return 0;
+	const float* t = &hairline_xform[(size_t) transform_id * 16];
+	const float* p = hairline_stage;
+	const double a = (double) p[0] * t[0] + (double) p[4] * t[1];
+	const double b = (double) p[1] * t[0] + (double) p[5] * t[1];
+	const double c = (double) p[0] * t[4] + (double) p[4] * t[5];
+	const double d = (double) p[1] * t[4] + (double) p[5] * t[5];
+	const double hw = 20.0 * 0.5 * (double) ctx->width;
+	const double hh = 20.0 * 0.5 * (double) ctx->height;
+	const double sx = fabs(hw * (a + c));
+	const double sy = fabs(hh * (b + d));
+	const double Wh = 0.5 * (double) ctx->width, Hh = 0.5 * (double) ctx->height;
+	k[0] = Wh * a;
+	k[1] = Wh * c;
+	k[2] = Wh * ((double) p[0] * t[12] + (double) p[4] * t[13] + (double) p[12] + 1.0);
+	k[3] = -Hh * b;
+	k[4] = -Hh * d;
+	k[5] = Hh * (1.0 - ((double) p[1] * t[12] + (double) p[5] * t[13] + (double) p[13]));
+	k[6] = sqrt(((hw * p[0]) * (hw * p[0]) + (hh * p[5]) * (hh * p[5])) / 2.0);
+	if (out_scale != NULL) *out_scale = sqrt((sx * sx + sy * sy) / 2.0);
+	return 1;
+}
+
+// ---------------------------------------------------------------------------
+// render_webgpu_stroke_snap — Flash's device-space stroke rule for a
+// drawing-API stroke (AVM1 action.c / AVM2 avm2_display.c), the runtime twin
+// of hairline_restage (see stroke_snap.h for the contract). Returns the
+// restaged soup (local twips; *out_n vertices), owned by the renderer and
+// valid until the next call, or NULL to draw src->xy unchanged (snap off,
+// unknown transform, singular matrix, degenerate soup).
+//
+// Cached per (soup generation, device affine, stage scale): a static drawing
+// restages once (SWF_STROKE_SNAP_CACHE=0 disables the cache). Kill switch
+// SWF_STROKE_SNAP=0 (shared with the timeline pass).
+// ---------------------------------------------------------------------------
+
+const float* render_webgpu_stroke_snap(WebGPURenderContext* ctx, const StrokeSnapSrc* src,
+                                       u32 transform_id, u32* out_n)
+{
+	if (!stroke_snap_dyn_on || src == NULL || src->n == 0 || src->xy == NULL
+	    || src->cen == NULL || src->sf == NULL || !(src->emitted_twips > 1e-6))
+		return NULL;
+
+	double key[7], scale = 0.0;
+	if (!stroke_device_affine(ctx, transform_id, key, &scale)) return NULL;
+	const double Ax = key[0], Bx = key[1], Cx = key[2];
+	const double Ay = key[3], By = key[4], Cy = key[5], stage_scale = key[6];
+	const double det = Ax * By - Bx * Ay;
+	if (!(fabs(det) > 1e-12) || !(scale > 1e-9)) return NULL;
+
+	StrokeSnapCacheEntry* ce = NULL;
+	if (src->gen != 0 && stroke_snap_cache_on != 0)
+	{
+		if (stroke_snap_cache_on < 0)
+		{
+			const char* e = getenv("SWF_STROKE_SNAP_CACHE");
+			stroke_snap_cache_on = !(e != NULL && e[0] == '0');
+		}
+		if (stroke_snap_cache_on && stroke_snap_cache == NULL)
+			stroke_snap_cache = (StrokeSnapCacheEntry*) calloc(STROKE_SNAP_CACHE_SLOTS,
+			                                                   sizeof(StrokeSnapCacheEntry));
+		if (stroke_snap_cache_on && stroke_snap_cache != NULL)
+		{
+			uint64_t h = 1469598103934665603ull;
+			const unsigned char* kb = (const unsigned char*) key;
+			for (size_t i = 0; i < sizeof(key); i++) { h ^= kb[i]; h *= 1099511628211ull; }
+			h ^= src->gen * 0x9E3779B97F4A7C15ull;
+			ce = &stroke_snap_cache[(h ^ (h >> 29)) & (STROKE_SNAP_CACHE_SLOTS - 1)];
+			if (ce->xy != NULL && ce->gen == src->gen && memcmp(ce->key, key, sizeof(key)) == 0)
+			{
+				*out_n = ce->n;
+				g_lowq_stroke_soup_next = ce->lq;
+				return ce->xy;
+			}
+		}
+	}
+
+	// Width rule (stroke_snap.h). Device px per local px from v = M*(1,1)
+	// (Flash 32, s28 w2-flash-stroke-width on acid-stroke-0): normal
+	// |v|/sqrt2, "horizontal" (noVScale) |v.x|, "vertical" (noHScale) |v.y|,
+	// "none" the stage scale alone.
+	double dev_scale = scale;   // device twips per local twip
+	switch (src->flags & 6u)
+	{
+	case 6u: dev_scale = stage_scale; break;
+	case STROKE_FLAG_NO_VSCALE: dev_scale = stroke_noscale_axis(20.0 * (Ax + Bx)); break;
+	case STROKE_FLAG_NO_HSCALE: dev_scale = stroke_noscale_axis(20.0 * (Ay + By)); break;
+	default: break;
+	}
+	const double w_px = src->decl_twips * dev_scale / 20.0;
+	const int u = (int) floor(4.0 * w_px + 0.5);
+	int W = 0;
+	if (src->flags & STROKE_FLAG_PIXEL_HINTING) W = (u / 4 < 1) ? 1 : u / 4;
+	else if (u <= 4) W = 1;
+	else if (u == 8) W = 2;
+	else if (u == 12) W = 3;
+	double target_px = W ? (double) W : 2.0 * floor(u / 2.0) / 4.0;
+	if (target_px < 1.0) target_px = 1.0;
+#if MSAA_SAMPLES == 1
+	// s29 w2b-lowq-stroke: the LOW stroke rule (see lowq_stroke_rule); the
+	// drawing API shares it with the timeline (probe row 2 cols 8-15).
+	int lq_n = 0;
+	const LowqCen lq_cs = { 0, src->cen };
+	const int lq_on = lowq_stroke_rule && lowq_run_dirs(&lq_cs, src->n, Ax, Bx, Ay, By);
+	const size_t lq_mask = lowq_dir_cap - 1;
+	if (lq_on) lq_n = lowq_stroke_width(w_px, &W, &target_px);
+	lowq_subpx_hair = (w_px < 1.0 - 1e-6);
+#endif
+	const double emitted = src->emitted_twips;
+	const double ax_x = fabs(Ax) + fabs(Bx), ax_y = fabs(Ay) + fabs(By);
+	int axis = 0;
+	if (fabs(Bx) <= 1e-6 * ax_x && fabs(Ay) <= 1e-6 * ax_y) axis = 1;
+	else if (fabs(Ax) <= 1e-6 * ax_x && fabs(By) <= 1e-6 * ax_y) axis = 2;
+	const double k_uni = target_px / (emitted * (scale / 20.0));
+	const double sdx = sqrt(Ax * Ax + Bx * Bx), sdy = sqrt(Ay * Ay + By * By);
+	const double kx = (sdx > 1e-12) ? target_px / (emitted * sdx) : k_uni;
+	const double ky = (sdy > 1e-12) ? target_px / (emitted * sdy) : k_uni;
+	const int snap_ok = (W != 0 && axis != 0);
+	// Not a similarity (non-uniform scale or shear): rebuild each offset in
+	// device space with the timeline pass's hairline_flash_offset (device
+	// offset lines, device-circle joins/caps, miters), as Flash does.
+	const double m_mag = fabs(Ax) + fabs(Bx) + fabs(Ay) + fabs(By);
+	const int similar = (fabs(Ax - By) + fabs(Bx + Ay) <= 1e-6 * m_mag)
+	                 || (fabs(Ax + By) + fabs(Bx - Ay) <= 1e-6 * m_mag);
+	const int flash_dev = hairline_flash_width && !similar;
+
+	static int centre_q_all = -1;   // s29 w2-pixel-gaps-land kill switch
+	if (centre_q_all < 0)
+	{
+		const char* e = getenv("SWF_STROKE_CENTRE_QSNAP_ALL");
+		centre_q_all = (e != NULL && e[0] == '1');
+	}
+	float* out = (float*) malloc((size_t) src->n * 2 * sizeof(float));
+	if (out == NULL) return NULL;
+	for (unsigned v = 0; v < src->n; v++)
+	{
+		const double vx = src->xy[v * 2], vy = src->xy[v * 2 + 1];
+		const double cx = src->cen[v * 2], cy = src->cen[v * 2 + 1];
+		const int hinted = (src->flags & STROKE_FLAG_PIXEL_HINTING) != 0;
+		const unsigned sf = stroke_seam_flags(src->sf[v], W, hinted);
+		const int fx = (axis == 1) ? (sf & 1) : (sf >> 1) & 1;
+		const int fy = (axis == 1) ? (sf >> 1) & 1 : (sf & 1);
+		double cdx = Ax * cx + Bx * cy + Cx;
+		double cdy = Ay * cx + By * cy + Cy;
+		const double ox = vx - cx, oy = vy - cy;
+		double odx = Ax * ox + Bx * oy;
+		double ody = Ay * ox + By * oy;
+		if (flash_dev)
+		{
+			double lx = ox, ly = oy;
+			hairline_flash_offset(Ax, Bx, Ay, By, det, 0.5 * emitted, 0.5 * target_px, &lx, &ly);
+			odx = Ax * lx + Bx * ly;
+			ody = Ay * lx + By * ly;
+		}
+		else if (axis != 0) { odx *= kx; ody *= ky; }
+		else { odx *= k_uni; ody *= k_uni; }
+		// s29 w2-pixel-gaps-land (w1-pixel-flash-gaps prototype B): the 1/4-px
+		// centre grid only on a centre that ends an exactly axis-aligned segment
+		// (STROKE_SNAP_VERT / HORZ), which is all the s28 Flash evidence for it
+		// covered. Quantising every centre of a flattened curve / oblique
+		// polyline moved from_shumway/acid/acid-shapes (Flash golden) 88 -> 243
+		// over its tol-32 limit; this rule restores 88 and leaves the drawapi
+		// snap fixtures unchanged. SWF_STROKE_CENTRE_QSNAP_ALL=1 restores the
+		// every-centre grid.
+		if ((sf & (STROKE_SNAP_VERT | STROKE_SNAP_HORZ)) || centre_q_all) {
+			cdx = floor(4.0 * cdx + 0.5) * 0.25;
+			cdy = floor(4.0 * cdy + 0.5) * 0.25;
+		}
+#if MSAA_SAMPLES == 1
+		if (lq_on)
+		{
+			u32 kc[2];
+			memcpy(kc, &src->cen[v * 2], sizeof(kc));
+			const LowqDirSlot* lce = lowq_dir_find(kc[0], kc[1], lq_mask, 0);
+			lowq_stroke_place(&cdx, &cdy, &odx, &ody, lq_n, W, axis != 0, fx, fy, sf,
+			                  lowq_vdir[2 * v], lowq_vdir[2 * v + 1], lce);
+		}
+		else
+#endif
+		if (snap_ok) stroke_snap_place(&cdx, &cdy, &odx, &ody, W, fx, fy, sf, hinted);
+		const double ndx = cdx + odx - Cx, ndy = cdy + ody - Cy;
+		out[v * 2]     = (float) (( By * ndx - Bx * ndy) / det);
+		out[v * 2 + 1] = (float) ((-Ay * ndx + Ax * ndy) / det);
+	}
+	unsigned n = src->n;
+	if (src->post != NULL) src->post(&out, &n);
+	if (out == NULL) return NULL;
+
+	if (ce != NULL)
+	{
+		free(ce->xy);
+		ce->gen = src->gen;
+		memcpy(ce->key, key, sizeof(key));
+		ce->xy = out;
+		ce->n = n;
+#if MSAA_SAMPLES == 1
+		ce->lq = lq_on;
+#endif
+		*out_n = n;
+#if MSAA_SAMPLES == 1
+		g_lowq_stroke_soup_next = lq_on;
+#endif
+		return out;
+	}
+	free(stroke_snap_scratch);
+	stroke_snap_scratch = out;
+	*out_n = n;
+#if MSAA_SAMPLES == 1
+	g_lowq_stroke_soup_next = lq_on;
+#endif
+	return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -3195,6 +4474,70 @@ void render_webgpu_draw_shape(WebGPURenderContext* ctx, size_t offset,
 	// effect until the next queue submit.
 	u32 packed_id = transform_id | (cxform_id << 16);
 	wgpuRenderPassEncoderDraw(ctx->render_pass, (u32)num_verts, 1, 0, packed_id);
+}
+
+// ---------------------------------------------------------------------------
+// render_webgpu_draw_morph — one morph-shape INSTANCE at its own ratio.
+// A DefineMorphShape has ONE vertex region (morph_start_offset) shared by every
+// instance. The old path lerped into that region at compose time with
+// queue writes, so when two instances of the same morph sat at different
+// ratios in one frame, every draw used the LAST writer's geometry (N's gold
+// pickups: coins collected 1-3 frames apart all streaked at one coin's ratio,
+// reading as streaks 2-3 frames late; s26 n-gold-streaks). Lerp per draw into
+// the per-frame dynamic vertex region instead, and give the morph's solid
+// fill colours their own dynamic colour slots so a colour/alpha morph is
+// per-instance too. Falls back to the shared region when the dynamic pools
+// are full (the old behaviour).
+// ---------------------------------------------------------------------------
+static inline void stage_dyn_verts(WebGPURenderContext* ctx, u32 vert_base,
+	const void* verts, u32 vcount);
+static inline void stage_dyn_color(WebGPURenderContext* ctx, u32 color_idx,
+	const float color[4]);
+void render_webgpu_draw_morph(WebGPURenderContext* ctx, size_t start_offset,
+	size_t num_verts, const u32* start_verts, const float* end_xy, float t,
+	u32 color_start, u32 color_count, const float* interp_colors,
+	u32 transform_id, u32 cxform_id)
+{
+	if (!ctx->renderer_ok || num_verts == 0) return;
+	num_verts = mask_stencil_vert_count(ctx, start_offset, num_verts);
+	if (ctx->dynamic_vertex_used + num_verts > MAX_DYNAMIC_VERTICES
+		|| (color_count > 0 && ctx->dynamic_rect_count + color_count > MAX_DYNAMIC_RECTS))
+	{
+		render_webgpu_draw_shape(ctx, start_offset, num_verts, transform_id, cxform_id);
+		return;
+	}
+	u32* verts = (u32*) malloc(num_verts * 4 * sizeof(u32));
+	if (verts == NULL) return;
+	u32 color_base = 0;
+	if (color_count > 0) {
+		color_base = ctx->dynamic_color_base + ctx->dynamic_rect_count;
+		ctx->dynamic_rect_count += color_count;
+		for (u32 c = 0; c < color_count; c++)
+			stage_dyn_color(ctx, color_base + c, &interp_colors[c * 4]);
+	}
+	for (size_t v = 0; v < num_verts; v++) {
+		union { float f; u32 u; } sx, sy, ix, iy;
+		sx.u = start_verts[v * 4 + 0];
+		sy.u = start_verts[v * 4 + 1];
+		ix.f = sx.f + t * (end_xy[v * 2 + 0] - sx.f);
+		iy.f = sy.f + t * (end_xy[v * 2 + 1] - sy.f);
+		u32 style_x = start_verts[v * 4 + 2];
+		u32 style_y = start_verts[v * 4 + 3];
+		if (color_count > 0 && (style_x & 0xFFu) == 0x00u) {
+			u32 ci = style_y & 0xFFFFu;
+			if (ci >= color_start && ci < color_start + color_count)
+				style_y = (style_y & 0xFFFF0000u) | ((color_base + (ci - color_start)) & 0xFFFFu);
+		}
+		verts[v * 4 + 0] = ix.u;
+		verts[v * 4 + 1] = iy.u;
+		verts[v * 4 + 2] = style_x;
+		verts[v * 4 + 3] = style_y;
+	}
+	u32 vert_base = ctx->dynamic_vertex_base + ctx->dynamic_vertex_used;
+	ctx->dynamic_vertex_used += (u32) num_verts;
+	stage_dyn_verts(ctx, vert_base, verts, (u32) num_verts);
+	free(verts);
+	render_webgpu_draw_shape(ctx, vert_base, num_verts, transform_id, cxform_id);
 }
 
 // ---------------------------------------------------------------------------
@@ -3234,6 +4577,14 @@ void render_webgpu_draw_rect(WebGPURenderContext* ctx,
 	float r, float g, float b, float a,      // fill color (0-1)
 	u32 transform_id, u32 cxform_id)
 {
+	render_webgpu_draw_rect_ex(ctx, x, y, w, h, r, g, b, a, transform_id, cxform_id, 0u);
+}
+
+void render_webgpu_draw_rect_ex(WebGPURenderContext* ctx,
+	float x, float y, float w, float h,
+	float r, float g, float b, float a,
+	u32 transform_id, u32 cxform_id, u32 style_flags)
+{
 	if (!ctx->renderer_ok) return;
 	if (ctx->dynamic_rect_count >= MAX_DYNAMIC_RECTS) return;
 	if (ctx->dynamic_vertex_used + 6 > MAX_DYNAMIC_VERTICES) return;
@@ -3254,16 +4605,22 @@ void render_webgpu_draw_rect(WebGPURenderContext* ctx,
 	x0.f = x;       y0.f = y;
 	x1.f = x + w;   y1.f = y + h;
 
-	u32 sx = 0x00;   // solid color fill
+#if MSAA_SAMPLES != 1
+	style_flags = 0u;   // the LOWQ exemption bit only exists at quality=low
+#endif
+	u32 sx = 0x00 | style_flags;   // solid color fill (+ LOWQ exemption bit)
 	u32 sy = color_idx;
 
+	// LOWQ outward rect (0x8000): tell vs_main which corner each vertex is.
+	u32 mx = (style_flags & 0x8000u) ? 0x2000u : 0u;
+	u32 my = (style_flags & 0x8000u) ? 0x4000u : 0u;
 	u32 verts[6][4] = {
-		{ x0.u, y0.u, sx, sy },  // top-left
-		{ x1.u, y0.u, sx, sy },  // top-right
-		{ x0.u, y1.u, sx, sy },  // bottom-left
-		{ x1.u, y0.u, sx, sy },  // top-right
-		{ x1.u, y1.u, sx, sy },  // bottom-right
-		{ x0.u, y1.u, sx, sy },  // bottom-left
+		{ x0.u, y0.u, sx, sy },            // top-left
+		{ x1.u, y0.u, sx | mx, sy },       // top-right
+		{ x0.u, y1.u, sx | my, sy },       // bottom-left
+		{ x1.u, y0.u, sx | mx, sy },       // top-right
+		{ x1.u, y1.u, sx | mx | my, sy },  // bottom-right
+		{ x0.u, y1.u, sx | my, sy },       // bottom-left
 	};
 
 	// Stage vertices into the dynamic area (flushed once in close_pass)
@@ -3271,6 +4628,73 @@ void render_webgpu_draw_rect(WebGPURenderContext* ctx,
 
 	// Issue draw call
 	render_webgpu_draw_shape(ctx, vert_base, 6, transform_id, cxform_id);
+}
+
+// ---------------------------------------------------------------------------
+// render_webgpu_draw_cov_runs: s29 w2-text-coverage-land. ONE draw for a batch
+// of pixel-aligned coverage runs (tag.c tf_cpu_cov_fill: Flash HIGH's
+// 4-sub-scanline / exact-x coverage rule for skewed AVM1 text). Each run is a
+// quad {x, y, w, h} in the transform slot's space; its colour is a per-VERTEX
+// colour slot (style_y), so a whole field's runs at up to 16 coverage levels x
+// N colours share one draw and n_pal colour slots, not one draw + slot per run
+// (the w1 prototype's MAX_DYNAMIC_RECTS blocker). All-or-nothing: returns 0
+// and draws nothing when the dynamic pools cannot hold the batch.
+// render_webgpu_dyn_room reports what is left so the caller can fall back to
+// its MSAA path BEFORE it commits a glyph to the batch.
+// ---------------------------------------------------------------------------
+void render_webgpu_dyn_room(WebGPURenderContext* ctx, u32* verts_left, u32* colors_left)
+{
+	u32 v = 0, c = 0;
+	if (ctx != NULL && ctx->renderer_ok) {
+		if (ctx->dynamic_vertex_used < MAX_DYNAMIC_VERTICES)
+			v = MAX_DYNAMIC_VERTICES - ctx->dynamic_vertex_used;
+		if (ctx->dynamic_rect_count < MAX_DYNAMIC_RECTS)
+			c = MAX_DYNAMIC_RECTS - ctx->dynamic_rect_count;
+	}
+	if (verts_left) *verts_left = v;
+	if (colors_left) *colors_left = c;
+}
+
+int render_webgpu_draw_cov_runs(WebGPURenderContext* ctx,
+	const float* xywh, const u16* pal_idx, u32 n_runs,
+	const float* pal_rgba, u32 n_pal,
+	u32 transform_id, u32 cxform_id)
+{
+	if (!ctx->renderer_ok) return 0;
+	if (n_runs == 0) return 1;
+	if (n_pal == 0 || xywh == NULL || pal_idx == NULL || pal_rgba == NULL) return 0;
+	const u32 nv = 6u * n_runs;
+	if (n_runs > MAX_DYNAMIC_VERTICES / 6u
+	    || ctx->dynamic_vertex_used + nv > MAX_DYNAMIC_VERTICES
+	    || ctx->dynamic_rect_count + n_pal > MAX_DYNAMIC_RECTS)
+		return 0;
+	u32* verts = (u32*)malloc((size_t)nv * 4 * sizeof(u32));
+	if (verts == NULL) return 0;
+	const u32 color_base = ctx->dynamic_color_base + ctx->dynamic_rect_count;
+	ctx->dynamic_rect_count += n_pal;
+	for (u32 i = 0; i < n_pal; i++)
+		stage_dyn_color(ctx, color_base + i, &pal_rgba[4 * i]);
+	for (u32 i = 0; i < n_runs; i++) {
+		union { float f; u32 u; } x0, y0, x1, y1;
+		x0.f = xywh[4 * i];                  y0.f = xywh[4 * i + 1];
+		x1.f = xywh[4 * i] + xywh[4 * i + 2]; y1.f = xywh[4 * i + 1] + xywh[4 * i + 3];
+		const u32 sy = color_base + (pal_idx[i] < n_pal ? pal_idx[i] : 0u);
+		u32* q = &verts[(size_t)i * 24];
+		const u32 vv[6][2] = { { x0.u, y0.u }, { x1.u, y0.u }, { x0.u, y1.u },
+		                       { x1.u, y0.u }, { x1.u, y1.u }, { x0.u, y1.u } };
+		for (int k = 0; k < 6; k++) {
+			q[4 * k + 0] = vv[k][0];
+			q[4 * k + 1] = vv[k][1];
+			q[4 * k + 2] = 0x00u;   // solid colour fill
+			q[4 * k + 3] = sy;
+		}
+	}
+	const u32 vert_base = ctx->dynamic_vertex_base + ctx->dynamic_vertex_used;
+	ctx->dynamic_vertex_used += nv;
+	stage_dyn_verts(ctx, vert_base, verts, nv);
+	free(verts);
+	render_webgpu_draw_shape(ctx, vert_base, nv, transform_id, cxform_id);
+	return 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -3374,6 +4798,8 @@ static void pop_mask_level(WebGPURenderContext* ctx)
 // ---------------------------------------------------------------------------
 // render_webgpu_draw_tris — arbitrary solid-color triangles (for Drawing API)
 // ---------------------------------------------------------------------------
+// s30 w2-lowq-land: OR-ed into the soup's style.x by render_webgpu_draw_text_tris.
+static u32 g_draw_tris_style_or = 0;
 void render_webgpu_draw_tris(WebGPURenderContext* ctx,
 	const float* xy_pairs, u32 vertex_count,   // pre-tessellated triangle verts in twips
 	float r, float g, float b, float a,        // fill color (0-1)
@@ -3396,7 +4822,14 @@ void render_webgpu_draw_tris(WebGPURenderContext* ctx,
 	ctx->dynamic_vertex_used += vertex_count;
 
 	// Build vertex data: { float x, float y, u32 style_x, u32 style_y } per vertex
-	u32 sx = 0x00;   // solid color fill
+	// s30 w2-lowq-land: style bit 16 (LOW only, set by render_webgpu_draw_text_tris)
+	// marks a pre-tessellated glyph / text soup; the LOW vertex tie bias
+	// (LOWQ_SNAP_X / LOWQ_SNAP_Y) skips it. Drawing-API soups take the bias.
+	u32 sx = g_draw_tris_style_or;   // solid color fill
+#if MSAA_SAMPLES == 1
+	if (g_lowq_stroke_soup_next) sx |= lowq_stroke_tie_bit();
+#endif
+	g_lowq_stroke_soup_next = 0;
 	u32 sy = color_idx;
 	u32* verts = (u32*)malloc(vertex_count * 4 * sizeof(u32));
 	for (u32 i = 0; i < vertex_count; i++) {
@@ -3415,6 +4848,21 @@ void render_webgpu_draw_tris(WebGPURenderContext* ctx,
 
 	// Issue draw call
 	render_webgpu_draw_shape(ctx, vert_base, vertex_count, transform_id, cxform_id);
+}
+
+// s30 w2-lowq-land: render_webgpu_draw_tris for glyph / text-furniture soups.
+// At LOW it tags the soup with style bit 16, which exempts it from the LOW
+// vertex tie bias (text keeps the GPU centre rule; text rows moved away from
+// their FP32 goldens under the bias). Identical to render_webgpu_draw_tris at HIGH.
+void render_webgpu_draw_text_tris(WebGPURenderContext* ctx,
+	const float* xy_pairs, u32 vertex_count, float r, float g, float b, float a,
+	u32 transform_id, u32 cxform_id)
+{
+#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+	g_draw_tris_style_or = 0x10000u;
+#endif
+	render_webgpu_draw_tris(ctx, xy_pairs, vertex_count, r, g, b, a, transform_id, cxform_id);
+	g_draw_tris_style_or = 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -3451,6 +4899,7 @@ void render_webgpu_draw_gradient_tris(WebGPURenderContext* ctx,
 	const u8* gradient_ramp, const float* gradient_matrix,
 	u32 transform_id, u32 cxform_id)
 {
+	g_lowq_stroke_soup_next = 0;   // s30 w2-lowq-land
 	if (!ctx->renderer_ok || vertex_count == 0 || xy_pairs == NULL) return;
 	if (ctx->dynamic_gradient_used >= ctx->dynamic_gradient_capacity) return;
 	if (ctx->dynamic_vertex_used + vertex_count > MAX_DYNAMIC_VERTICES)
@@ -3509,7 +4958,14 @@ void render_webgpu_draw_gradient_tris(WebGPURenderContext* ctx,
 	u32 sx = (u32)gradient_type | ((u32)spread_mode << 8) | ((u32)interpolation << 10);
 
 	// Style Y: gradient_id in lower 16, focal_encoded in upper 16
-	u16 focal_encoded = (u16)(focal_ratio * 16384.0f + 32768.0f);
+	// Fixed8 focal ratios are exact in 1/16384 units; the +-0.98 clamp is
+	// applied in f32 in the shader, as Ruffle's wgpu backend does (lib.rs
+	// `focal_point.to_f32().clamp(-0.98, 0.98)`). Clamping to 0.98 here first
+	// encoded 0.97998 (16056/16384).
+	float focal_enc_src = focal_ratio;
+	if (focal_enc_src > 1.99f) focal_enc_src = 1.99f;
+	if (focal_enc_src < -1.99f) focal_enc_src = -1.99f;
+	u16 focal_encoded = (u16)(focal_enc_src * 16384.0f + 32768.0f);
 	u32 sy = (u32)grad_id | ((u32)focal_encoded << 16);
 
 	u32* verts = (u32*)malloc(vertex_count * 4 * sizeof(u32));
@@ -3705,6 +5161,7 @@ void render_webgpu_draw_bitmap_tris(WebGPURenderContext* ctx,
 	const float* user_matrix6, int repeat, int smooth,
 	u32 transform_id, u32 cxform_id)
 {
+	g_lowq_stroke_soup_next = 0;   // s30 w2-lowq-land
 	if (!ctx->renderer_ok || vertex_count == 0 || xy_pairs == NULL) return;
 	if (argb_pixels == NULL || src_w == 0 || src_h == 0) return;
 	if (!render_webgpu_fit_dynamic_bitmap(ctx, src_w, src_h)) return;
@@ -3918,6 +5375,8 @@ void render_webgpu_set_blend_mode(WebGPURenderContext* ctx, u8 blend_mode)
 		case 6: pipeline = ctx->blend_darken_pipeline; break;
 		case 8: pipeline = ctx->blend_add_pipeline; break;
 		case 9: pipeline = ctx->blend_subtract_pipeline; break;
+		case 11: pipeline = ctx->blend_alpha_pipeline; break;
+		case 12: pipeline = ctx->blend_erase_pipeline; break;
 		default:
 			// Normal or unsupported — and this is also how the display loops
 			// UNDO a blend mode (`set_blend_mode(context, 0)`), so it has to
@@ -4140,7 +5599,7 @@ void render_webgpu_upload_bitmap(WebGPURenderContext* ctx, const u8* pixels,
 	// vertices are not in the vertex buffer either (it is uploaded once from
 	// the root's shape_data), and the bitmap index baked into a child's fill
 	// style is movie-local. The whole feature is per-movie render tables --
-	// SWFRecompDocs/status/child-embedded-asset-lookup.md, section
+	// SWFRecomp-CC-history:SWFRecompDocs/status/child-embedded-asset-lookup.md, section
 	// "Half B: what it actually needs".
 	if (ctx->current_bitmap >= ctx->bitmap_count) return;
 
@@ -4298,6 +5757,17 @@ void render_webgpu_compose_text_transforms(WebGPURenderContext* ctx,
 
 		float composed[16];
 		mat4_multiply(composed, place_xform, glyph_xform);
+		// Whole-twip glyph translation, as tag.c tag_text_glyph_compose
+		// (Ruffle `Matrix * Matrix` rounds the composed tx/ty).
+		{
+			float tx = place_xform[0] * glyph_xform[12] + place_xform[4] * glyph_xform[13];
+			float ty = place_xform[1] * glyph_xform[12] + place_xform[5] * glyph_xform[13];
+			if (fabsf(tx) < 2.0e9f && fabsf(ty) < 2.0e9f)
+			{
+				composed[12] = rintf(tx) + place_xform[12];
+				composed[13] = rintf(ty) + place_xform[13];
+			}
+		}
 
 		// Write composed transform to the GPU buffer at the glyph's slot
 		xform_slot_write(ctx, glyph_xform_id, composed);
@@ -4436,7 +5906,14 @@ static const char* blur_wgsl =
 	"  return out;\n"
 	"}\n"
 	"\n"
-	"@fragment fn fs_main(@location(0) uv: vec2f) -> @location(0) vec4f {\n"
+	"fn texel(ip: vec2i) -> vec4f {\n"
+	"  let dims = vec2i(textureDimensions(in_tex));\n"
+	"  let inside = all(ip >= vec2i(0)) && all(ip < dims);\n"
+	"  if (!inside && params.border > 0.5) { return vec4f(0.0); }\n"
+	"  return textureLoad(in_tex, clamp(ip, vec2i(0), dims - vec2i(1)), 0);\n"
+	"}\n"
+	"\n"
+"@fragment fn fs_main(@location(0) uv: vec2f) -> @location(0) vec4f {\n"
 	"  let step = params.direction * params.texel_size;\n"
 	// Integer texel shift (0 except on a shifted run's first H / first V pass):
 	// out(x) = blur(in)(x + shift). A whole-texel move keeps the paired linear
@@ -4459,12 +5936,26 @@ static const char* blur_wgsl =
 	// The last pair, fused into one sample: last_offset/last_weight are chosen
 	// so texel m lands on weight 1 and texel m+1 on first_weight.
 	"  total += tap(base + step * (params.m2 + params.last_offset)) * params.last_weight;\n"
+	// s27 w1-applyfilter-tail PROTOTYPE (variant B): a pure BlurFilter run
+	// (params.shift_pad = 1: render_webgpu_set_blur_exact, one-shot)
+	// reads every tap with textureLoad, so a pass is floor(sum / size) like the
+	// CPU applyFilter model and Flash's blur_pass_scaling golden (display row ==
+	// applyFilter row). The paired linear taps above leak the sampler's 8-bit
+	// subtexel weights into the sum.
+	"  if (params.shift_pad > 0.5) {\n"
+	"    let p = vec2i(floor(uv_s * vec2f(textureDimensions(in_tex))));\n"
+	"    let d = vec2i(params.direction);\n"
+	"    let mi = i32(params.m);\n"
+	"    var c2 = vec4f(0.0);\n"
+	"    for (var t = -mi; t <= mi; t = t + 1) { c2 += texel(p + d * t); }\n"
+	"    total = c2 + (texel(p - d * (mi + 1)) + texel(p + d * (mi + 1))) * params.first_weight;\n"
+	"  }\n"
 	"  var result = total / params.full_size;\n"
 	"  if (params.full_size > 1.0) {\n"
-	// Imitate FP's fixed-point accumulator (ruffle blur.wgsl does the same).
+	// Imitate FP's fixed-point accumulator (ruffle render/wgpu/shaders/filter/blur.wgsl does the same).
 	// Skipped for the full_size<=1 identity pass, where an 8-bit round-trip
 	// through floor() could shave a level off an already-exact copy.
-	"    result = floor(result * 255.0) / 255.0;\n"
+	"    result = floor(result * 255.0 + params.shift_pad * 0.0005) / 255.0;\n"
 	"  }\n"
 	"  result = clamp(result * params.strength, vec4f(0.0), vec4f(1.0));\n"
 	"  if (params.colorize > 0.5) {\n"
@@ -4502,10 +5993,16 @@ static const char* composite_wgsl =
 	"\n"
 	"@fragment fn fs_main(@location(0) uv: vec2f) -> @location(0) vec4f {\n"
 	"  let ga = select(1.0, params.offset_and_mode.w, params.offset_and_mode.w > 0.0);\n"
-	"  let c = textureSample(in_tex, in_samp, uv) * ga;\n"
+	"  let raw = textureSample(in_tex, in_samp, uv);\n"
+	"  let c = raw * ga;\n"
 	"  let a_tinted = c.a * params.tint.a;\n"
 	"  let tinted = vec4f(params.tint.rgb * a_tinted, a_tinted);\n"
-	"  return select(c, tinted, params.offset_and_mode.z > 0.5);\n"
+	// s27 w2b: z > 1.5 = group ALPHA ROW, a' = clamp(a*ga + tint.a) on the
+	// unpremultiplied group (an empty texel stays empty).
+	"  let a_row = clamp(raw.a * ga + params.tint.a, 0.0, 1.0);\n"
+	"  let rowed = select(vec4f(0.0), raw * (a_row / max(raw.a, 1e-6)), raw.a > 0.0);\n"
+	"  return select(select(c, tinted, params.offset_and_mode.z > 0.5), rowed,\n"
+	"                params.offset_and_mode.z > 1.5);\n"
 	"}\n";
 
 // Flash's glow/drop-shadow/bevel filters do not simply draw a blurred copy
@@ -4587,7 +6084,7 @@ static const char* compose_wgsl =
 	"        color = color * alpha * dest.a + dest * (1.0 - alpha);\n"
 	"      } else {\n"
 	// Intentionally the same as knockout for inner; outer differs. Flash quirk,
-	// documented in ruffle glow.wgsl.
+	// documented in ruffle render/wgpu/shaders/filter/glow.wgsl.
 	"        color = color * alpha * dest.a;\n"
 	"      }\n"
 	"    } else {\n"
@@ -4974,7 +6471,8 @@ void render_webgpu_ensure_filter_resources(WebGPURenderContext* ctx)
 			"@fragment fn fs_main(@location(0) uv: vec2f) -> @location(0) vec4f {\n"
 			"  let c = textureSample(maskee_tex, in_samp, uv);\n"
 			"  let m = textureSample(mask_tex, in_samp, uv);\n"
-			"  return c * m.a;\n"
+			"  let a8 = round(m.a * 255.0);\n"
+			"  return floor(round(c * 255.0) * a8 / 256.0) / 255.0;\n"
 			"}\n";
 
 		WGPUShaderModule am_sm = create_shader(ctx->device, alpha_mask_wgsl,
@@ -5011,7 +6509,7 @@ void render_webgpu_ensure_filter_resources(WebGPURenderContext* ctx)
 // (0,0,0,0) and draws into with SrcAlpha/OneMinusSrcAlpha — so it comes out
 // PREMULTIPLIED, exactly ruffle's layer surface.
 
-static int blend_mode_is_trivial_layer(u8 m) { return m == 4 || m == 8 || m == 9; }
+static int blend_mode_is_trivial_layer(u8 m) { return m == 2 || m == 4 || m == 8 || m == 9; }
 static int blend_mode_is_complex(u8 m)
 {
 	return m == 3 || m == 5 || m == 6 || m == 7 || m == 10 || m == 13 || m == 14;
@@ -5044,6 +6542,16 @@ static const char* blend_shader_wgsl_head =
 	"@group(0) @binding(0) var parent_tex: texture_2d<f32>;\n"
 	"@group(0) @binding(1) var current_tex: texture_2d<f32>;\n"
 	"@group(0) @binding(2) var tex_samp: sampler;\n"
+	// s27 w2b: the group alpha row (composite_wgsl's layout: offset_and_mode.w =
+	// m (0 = 1), .z > 1.5 = with offset tint.a). All zero = untouched.
+	"struct GroupParams { offset_and_mode: vec4f, tint: vec4f }\n"
+	"@group(0) @binding(3) var<uniform> gparams: GroupParams;\n"
+	"fn group_row(raw: vec4f) -> vec4f {\n"
+	"  let ga = select(1.0, gparams.offset_and_mode.w, gparams.offset_and_mode.w > 0.0);\n"
+	"  let a_row = clamp(raw.a * ga + gparams.tint.a, 0.0, 1.0);\n"
+	"  let rowed = select(vec4f(0.0), raw * (a_row / max(raw.a, 1e-6)), raw.a > 0.0);\n"
+	"  return select(raw * ga, rowed, gparams.offset_and_mode.z > 1.5);\n"
+	"}\n"
 	"\n"
 	"struct VSOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f }\n"
 	"\n"
@@ -5074,7 +6582,7 @@ static const char* blend_shader_wgsl_head =
 static const char* blend_shader_wgsl_frag =
 	"@fragment fn %s(@location(0) uv: vec2f) -> @location(0) vec4f {\n"
 	"  let dst = textureSample(parent_tex, tex_samp, uv);\n"
-	"  let src = textureSample(current_tex, tex_samp, uv);\n"
+	"  let src = group_row(textureSample(current_tex, tex_samp, uv));\n"
 	"  if (src.a > 0.0) {\n"
 	"    if (dst.a > 0.0) {\n"
 	"      let s = src.rgb / src.a;\n"
@@ -5140,7 +6648,7 @@ static void render_webgpu_ensure_blend_resources(WebGPURenderContext* ctx)
 	}
 
 	// --- Trivial layer composites: composite_pipeline with a different blend
-	//     state. Colour factors from ruffle blend.rs:76-105; alpha is OVER on all
+	//     state. Colour factors from ruffle render/wgpu/src/blend.rs:76-105; alpha is OVER on all
 	//     three, so an opaque backdrop stays opaque. ---
 	{
 		WGPUShaderModule sm = create_shader(ctx->device, composite_wgsl, "blend_layer_shader");
@@ -5185,8 +6693,9 @@ static void render_webgpu_ensure_blend_resources(WebGPURenderContext* ctx)
 			{ 4, WGPUBlendFactor_OneMinusSrc, WGPUBlendOperation_Add,             "blend_layer_screen" },
 			{ 8, WGPUBlendFactor_One,         WGPUBlendOperation_Add,             "blend_layer_add" },
 			{ 9, WGPUBlendFactor_One,         WGPUBlendOperation_ReverseSubtract, "blend_layer_subtract" },
+			{ 2, WGPUBlendFactor_OneMinusSrcAlpha, WGPUBlendOperation_Add,         "blend_layer_layer" },
 		};
-		for (int i = 0; i < 3; i++)
+		for (int i = 0; i < 4; i++)
 		{
 			WGPUBlendState bs = {0};
 			bs.color.srcFactor = WGPUBlendFactor_One;
@@ -5205,7 +6714,7 @@ static void render_webgpu_ensure_blend_resources(WebGPURenderContext* ctx)
 
 	// --- Complex blends: one pipeline per mode, no hardware blending. ---
 	{
-		WGPUBindGroupLayoutEntry entries[3] = {0};
+		WGPUBindGroupLayoutEntry entries[4] = {0};
 		entries[0].binding = 0;
 		entries[0].visibility = WGPUShaderStage_Fragment;
 		entries[0].texture.sampleType = WGPUTextureSampleType_Float;
@@ -5217,10 +6726,15 @@ static void render_webgpu_ensure_blend_resources(WebGPURenderContext* ctx)
 		entries[2].binding = 2;
 		entries[2].visibility = WGPUShaderStage_Fragment;
 		entries[2].sampler.type = WGPUSamplerBindingType_Filtering;
+		// s27 w2b: group alpha row (blend_params_buf zeros = none).
+		entries[3].binding = 3;
+		entries[3].visibility = WGPUShaderStage_Fragment;
+		entries[3].buffer.type = WGPUBufferBindingType_Uniform;
+		entries[3].buffer.minBindingSize = 32;
 
 		WGPUBindGroupLayoutDescriptor bgl_desc = {0};
 		bgl_desc.label = WGPU_LABEL("blend_shader_bgl");
-		bgl_desc.entryCount = 3;
+		bgl_desc.entryCount = 4;
 		bgl_desc.entries = entries;
 		ctx->blend_shader_bgl = wgpuDeviceCreateBindGroupLayout(ctx->device, &bgl_desc);
 
@@ -5311,9 +6825,75 @@ void render_webgpu_capture_backdrop(WebGPURenderContext* ctx, u8 blend_mode)
 	wgpuCommandEncoderCopyTextureToTexture(ctx->encoder, &src, &dst, &extent);
 }
 
+// s27 w2-layer-alpha-group: Flash renders a blendMode = LAYER object as a
+// TRANSPARENCY GROUP: its subtree is composited opaquely into the group, and
+// the object's (concatenated) alpha multiplier is applied ONCE to the group
+// at the composite. Flash Player 32 oracle, n3_layer_alpha: two overlapping
+// opaque rects in a 50% LAYER clip read (128,128,255) at the overlap, the
+// blue alone, where the per-child model (and Ruffle) shows red under blue
+// (127,63,191). tag.c / avm2_display.c strip that multiplier from the
+// subtree's colour transforms and hand it here just before the composite.
+// composite_wgsl's params.w is the group alpha (premultiplied: rgb AND a
+// scale), so the LAYER pipelines' over blend gives dst*(1 - a*ga) + c*ga.
+//
+// s27 w2b-group-alpha-triggers: the pending value is a general alpha ROW
+// a' = a*m + o (Flash Player 32: an alpha OFFSET on a LAYER also groups,
+// n3g_layer_aadd), and every blend group (not only LAYER) and the filter
+// layer consume it (n3g_multiply, n3g_filter_cm group in Flash).
+static float g_group_alpha_pending = 1.0f;
+static float g_group_alpha_offset_pending = 0.0f;
+
+void render_webgpu_set_group_alpha(WebGPURenderContext* ctx, float group_alpha)
+{
+	(void) ctx;
+	g_group_alpha_pending = group_alpha;
+	g_group_alpha_offset_pending = 0.0f;
+}
+
+void render_webgpu_set_group_alpha_row(WebGPURenderContext* ctx, float m, float o)
+{
+	(void) ctx;
+	g_group_alpha_pending = m;
+	g_group_alpha_offset_pending = o;
+}
+
+// Consume the pending group alpha; returns a value in (0, 1) or 1 (= none).
+// *o_out (may be NULL) receives the pending offset (0 = none); an offset
+// forces the row path even at m == 1.
+static float take_group_alpha_row(float* o_out)
+{
+	float ga = g_group_alpha_pending;
+	float o = g_group_alpha_offset_pending;
+	g_group_alpha_pending = 1.0f;
+	g_group_alpha_offset_pending = 0.0f;
+	if (!(ga > 0.0f)) { o = 0.0f; ga = 1.0f; }
+	if (ga > 1.0f) ga = 1.0f;
+	if (o_out != NULL) *o_out = o;
+	return ga;
+}
+
+// Whether a taken (ga, o) is a real group alpha.
+static inline int group_row_active(float ga, float o) { return ga < 1.0f || o != 0.0f; }
+
+// The params binding for a composite with group alpha row (ga, o): its own
+// filter-ring slot (a queue write to the shared, permanently zero
+// blend_params_buf would land on EVERY composite of the frame). o == 0 keeps
+// the s27 multiplier-only encoding byte-for-byte.
+static void group_alpha_row_params(WebGPURenderContext* ctx, float ga, float o,
+                                   WGPUBindGroupEntry* e)
+{
+	float params[8] = { 0.0f, 0.0f, o != 0.0f ? 2.0f : 0.0f, ga, 0.0f, 0.0f, 0.0f, o };
+	e->buffer = ctx->filter_uniform_ring;
+	e->offset = filter_uniform_push(ctx, params, 32);
+	e->size = 32;
+}
+
 // Composite the layer in filter_tex_a onto the resumed main pass.
 void render_webgpu_composite_blend(WebGPURenderContext* ctx, u8 blend_mode, u32 stencil_ref)
 {
+	float group_off = 0.0f;
+	float group_alpha = take_group_alpha_row(&group_off);
+	int group_row = group_row_active(group_alpha, group_off);
 	if (!ctx->renderer_ok) return;
 	render_webgpu_ensure_blend_resources(ctx);
 
@@ -5323,16 +6903,21 @@ void render_webgpu_composite_blend(WebGPURenderContext* ctx, u8 blend_mode, u32 
 	if (blend_mode_is_complex(blend_mode))
 	{
 		pipeline = ctx->blend_shader_pipeline[blend_mode];
-		WGPUBindGroupEntry e[3] = {0};
+		WGPUBindGroupEntry e[4] = {0};
 		e[0].binding = 0;
 		e[0].textureView = ctx->filter_view_b;   // backdrop ("parent")
 		e[1].binding = 1;
 		e[1].textureView = ctx->filter_view_a;   // this object's layer ("current")
 		e[2].binding = 2;
 		e[2].sampler = ctx->filter_sampler;
+		e[3].binding = 3;
+		e[3].buffer = ctx->blend_params_buf;
+		e[3].size = 32;
+		if (group_row)   // s27 w2b: a complex blend group's alpha
+			group_alpha_row_params(ctx, group_alpha, group_off, &e[3]);
 		WGPUBindGroupDescriptor bd = {0};
 		bd.layout = ctx->blend_shader_bgl;
-		bd.entryCount = 3;
+		bd.entryCount = 4;
 		bd.entries = e;
 		bg = wgpuDeviceCreateBindGroup(ctx->device, &bd);
 	}
@@ -5347,6 +6932,8 @@ void render_webgpu_composite_blend(WebGPURenderContext* ctx, u8 blend_mode, u32 
 		e[2].binding = 2;
 		e[2].buffer = ctx->blend_params_buf;
 		e[2].size = 32;
+		if (group_row)   // s27: LAYER; w2b: every trivial blend group too
+			group_alpha_row_params(ctx, group_alpha, group_off, &e[2]);
 		WGPUBindGroupDescriptor bd = {0};
 		bd.layout = ctx->composite_bgl;
 		bd.entryCount = 3;
@@ -5379,6 +6966,351 @@ void render_webgpu_composite_blend(WebGPURenderContext* ctx, u8 blend_mode, u32 
 	wgpuBindGroupRelease(bg);
 }
 
+// --- s25 w2 exact layer groups: a child layer NESTED in the open offscreen ---
+//
+// Flash/Ruffle apply ALPHA (11) / ERASE (12) to the child's OWN composite
+// (ruffle render/wgpu/src/surface.rs: the child is drawn into its own surface,
+// then shaders/blend/{alpha,erase}.wgsl writes `parent * src.a` /
+// `parent * (1 - src.a)` into the nearest LAYER, discarding where src.a == 0).
+// The per-draw pipelines (blend_alpha/erase_pipeline) match that only when the
+// child's draws do not overlap. begin_child_layer ends the open offscreen pass
+// (the LAYER group, or a filter/blend layer that a LAYER child sits in), swaps
+// a child texture set (child_layers[level]) in for filter_tex_a/msaa/ds and
+// opens a fresh cleared offscreen pass on it; end_child_layer closes it, swaps
+// back, resumes the parent offscreen with loadOp=Load and composites the child
+// layer with one fullscreen quad. Mode 2 (a LAYER nested in an offscreen) uses
+// premultiplied over. Up to CHILD_LAYER_MAX levels, each nested directly in
+// the previous one: when the open offscreen is not the outermost one or our
+// own innermost child layer, with a padded filter capture open, or with the
+// stack full, begin returns 0 and the caller keeps the per-draw model.
+#define CHILD_SWAP(T, a, b) do { T t_ = (a); (a) = (b); (b) = t_; } while (0)
+
+static const char* child_layer_wgsl =
+	"@group(0) @binding(0) var in_tex: texture_2d<f32>;\n"
+	"@group(0) @binding(1) var in_samp: sampler;\n"
+	"struct VSOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f }\n"
+	"@vertex fn vs_main(@builtin(vertex_index) vi: u32) -> VSOut {\n"
+	"  var positions = array<vec2f, 6>(\n"
+	"    vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0),\n"
+	"    vec2f(-1.0, 1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0)\n"
+	"  );\n"
+	"  var uvs = array<vec2f, 6>(\n"
+	"    vec2f(0.0, 1.0), vec2f(1.0, 1.0), vec2f(0.0, 0.0),\n"
+	"    vec2f(0.0, 0.0), vec2f(1.0, 1.0), vec2f(1.0, 0.0)\n"
+	"  );\n"
+	"  var out: VSOut;\n"
+	"  out.pos = vec4f(positions[vi], 0.0, 1.0);\n"
+	"  out.uv = uvs[vi];\n"
+	"  return out;\n"
+	"}\n"
+	// alpha.wgsl / erase.wgsl: `if (src.a > 0.0) { ... } else { discard; }`
+	"@fragment fn fs_alpha_erase(@location(0) uv: vec2f) -> @location(0) vec4f {\n"
+	"  let c = textureSample(in_tex, in_samp, uv);\n"
+	"  if (c.a <= 0.0) { discard; }\n"
+	"  return c;\n"
+	"}\n"
+	"@fragment fn fs_over(@location(0) uv: vec2f) -> @location(0) vec4f {\n"
+	"  return textureSample(in_tex, in_samp, uv);\n"
+	"}\n";
+
+#define CHILD_LAYER_MAX ((int) (sizeof(((WebGPURenderContext*)0)->child_layers) / sizeof(((WebGPURenderContext*)0)->child_layers[0])))
+
+static int ensure_child_layer_resources(WebGPURenderContext* ctx, int level)
+{
+	render_webgpu_ensure_filter_resources(ctx);
+	render_webgpu_ensure_blend_resources(ctx);
+	struct WebGPUChildLayerSet* cs = &ctx->child_layers[level];
+	if (cs->tex == NULL)
+	{
+		WGPUTextureDescriptor td = {0};
+		td.label = WGPU_LABEL("child_layer_tex");
+		td.dimension = WGPUTextureDimension_2D;
+		td.size = (WGPUExtent3D){(u32)ctx->width, (u32)ctx->height, 1};
+		td.format = ctx->surface_format;
+		td.mipLevelCount = 1;
+		td.sampleCount = 1;
+		td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding
+		         | WGPUTextureUsage_CopyDst | WGPUTextureUsage_CopySrc;
+		cs->tex = wgpuDeviceCreateTexture(ctx->device, &td);
+		td.label = WGPU_LABEL("child_layer_msaa");
+		td.sampleCount = MSAA_SAMPLES;
+		td.usage = WGPUTextureUsage_RenderAttachment;
+		cs->msaa = wgpuDeviceCreateTexture(ctx->device, &td);
+		td.label = WGPU_LABEL("child_layer_ds");
+		td.format = WGPUTextureFormat_Depth24PlusStencil8;
+		cs->ds = wgpuDeviceCreateTexture(ctx->device, &td);
+		WGPUTextureViewDescriptor vd = {0};
+		vd.mipLevelCount = 1;
+		vd.arrayLayerCount = 1;
+		cs->view = wgpuTextureCreateView(cs->tex, &vd);
+		cs->msaa_view = wgpuTextureCreateView(cs->msaa, NULL);
+		cs->ds_view = wgpuTextureCreateView(cs->ds, &vd);
+	}
+	if (ctx->child_layer_pipeline[0] != NULL) return cs->view != NULL;
+
+	// Bindings 0/1 of composite_bgl (binding 2, the params buffer, is unused).
+	WGPUShaderModule sm = create_shader(ctx->device, child_layer_wgsl, "child_layer_shader");
+	WGPUColorTargetState ct = {0};
+	ct.format = ctx->surface_format;
+	ct.writeMask = WGPUColorWriteMask_All;
+	WGPUFragmentState fs = {0};
+	fs.module = sm;
+	fs.targetCount = 1;
+	fs.targets = &ct;
+	WGPUDepthStencilState ds = {0};
+	ds.format = WGPUTextureFormat_Depth24PlusStencil8;
+	ds.depthWriteEnabled = 0;
+	ds.depthCompare = WGPUCompareFunction_Always;
+	ds.stencilFront.compare = WGPUCompareFunction_Equal;
+	ds.stencilFront.failOp = WGPUStencilOperation_Keep;
+	ds.stencilFront.depthFailOp = WGPUStencilOperation_Keep;
+	ds.stencilFront.passOp = WGPUStencilOperation_Keep;
+	ds.stencilBack = ds.stencilFront;
+	ds.stencilReadMask = 0xFF;
+	ds.stencilWriteMask = 0x00;
+	WGPURenderPipelineDescriptor rpd = {0};
+	rpd.layout = ctx->composite_pipeline_layout;
+	rpd.vertex.module = sm;
+	rpd.vertex.entryPoint = WGPU_LABEL("vs_main");
+	rpd.fragment = &fs;
+	rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+	rpd.multisample.count = MSAA_SAMPLES;
+	rpd.multisample.mask = 0xFFFFFFFF;
+	rpd.depthStencil = &ds;
+	for (int k = 0; k < 3; k++)
+	{
+		// 0 = ALPHA: dst *= src.a; 1 = ERASE: dst *= 1 - src.a (colour AND
+		// alpha); 2 = LAYER: premultiplied over.
+		WGPUBlendState bs = {0};
+		bs.color.srcFactor = k == 2 ? WGPUBlendFactor_One : WGPUBlendFactor_Zero;
+		bs.color.dstFactor = k == 0 ? WGPUBlendFactor_SrcAlpha : WGPUBlendFactor_OneMinusSrcAlpha;
+		bs.color.operation = WGPUBlendOperation_Add;
+		bs.alpha = bs.color;
+		ct.blend = &bs;
+		fs.entryPoint = k == 2 ? WGPU_LABEL("fs_over") : WGPU_LABEL("fs_alpha_erase");
+		rpd.label = WGPU_LABEL(k == 0 ? "child_layer_alpha" : k == 1 ? "child_layer_erase" : "child_layer_over");
+		ctx->child_layer_pipeline[k] = wgpuDeviceCreateRenderPipeline(ctx->device, &rpd);
+	}
+	wgpuShaderModuleRelease(sm);
+	return ctx->child_layer_pipeline[0] != NULL && cs->view != NULL;
+}
+
+// LIFO: level L's set holds the PARENT's textures while L is open.
+static void child_layer_swap(WebGPURenderContext* ctx, int level)
+{
+	struct WebGPUChildLayerSet* cs = &ctx->child_layers[level];
+	CHILD_SWAP(WGPUTexture, ctx->filter_tex_a, cs->tex);
+	CHILD_SWAP(WGPUTextureView, ctx->filter_view_a, cs->view);
+	CHILD_SWAP(WGPUTexture, ctx->filter_msaa_texture, cs->msaa);
+	CHILD_SWAP(WGPUTextureView, ctx->filter_msaa_view, cs->msaa_view);
+	CHILD_SWAP(WGPUTexture, ctx->filter_ds_texture, cs->ds);
+	CHILD_SWAP(WGPUTextureView, ctx->filter_ds_view, cs->ds_view);
+}
+
+int render_webgpu_begin_child_layer(WebGPURenderContext* ctx)
+{
+	if (!ctx->renderer_ok || ctx->render_pass == NULL) return 0;
+	int level = ctx->child_layer_open;
+	// The open offscreen must be the outermost one or a child layer of ours:
+	// any other nesting (a filter/blend offscreen opened INSIDE a child layer)
+	// is not on this stack.
+	if (level >= CHILD_LAYER_MAX || ctx->offscreen_depth != 1 + level
+	    || ctx->filter_pad != 0) return 0;
+	if (!ensure_child_layer_resources(ctx, level)) return 0;
+	wgpuRenderPassEncoderEnd(ctx->render_pass);
+	wgpuRenderPassEncoderRelease(ctx->render_pass);
+	ctx->render_pass = NULL;
+	child_layer_swap(ctx, level);
+	int saved_pad_request = ctx->filter_pad_request;
+	ctx->filter_pad_request = 0;
+	render_webgpu_begin_offscreen_pass(ctx);   // clears; offscreen_depth -> 2; parks clip
+	ctx->filter_pad_request = saved_pad_request;
+	ctx->child_layer_open = level + 1;
+	return 1;
+}
+
+void render_webgpu_end_child_layer(WebGPURenderContext* ctx, u8 blend_mode)
+{
+	float group_off = 0.0f;
+	float group_alpha = take_group_alpha_row(&group_off);
+	if (!ctx->renderer_ok || ctx->child_layer_open <= 0) return;
+	int level = --ctx->child_layer_open;
+	render_webgpu_end_offscreen_pass(ctx);      // offscreen_depth -> parent; un-parks clip
+	child_layer_swap(ctx, level);
+
+	// Resume the parent offscreen (its colour AND its stencil: begin_offscreen
+	// stores the stencil so a clip open around this child survives the break).
+	WGPURenderPassColorAttachment color_att = {0};
+	color_att.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+#if MSAA_SAMPLES == 1
+	color_att.view = ctx->filter_view_a;
+	color_att.resolveTarget = NULL;
+#else
+	color_att.view = ctx->filter_msaa_view;
+	color_att.resolveTarget = ctx->filter_view_a;
+#endif
+	color_att.loadOp = WGPULoadOp_Load;
+	color_att.storeOp = WGPUStoreOp_Store;
+	WGPURenderPassDepthStencilAttachment ds_att = {0};
+	ds_att.view = ctx->filter_ds_view;
+	ds_att.depthLoadOp = WGPULoadOp_Clear;
+	ds_att.depthStoreOp = WGPUStoreOp_Discard;
+	ds_att.depthClearValue = 1.0f;
+	ds_att.stencilLoadOp = WGPULoadOp_Load;
+	ds_att.stencilStoreOp = WGPUStoreOp_Store;
+	WGPURenderPassDescriptor rp_desc = {0};
+	rp_desc.label = WGPU_LABEL("offscreen_pass_resume");
+	rp_desc.colorAttachmentCount = 1;
+	rp_desc.colorAttachments = &color_att;
+	rp_desc.depthStencilAttachment = &ds_att;
+	ctx->render_pass = wgpuCommandEncoderBeginRenderPass(ctx->encoder, &rp_desc);
+
+	int k = blend_mode == 11 ? 0 : blend_mode == 12 ? 1 : 2;
+	WGPUBindGroupEntry e[3] = {0};
+	e[0].binding = 0;
+	e[0].textureView = ctx->child_layers[level].view;   // swapped back: the child's layer
+	e[1].binding = 1;
+	e[1].sampler = ctx->filter_sampler;
+	e[2].binding = 2;
+	e[2].buffer = ctx->blend_params_buf;
+	e[2].size = 32;
+	// s27: a LAYER child layer with group alpha composites through
+	// blend_layer_pipeline[2] (composite_wgsl, which reads params.w): the
+	// same premultiplied-over blend, layout and stencil as child_layer_over.
+	WGPURenderPipeline pl = ctx->child_layer_pipeline[k];
+	if (k == 2 && group_row_active(group_alpha, group_off)
+	    && ctx->blend_layer_pipeline[2] != NULL)
+	{
+		group_alpha_row_params(ctx, group_alpha, group_off, &e[2]);
+		pl = ctx->blend_layer_pipeline[2];
+	}
+	WGPUBindGroupDescriptor bd = {0};
+	bd.layout = ctx->composite_bgl;
+	bd.entryCount = 3;
+	bd.entries = e;
+	WGPUBindGroup bg = wgpuDeviceCreateBindGroup(ctx->device, &bd);
+	if (bg != NULL && pl != NULL)
+	{
+		wgpuRenderPassEncoderSetPipeline(ctx->render_pass, pl);
+		wgpuRenderPassEncoderSetBindGroup(ctx->render_pass, 0, bg, 0, NULL);
+		wgpuRenderPassEncoderSetStencilReference(ctx->render_pass, ctx->mask_ref);
+		wgpuRenderPassEncoderDraw(ctx->render_pass, 6, 1, 0, 0);
+	}
+	if (bg != NULL) wgpuBindGroupRelease(bg);
+	restore_draw_pipeline(ctx);
+	wgpuRenderPassEncoderSetBindGroup(ctx->render_pass, 0, ctx->vertex_storage_bg, 0, NULL);
+	wgpuRenderPassEncoderSetBindGroup(ctx->render_pass, 2, ctx->fragment_sampler_bg, 0, NULL);
+	wgpuRenderPassEncoderSetBindGroup(ctx->render_pass, 1, ctx->vertex_uniform_bg, 0, NULL);
+}
+
+// s26 w1-pixel-layer-colour (layer-group lead N1): a FILTERED object inside an
+// open layered offscreen (a LAYER/ADD/MULTIPLY/... group, or a child layer).
+// The filter capture's begin_offscreen_pass renders into filter_tex_a, which IS
+// the open group: it cleared everything the group had drawn so far, and the
+// filter's resume_pass then resumed the MAIN surface, so the filtered object and
+// every later group child landed outside the group. Fix: park the group's
+// texture set in the next child-layer slot (fresh textures become filter_tex_a
+// for the capture + ping-pong), and while parked, resume_pass resumes the
+// GROUP (colour + stencil Load) instead of the main surface, so the filter
+// composite lands in the group. end_nested_filter swaps back and resumes it.
+static int g_nested_filter_level = -1;
+// The group's complex-blend BACKDROP lives in filter_tex_b (capture_backdrop),
+// which the filter's blur ping-pong overwrites: park it too.
+static WGPUTexture g_nested_b_tex[CHILD_LAYER_MAX];
+static WGPUTextureView g_nested_b_view[CHILD_LAYER_MAX];
+static int nested_b_swap(WebGPURenderContext* ctx, int level)
+{
+	if (g_nested_b_tex[level] == NULL)
+	{
+		WGPUTextureDescriptor td = {0};
+		td.label = WGPU_LABEL("nested_filter_b");
+		td.dimension = WGPUTextureDimension_2D;
+		td.size = (WGPUExtent3D){(u32)ctx->width, (u32)ctx->height, 1};
+		td.format = ctx->surface_format;
+		td.mipLevelCount = 1;
+		td.sampleCount = 1;
+		td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding
+		         | WGPUTextureUsage_CopyDst | WGPUTextureUsage_CopySrc;
+		g_nested_b_tex[level] = wgpuDeviceCreateTexture(ctx->device, &td);
+		if (g_nested_b_tex[level] == NULL) return 0;
+		WGPUTextureViewDescriptor vd = {0};
+		vd.mipLevelCount = 1;
+		vd.arrayLayerCount = 1;
+		g_nested_b_view[level] = wgpuTextureCreateView(g_nested_b_tex[level], &vd);
+		if (g_nested_b_view[level] == NULL) return 0;
+	}
+	WGPUTexture t = ctx->filter_tex_b; ctx->filter_tex_b = g_nested_b_tex[level]; g_nested_b_tex[level] = t;
+	WGPUTextureView v = ctx->filter_view_b; ctx->filter_view_b = g_nested_b_view[level]; g_nested_b_view[level] = v;
+	return 1;
+}
+static void begin_group_pass_on(WebGPURenderContext* ctx, WGPUTextureView view,
+                                WGPUTextureView msaa_view, WGPUTextureView ds_view)
+{
+	WGPURenderPassColorAttachment color_att = {0};
+	color_att.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+#if MSAA_SAMPLES == 1
+	(void)msaa_view;
+	color_att.view = view;
+	color_att.resolveTarget = NULL;
+#else
+	color_att.view = msaa_view;
+	color_att.resolveTarget = view;
+#endif
+	color_att.loadOp = WGPULoadOp_Load;
+	color_att.storeOp = WGPUStoreOp_Store;
+	WGPURenderPassDepthStencilAttachment ds_att = {0};
+	ds_att.view = ds_view;
+	ds_att.depthLoadOp = WGPULoadOp_Clear;
+	ds_att.depthStoreOp = WGPUStoreOp_Discard;
+	ds_att.depthClearValue = 1.0f;
+	ds_att.stencilLoadOp = WGPULoadOp_Load;
+	ds_att.stencilStoreOp = WGPUStoreOp_Store;
+	WGPURenderPassDescriptor rp_desc = {0};
+	rp_desc.label = WGPU_LABEL("nested_filter_group_resume");
+	rp_desc.colorAttachmentCount = 1;
+	rp_desc.colorAttachments = &color_att;
+	rp_desc.depthStencilAttachment = &ds_att;
+	ctx->render_pass = wgpuCommandEncoderBeginRenderPass(ctx->encoder, &rp_desc);
+	restore_draw_pipeline(ctx);
+	wgpuRenderPassEncoderSetBindGroup(ctx->render_pass, 0, ctx->vertex_storage_bg, 0, NULL);
+	wgpuRenderPassEncoderSetBindGroup(ctx->render_pass, 2, ctx->fragment_sampler_bg, 0, NULL);
+	wgpuRenderPassEncoderSetBindGroup(ctx->render_pass, 1, ctx->vertex_uniform_bg, 0, NULL);
+}
+
+int render_webgpu_begin_nested_filter(WebGPURenderContext* ctx)
+{
+	if (!ctx->renderer_ok || ctx->render_pass == NULL || g_nested_filter_level >= 0) return 0;
+	int level = ctx->child_layer_open;
+	if (ctx->offscreen_depth < 1 || level >= CHILD_LAYER_MAX
+	    || ctx->offscreen_depth != 1 + level || ctx->filter_pad != 0) return 0;
+	if (!ensure_child_layer_resources(ctx, level)) return 0;
+	if (!nested_b_swap(ctx, level)) return 0;
+	wgpuRenderPassEncoderEnd(ctx->render_pass);
+	wgpuRenderPassEncoderRelease(ctx->render_pass);
+	ctx->render_pass = NULL;
+	child_layer_swap(ctx, level);       // slot `level` now holds the GROUP's set
+	ctx->child_layer_open = level + 1;
+	g_nested_filter_level = level;
+	return 1;
+}
+
+void render_webgpu_end_nested_filter(WebGPURenderContext* ctx)
+{
+	if (!ctx->renderer_ok || g_nested_filter_level < 0) return;
+	int level = g_nested_filter_level;
+	g_nested_filter_level = -1;
+	if (ctx->render_pass)
+	{
+		wgpuRenderPassEncoderEnd(ctx->render_pass);
+		wgpuRenderPassEncoderRelease(ctx->render_pass);
+		ctx->render_pass = NULL;
+	}
+	child_layer_swap(ctx, level);       // the group is filter_tex_a again
+	nested_b_swap(ctx, level);          // and its backdrop filter_tex_b
+	ctx->child_layer_open = level;
+	begin_group_pass_on(ctx, ctx->filter_view_a, ctx->filter_msaa_view, ctx->filter_ds_view);
+}
+
 static void pad_finish(WebGPURenderContext* ctx); // padded filter layer, below
 
 void render_webgpu_suspend_pass(WebGPURenderContext* ctx)
@@ -5396,6 +7328,12 @@ void render_webgpu_resume_pass(WebGPURenderContext* ctx)
 {
 	if (!ctx->renderer_ok) return;
 	pad_finish(ctx);
+	if (g_nested_filter_level >= 0)
+	{
+		struct WebGPUChildLayerSet* cs = &ctx->child_layers[g_nested_filter_level];
+		begin_group_pass_on(ctx, cs->view, cs->msaa_view, cs->ds_view);
+		return;
+	}
 	// Resume the main render pass with loadOp=Load to preserve existing content + stencil
 	WGPURenderPassColorAttachment color_att = {0};
 	color_att.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
@@ -5640,6 +7578,9 @@ void render_webgpu_begin_offscreen_pass(WebGPURenderContext* ctx)
 				float ky = (float) ctx->height / (float) (ctx->height + 2 * P);
 				m[0] *= kx; m[4] *= kx; m[8] *= kx; m[12] *= kx;
 				m[1] *= ky; m[5] *= ky; m[9] *= ky; m[13] *= ky;
+#if MSAA_SAMPLES == 1
+				lowq_put_target(m, ctx->width + 2 * P, ctx->height + 2 * P, 0);
+#endif
 				wgpuQueueWriteBuffer(ctx->queue, ps->stage_buf, 0, m, sizeof(m));
 				pad_swap(ctx, ps);
 				ctx->filter_pad = P;
@@ -5692,7 +7633,7 @@ void render_webgpu_begin_offscreen_pass(WebGPURenderContext* ctx)
 	ds_att.depthStoreOp = WGPUStoreOp_Discard;
 	ds_att.depthClearValue = 1.0f;
 	ds_att.stencilLoadOp = WGPULoadOp_Clear;
-	ds_att.stencilStoreOp = WGPUStoreOp_Discard;
+	ds_att.stencilStoreOp = WGPUStoreOp_Store;   // s25: end_child_layer reloads it
 	ds_att.stencilClearValue = 0;
 
 	WGPURenderPassDescriptor rp_desc = {0};
@@ -5738,6 +7679,8 @@ void render_webgpu_end_offscreen_pass(WebGPURenderContext* ctx)
 // `out` receives {full_size, m, m2, first_weight, last_offset, last_weight};
 // see blur_wgsl above for how the fragment shader consumes them. Ported from
 // ruffle render/wgpu/src/filters/blur.rs.
+static int g_blur_exact_once = 0;   // s27 prototype (render_webgpu_set_blur_exact)
+
 static void blur_box_kernel(float full_size, float out[6])
 {
 	// FP caps the window at 255 texels.
@@ -5804,6 +7747,9 @@ void render_webgpu_run_blur(WebGPURenderContext* ctx,
 	ctx->blur_shift_x = 0; ctx->blur_shift_y = 0;
 	// The whole shifted run reads transparent past the layer edge (tap()).
 	float border = (shift_x != 0.0f || shift_y != 0.0f) ? 1.0f : 0.0f;
+	// s27 prototype: one-shot "texel-exact taps" (render_webgpu_set_blur_exact).
+	float exact = g_blur_exact_once ? 1.0f : 0.0f;
+	g_blur_exact_once = 0;
 
 	for (u8 q = 0; q < quality; q++)
 	{
@@ -5821,7 +7767,7 @@ void render_webgpu_run_blur(WebGPURenderContext* ctx,
 		params[11] = 0.0f;                                 // colorize: V pass only
 		params[12] = r; params[13] = g; params[14] = b; params[15] = a; // color
 		params[16] = (q == 0) ? shift_x : 0.0f; params[17] = 0.0f;
-		params[18] = border; params[19] = 0.0f;
+		params[18] = border; params[19] = exact;   // s27 prototype: exact taps for a pure BlurFilter
 
 		// Create bind group for H-blur: read filter_tex_a
 		WGPUBindGroupEntry bg_entries[3] = {0};
@@ -5886,6 +7832,12 @@ void render_webgpu_run_blur(WebGPURenderContext* ctx,
 	}
 }
 
+void render_webgpu_set_blur_exact(WebGPURenderContext* ctx, int on)
+{
+	(void)ctx;
+	g_blur_exact_once = on ? 1 : 0;
+}
+
 void render_webgpu_set_blur_shift(WebGPURenderContext* ctx, int sx, int sy)
 {
 	if (ctx == NULL) return;
@@ -5916,6 +7868,22 @@ void render_webgpu_composite_filtered_alpha(WebGPURenderContext* ctx, float grou
 	composite_filtered_impl(ctx, 0.0f, 0.0f, 0, 0, 0, 0, group_alpha);
 }
 
+// s27 w2b-group-alpha-triggers: a TIMELINE filtered clip is a transparency
+// group in Flash (Flash Player 32, n3g_filter_cm: an identity ColorMatrix +
+// 50% alpha shows only the top child at the overlap, (128,128,255)): the
+// pending group alpha row is applied once to the filter layer. Row-free
+// (m == 1, o == 0): byte-identical to composite_filtered(0, 0, no tint).
+static void composite_filtered_params(WebGPURenderContext* ctx, const float params[8]);
+void render_webgpu_composite_filtered_group(WebGPURenderContext* ctx)
+{
+	float o = 0.0f;
+	float ga = take_group_alpha_row(&o);
+	if (!ctx->renderer_ok) return;
+	if (o == 0.0f) { composite_filtered_impl(ctx, 0.0f, 0.0f, 0, 0, 0, 0, ga < 1.0f ? ga : 0.0f); return; }
+	float params[8] = { 0.0f, 0.0f, 2.0f, ga, 0.0f, 0.0f, 0.0f, o };
+	composite_filtered_params(ctx, params);
+}
+
 static void composite_filtered_impl(WebGPURenderContext* ctx,
 	float offset_x, float offset_y,
 	float tint_r, float tint_g, float tint_b, float tint_a, float group_alpha)
@@ -5924,6 +7892,11 @@ static void composite_filtered_impl(WebGPURenderContext* ctx,
 	// offset_x/y are in NDC space; tint rgba = 0 means passthrough
 	float has_tint = (tint_r != 0 || tint_g != 0 || tint_b != 0 || tint_a != 0) ? 1.0f : 0.0f;
 	float params[8] = {offset_x, offset_y, has_tint, group_alpha, tint_r, tint_g, tint_b, tint_a};
+	composite_filtered_params(ctx, params);
+}
+
+static void composite_filtered_params(WebGPURenderContext* ctx, const float params[8])
+{
 	u32 params_offset = filter_uniform_push(ctx, params, 32);
 
 	// Create bind group for composite: read filter_tex_a
@@ -6518,11 +8491,275 @@ void render_webgpu_run_displacement(WebGPURenderContext* ctx,
 }
 
 // ---------------------------------------------------------------------------
+// ColorMatrixFilter pass (s25 w2-avm2-cm-copyfrom)
+// ---------------------------------------------------------------------------
+// A literal port of ruffle render/wgpu/shaders/filter/color_matrix.wgsl:
+// unpremultiply, the 4x5 matrix with the bias column / 255, clamp to 0..1,
+// re-premultiply. One texel in, one texel out (textureLoad at the fragment's
+// own pixel, so no sampler and no filtering), filter_tex_a -> filter_tex_b,
+// then copied back like the displacement pass so the ping-pong invariant
+// ("the layer ends up in filter_tex_a") holds and it chains with run_blur.
+//
+// Ruffle divides by src.a unguarded; a fully transparent texel gives NaN, and
+// clamp(NaN) is implementation-defined in WGSL. We pin src.a == 0 to an
+// unpremultiplied rgb of 0 — the same answer as the CPU twin
+// (avm2_bitmap.c color_matrix_pixel reads unmul()'s 0 for a = 0).
+//
+// Resources are file-static and lazily built on the first colour-matrix
+// filter (a movie that never uses one pays nothing). They hang off the device
+// they were made on, and are released in render_webgpu_free.
+static const char* color_matrix_wgsl =
+	"struct CMParams { r: vec4f, g: vec4f, b: vec4f, a: vec4f, bias: vec4f }\n"
+	"@group(0) @binding(0) var src_tex: texture_2d<f32>;\n"
+	"@group(0) @binding(1) var<uniform> p: CMParams;\n"
+	"struct VSOut { @builtin(position) pos: vec4f }\n"
+	"@vertex fn vs_main(@builtin(vertex_index) vi: u32) -> VSOut {\n"
+	"  var positions = array<vec2f, 6>(\n"
+	"    vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0),\n"
+	"    vec2f(-1.0, 1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0)\n"
+	"  );\n"
+	"  var out: VSOut;\n"
+	"  out.pos = vec4f(positions[vi], 0.0, 1.0);\n"
+	"  return out;\n"
+	"}\n"
+	"@fragment fn fs_main(@builtin(position) fp: vec4f) -> @location(0) vec4f {\n"
+	"  let src = textureLoad(src_tex, vec2i(i32(fp.x), i32(fp.y)), 0);\n"
+	"  if (p.bias.w > 32768.0 && src.a <= 0.0) { return vec4f(0.0); }\n"
+	"  var s = vec4f(0.0, 0.0, 0.0, src.a);\n"
+	"  if (src.a > 0.0) { s = vec4f(src.rgb / src.a, src.a); }\n"
+	"  var bias = p.bias;\n"
+	"  if (bias.w > 32768.0) { bias.w = bias.w - 65536.0; }\n"
+	"  let c = clamp(vec4f(dot(p.r, s), dot(p.g, s), dot(p.b, s), dot(p.a, s))\n"
+	"                + bias / 255.0, vec4f(0.0), vec4f(1.0));\n"
+	"  return vec4f(c.rgb * c.a, c.a);\n"
+	"}\n";
+
+static WGPUDevice          g_cm_device;
+static WGPUBindGroupLayout g_cm_bgl;
+static WGPUPipelineLayout  g_cm_pipeline_layout;
+static WGPURenderPipeline  g_cm_pipeline;
+
+static void release_color_matrix_resources(void)
+{
+	if (g_cm_pipeline) wgpuRenderPipelineRelease(g_cm_pipeline);
+	if (g_cm_pipeline_layout) wgpuPipelineLayoutRelease(g_cm_pipeline_layout);
+	if (g_cm_bgl) wgpuBindGroupLayoutRelease(g_cm_bgl);
+	g_cm_pipeline = NULL;
+	g_cm_pipeline_layout = NULL;
+	g_cm_bgl = NULL;
+	g_cm_device = NULL;
+}
+
+static void ensure_color_matrix_resources(WebGPURenderContext* ctx)
+{
+	if (g_cm_device == ctx->device && g_cm_pipeline != NULL) return;
+	release_color_matrix_resources();
+	g_cm_device = ctx->device;
+
+	WGPUBindGroupLayoutEntry entries[2] = {0};
+	entries[0].binding = 0;
+	entries[0].visibility = WGPUShaderStage_Fragment;
+	entries[0].texture.sampleType = WGPUTextureSampleType_Float;
+	entries[0].texture.viewDimension = WGPUTextureViewDimension_2D;
+	entries[1].binding = 1;
+	entries[1].visibility = WGPUShaderStage_Fragment;
+	entries[1].buffer.type = WGPUBufferBindingType_Uniform;
+	entries[1].buffer.minBindingSize = 80;
+
+	WGPUBindGroupLayoutDescriptor bgl_desc = {0};
+	bgl_desc.entryCount = 2;
+	bgl_desc.entries = entries;
+	g_cm_bgl = wgpuDeviceCreateBindGroupLayout(ctx->device, &bgl_desc);
+
+	WGPUPipelineLayoutDescriptor pl_desc = {0};
+	pl_desc.bindGroupLayoutCount = 1;
+	pl_desc.bindGroupLayouts = &g_cm_bgl;
+	g_cm_pipeline_layout = wgpuDeviceCreatePipelineLayout(ctx->device, &pl_desc);
+
+	WGPUShaderModule sm = create_shader(ctx->device, color_matrix_wgsl, "color_matrix_shader");
+
+	WGPUColorTargetState ct = {0};
+	ct.format = ctx->surface_format;
+	ct.writeMask = WGPUColorWriteMask_All;
+	WGPUBlendState blend = {0};
+	blend.color.srcFactor = WGPUBlendFactor_One;
+	blend.color.dstFactor = WGPUBlendFactor_Zero;
+	blend.color.operation = WGPUBlendOperation_Add;
+	blend.alpha.srcFactor = WGPUBlendFactor_One;
+	blend.alpha.dstFactor = WGPUBlendFactor_Zero;
+	blend.alpha.operation = WGPUBlendOperation_Add;
+	ct.blend = &blend;
+
+	WGPUFragmentState fs = {0};
+	fs.module = sm;
+	fs.entryPoint = WGPU_LABEL("fs_main");
+	fs.targetCount = 1;
+	fs.targets = &ct;
+
+	WGPURenderPipelineDescriptor rpd = {0};
+	rpd.label = WGPU_LABEL("color_matrix_pipeline");
+	rpd.layout = g_cm_pipeline_layout;
+	rpd.vertex.module = sm;
+	rpd.vertex.entryPoint = WGPU_LABEL("vs_main");
+	rpd.fragment = &fs;
+	rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+	// Single-sampled, like every pass over the ping-pong pair (see the
+	// displacement pipeline above); MSAA_SAMPLES is the offscreen pass's.
+	rpd.multisample.count = 1;
+	rpd.multisample.mask = 0xFFFFFFFF;
+	g_cm_pipeline = wgpuDeviceCreateRenderPipeline(ctx->device, &rpd);
+	wgpuShaderModuleRelease(sm);
+}
+
+// s27 w2-applyfilter-cm: one-shot "keep empty texels empty" for the NEXT
+// run_color_matrix. A matrix with an alpha bias > 0 would otherwise give every
+// a = 0 texel of the stage-sized layer alpha = bias (our pass pins the
+// unpremultiplied colour of an empty texel to 0) and paint the bias over the
+// whole stage. Flash and Ruffle run the pass on a cache bounded to the
+// object, and Ruffle's unguarded divide leaves a = 0 texels empty (exporter);
+// with the flag set, a = 0 texels stay (0,0,0,0). Signalled to the shader by
+// lifting the alpha bias by 65536 (a real bias is far below 32768), so the
+// pipeline and its uniform layout are unchanged.
+static int g_cm_keep_empty = 0;
+void render_webgpu_set_cm_keep_empty(WebGPURenderContext* ctx, int on)
+{
+	(void)ctx;
+	g_cm_keep_empty = on ? 1 : 0;
+}
+
+// s27 w2b-avm1-applyfilter-flash: one-shot "the object's cache rect" for the
+// NEXT run_color_matrix, in DEVICE pixels (inclusive; the filter pad is added
+// here). Flash runs a CM pass over the object's whole cache bitmap, so an
+// alpha bias tints the EMPTY texels inside it (FP32 capture of
+// regression/avm1_po3_color_matrix_live: the 20 px gap between quadrant 2's
+// two bars reads (127,127,255), and so do column 170 / row 50 -- the cache
+// spans floor(xmin)..floor(xmax) of the 110..170 x 10..50 px bounds), while
+// texels outside it stay empty. With the rect set, the keep-empty pass runs
+// as before and a second, scissored pass without keep-empty rewrites the
+// rect, so the result is identical outside it.
+static int g_cm_bias_rect_on = 0;
+static int g_cm_bias_rect[4];
+void render_webgpu_set_cm_bias_rect(WebGPURenderContext* ctx, int x0, int y0, int x1, int y1)
+{
+	(void)ctx;
+	g_cm_bias_rect_on = 1;
+	g_cm_bias_rect[0] = x0; g_cm_bias_rect[1] = y0;
+	g_cm_bias_rect[2] = x1; g_cm_bias_rect[3] = y1;
+}
+
+void render_webgpu_run_color_matrix(WebGPURenderContext* ctx, const float* m20)
+{
+	int keep_empty = g_cm_keep_empty;
+	g_cm_keep_empty = 0;
+	int bias_rect = g_cm_bias_rect_on;
+	g_cm_bias_rect_on = 0;
+	if (!ctx->renderer_ok || m20 == NULL) return;
+	render_webgpu_ensure_filter_resources(ctx);
+	ensure_color_matrix_resources(ctx);
+	if (g_cm_pipeline == NULL) return;
+
+	// Rows r, g, b, a (the four multipliers), then the bias column.
+	float params[20];
+	for (int row = 0; row < 4; row++)
+	{
+		for (int col = 0; col < 4; col++) params[row * 4 + col] = m20[row * 5 + col];
+		params[16 + row] = m20[row * 5 + 4];
+	}
+	u32 rect_params_offset = 0;
+	if (keep_empty && bias_rect) rect_params_offset = filter_uniform_push(ctx, params, 80);
+	else bias_rect = 0;
+	if (keep_empty) params[19] += 65536.0f;
+	u32 params_offset = filter_uniform_push(ctx, params, 80);
+
+	WGPUBindGroupEntry bg_entries[2] = {0};
+	bg_entries[0].binding = 0;
+	bg_entries[0].textureView = ctx->filter_view_a;
+	bg_entries[1].binding = 1;
+	bg_entries[1].buffer = ctx->filter_uniform_ring;
+	bg_entries[1].offset = params_offset;
+	bg_entries[1].size = 80;
+
+	WGPUBindGroupDescriptor bg_desc = {0};
+	bg_desc.layout = g_cm_bgl;
+	bg_desc.entryCount = 2;
+	bg_desc.entries = bg_entries;
+	WGPUBindGroup bg = wgpuDeviceCreateBindGroup(ctx->device, &bg_desc);
+
+	WGPURenderPassColorAttachment color_att = {0};
+	color_att.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+	color_att.view = ctx->filter_view_b;
+	color_att.loadOp = WGPULoadOp_Clear;
+	color_att.storeOp = WGPUStoreOp_Store;
+	color_att.clearValue = (WGPUColor){0, 0, 0, 0};
+
+	WGPURenderPassDescriptor rp_desc = {0};
+	rp_desc.label = WGPU_LABEL("color_matrix");
+	rp_desc.colorAttachmentCount = 1;
+	rp_desc.colorAttachments = &color_att;
+
+	WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(ctx->encoder, &rp_desc);
+	wgpuRenderPassEncoderSetPipeline(pass, g_cm_pipeline);
+	wgpuRenderPassEncoderSetBindGroup(pass, 0, bg, 0, NULL);
+	wgpuRenderPassEncoderDraw(pass, 6, 1, 0, 0);
+	wgpuRenderPassEncoderEnd(pass);
+	wgpuRenderPassEncoderRelease(pass);
+	wgpuBindGroupRelease(bg);
+
+	if (bias_rect)
+	{
+		// The bias rect: the same matrix WITHOUT keep-empty, scissored to the
+		// object's cache rect, over the keep-empty result.
+		int P = ctx->filter_pad;
+		int tw = (int) filter_tex_w(ctx), th = (int) filter_tex_h(ctx);
+		int x0 = g_cm_bias_rect[0] + P, y0 = g_cm_bias_rect[1] + P;
+		int x1 = g_cm_bias_rect[2] + P + 1, y1 = g_cm_bias_rect[3] + P + 1;
+		if (x0 < 0) x0 = 0;
+		if (y0 < 0) y0 = 0;
+		if (x1 > tw) x1 = tw;
+		if (y1 > th) y1 = th;
+		if (x1 > x0 && y1 > y0)
+		{
+			bg_entries[1].offset = rect_params_offset;
+			WGPUBindGroup bg2 = wgpuDeviceCreateBindGroup(ctx->device, &bg_desc);
+			color_att.loadOp = WGPULoadOp_Load;
+			WGPURenderPassEncoder p2 = wgpuCommandEncoderBeginRenderPass(ctx->encoder, &rp_desc);
+			wgpuRenderPassEncoderSetPipeline(p2, g_cm_pipeline);
+			wgpuRenderPassEncoderSetBindGroup(p2, 0, bg2, 0, NULL);
+			wgpuRenderPassEncoderSetScissorRect(p2, (uint32_t) x0, (uint32_t) y0,
+			                                    (uint32_t) (x1 - x0), (uint32_t) (y1 - y0));
+			wgpuRenderPassEncoderDraw(p2, 6, 1, 0, 0);
+			wgpuRenderPassEncoderEnd(p2);
+			wgpuRenderPassEncoderRelease(p2);
+			wgpuBindGroupRelease(bg2);
+		}
+	}
+
+	// Back into filter_tex_a (same legality argument as the displacement pass).
+	WGPUTexelCopyTextureInfo src = {0};
+	src.texture = ctx->filter_tex_b;
+	src.aspect = WGPUTextureAspect_All;
+	WGPUTexelCopyTextureInfo dst = {0};
+	dst.texture = ctx->filter_tex_a;
+	dst.aspect = WGPUTextureAspect_All;
+	WGPUExtent3D extent = {filter_tex_w(ctx), filter_tex_h(ctx), 1};
+	wgpuCommandEncoderCopyTextureToTexture(ctx->encoder, &src, &dst, &extent);
+}
+
+// ---------------------------------------------------------------------------
 // render_webgpu_free: release all GPU resources
 // ---------------------------------------------------------------------------
 void render_webgpu_free(SWFAppContext* app_context, WebGPURenderContext* ctx)
 {
 	(void)app_context;
+	release_color_matrix_resources();
+
+	// Nested-filter backdrop twins (render_webgpu_begin_nested_filter). Only
+	// unparked twins live here; a parked one is in ctx->filter_tex_b.
+	for (int k = 0; k < CHILD_LAYER_MAX; k++)
+	{
+		if (g_nested_b_view[k]) { wgpuTextureViewRelease(g_nested_b_view[k]); g_nested_b_view[k] = NULL; }
+		if (g_nested_b_tex[k]) { wgpuTextureRelease(g_nested_b_tex[k]); g_nested_b_tex[k] = NULL; }
+	}
 
 	// Release pipelines
 	if (ctx->render_pipeline)
@@ -6545,6 +8782,18 @@ void render_webgpu_free(SWFAppContext* app_context, WebGPURenderContext* ctx)
 	if (ctx->blend_params_buf) wgpuBufferRelease(ctx->blend_params_buf);
 	if (ctx->filter_ds_view) wgpuTextureViewRelease(ctx->filter_ds_view);
 	if (ctx->filter_ds_texture) wgpuTextureRelease(ctx->filter_ds_texture);
+	for (int k = 0; k < 3; k++)
+		if (ctx->child_layer_pipeline[k]) wgpuRenderPipelineRelease(ctx->child_layer_pipeline[k]);
+	for (int k = 0; k < CHILD_LAYER_MAX; k++)
+	{
+		struct WebGPUChildLayerSet* cs = &ctx->child_layers[k];
+		if (cs->view) wgpuTextureViewRelease(cs->view);
+		if (cs->msaa_view) wgpuTextureViewRelease(cs->msaa_view);
+		if (cs->ds_view) wgpuTextureViewRelease(cs->ds_view);
+		if (cs->tex) wgpuTextureRelease(cs->tex);
+		if (cs->msaa) wgpuTextureRelease(cs->msaa);
+		if (cs->ds) wgpuTextureRelease(cs->ds);
+	}
 	if (ctx->compute_pipeline)
 		wgpuComputePipelineRelease(ctx->compute_pipeline);
 

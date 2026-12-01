@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <math.h>
+#include <stroke_snap.h>  // s28 n-drawapi-stroke-snap
 #include <utils.h>
 #include <heap.h>
 #include <stdint.h>
@@ -33,6 +34,35 @@ extern int catch_up_mode;
 extern int g_tag_skip_mode;
 
 #include <limits.h>  // INT_MIN (freed-MC sentinel depth)
+
+// s26 w2-acid-clip-fill-region: compose a static-text (DefineText) glyph
+// transform onto its parent the way Ruffle's transform stack does. Ruffle
+// renders each glyph under `parent * Matrix{a=d=height/em, tx/ty=pen}`, and
+// `Matrix * Matrix` (render/src/matrix.rs) ROUNDS the composed translation to
+// whole twips: tx = round_to_i32(a*pen_x + c*pen_y) + parent.tx (f32,
+// round-ties-even). A plain f32 compose keeps the sub-twip pen offset, which
+// moves a glyph stem whose edge sits near a pixel centre to the other side of
+// it at quality LOW (from_shumway/acid/acid-text-6: 66 + 4 stem pixels, all of
+// them; an f64 model with the rounding reproduces the golden exactly). The
+// linear part is the plain product. Known approximation: the recompiler folds
+// the DefineText matrix's own translation into the pen (one rounding where
+// Ruffle has two: place*text_matrix, then *glyph) — exact when that
+// translation is 0 or the parent scale is 1.
+static inline void tag_text_glyph_compose(float* out, const float* parent, const float* glyph)
+{
+	hit_test_mat4_multiply(out, parent, glyph);
+	float tx = parent[0] * glyph[12] + parent[4] * glyph[13];
+	float ty = parent[1] * glyph[12] + parent[5] * glyph[13];
+	if (fabsf(tx) < 2.0e9f && fabsf(ty) < 2.0e9f)  // also false for NaN
+	{
+		out[12] = rintf(tx) + parent[12];
+		out[13] = rintf(ty) + parent[13];
+	}
+}
+
+// s25 prototype: number of LAYER (blend mode 2) groups currently being drawn
+// into an offscreen; Alpha/Erase are only honoured when > 0.
+static int g_layer_group_depth = 0;
 
 // --- Per-frame-walk MovieClip resolution cache -----------------------------
 // The hot per-frame tree walks (advance_sprite_children_only,
@@ -281,11 +311,9 @@ size_t g_place_gen = 0;
 // NOT bumped by swapDepths — depth changes, instantiation order is preserved.
 size_t g_place_seq = 0;
 
-// Frame-helper machinery used by both the NO_GRAPHICS frame loop
-// (swf_core.c) and the --mode=graphics native build (swf.c with
-// OFFSCREEN_RENDER). wasm graphics still uses the #else stubs in
-// graphics_stubs.c.
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
+// Frame-helper machinery used by every frame loop: swf_core.c (NO_GRAPHICS),
+// swf.c under OFFSCREEN_RENDER, and browser-WASM swf.c (ungated in s27
+// browser-eager-init; graphics_stubs.c used to stub it out for the browser).
 // Tracks the currently-executing sprite's DisplayObject.
 // Set by advance_sprite_frames before each sprite frame function call.
 DisplayObject* g_current_sprite_obj = NULL;
@@ -299,6 +327,16 @@ static size_t g_root_dl_cap_backup = 0;
 static int g_sprite_init_depth = 0;
 
 int ng_isInsideSpriteInit(void) { return g_sprite_init_depth > 0; }
+
+// s27 browser-parked-frame: a script that changes the BACKED-UP list's extent
+// in place (ng_updateDisplayDepth: swapDepths moves an entry past max_depth)
+// keeps the backup's max_depth in step, or ng_unbumpSpriteInitDepth restores
+// the pre-move max and every name walk stops short of the moved clip.
+void ng_rootDLBackupNoteMax(const DisplayObject* dl, size_t new_max)
+{
+	if (g_sprite_init_depth > 0 && dl == g_root_dl_backup)
+		g_root_dl_max_backup = new_max;
+}
 
 // Phase 7b: exposed for aq_dispatch_sprite_script so sprite DoAction scripts
 // drained at the root-level SHOW_FRAME pre-drain still report "inside sprite
@@ -326,6 +364,54 @@ void ng_unbumpSpriteInitDepth(void) {
 		max_depth = g_root_dl_max_backup;
 		display_list_capacity = g_root_dl_cap_backup;
 	}
+}
+
+// s27 w1-per-movie-dl-phase3: the ROOT movie's list while a loaded movie's
+// list (a clip-target shell or a timeline holder's sprite list) is swapped in
+// as the active display_list. Root-arm name lookups ("the root timeline's
+// child named X") must read this, never the active list: a synchronous
+// cross-movie call (child frame -> _root.f() -> clip.f()) runs root code while
+// the holder's list is active. Engaged only by the clip-target loader/driver
+// swaps (ng_rootDLStashPush), outermost swap wins.
+DisplayObject* g_rootdl_stash = NULL;
+size_t g_rootdl_stash_max = 0;
+size_t g_rootdl_stash_cap = 0;
+int g_rootdl_stash_on = 0;
+int ng_rootDLStashPush(void) {
+	if (g_rootdl_stash_on) return 0;
+	if (g_sprite_init_depth > 0 && g_root_dl_backup != NULL) {
+		g_rootdl_stash = g_root_dl_backup;
+		g_rootdl_stash_max = g_root_dl_max_backup;
+		g_rootdl_stash_cap = g_root_dl_cap_backup;
+	} else {
+		g_rootdl_stash = display_list;
+		g_rootdl_stash_max = max_depth;
+		g_rootdl_stash_cap = display_list_capacity;
+	}
+	g_rootdl_stash_on = 1;
+	return 1;
+}
+void ng_rootDLStashPop(int token) { if (token) g_rootdl_stash_on = 0; }
+// The root movie's list and max depth, whatever list is active.
+DisplayObject* ng_rootDisplayList(size_t* out_max) {
+	if (g_rootdl_stash_on && g_rootdl_stash != NULL) {
+		if (out_max) *out_max = g_rootdl_stash_max;
+		return g_rootdl_stash;
+	}
+	if (out_max) *out_max = max_depth;
+	return display_list;
+}
+// Scoped switch to the root list for a root-arm lookup. Returns 1 if swapped.
+int ng_rootDLEnter(DisplayObject** sdl, size_t* smax, size_t* scap) {
+	if (!g_rootdl_stash_on || g_rootdl_stash == NULL || display_list == g_rootdl_stash) return 0;
+	*sdl = display_list; *smax = max_depth; *scap = display_list_capacity;
+	display_list = g_rootdl_stash; max_depth = g_rootdl_stash_max; display_list_capacity = g_rootdl_stash_cap;
+	return 1;
+}
+void ng_rootDLLeave(int swapped, DisplayObject* sdl, size_t smax, size_t scap) {
+	if (!swapped) return;
+	g_rootdl_stash = display_list; g_rootdl_stash_max = max_depth; g_rootdl_stash_cap = display_list_capacity;
+	display_list = sdl; max_depth = smax; display_list_capacity = scap;
 }
 
 int ng_swapToRootDL(DisplayObject** saved_dl, size_t* saved_max, size_t* saved_cap) {
@@ -389,7 +475,6 @@ static int g_eager_init_depth = 0;
 // Key test: avm1/issue_9885.
 static int g_button_state_change_depth = 0;
 
-#endif // NO_GRAPHICS || OFFSCREEN_RENDER
 
 // Snapshot of (depth → char_id) and (depth → instance_name) of a button's
 // children at the start of a state transition. tagPlaceObject2 consults this
@@ -433,6 +518,8 @@ static int    g_btn_state_active = 0;
 // dispatch (clicks fire) but SKIP the visual repopulation (button stays in its
 // initially-placed UP graphics). Trade-off: no hover color-shift animation for
 // attached-clip buttons — a separate deeper render fix would be needed for that.
+// Browser-WASM only: the CI modes (NO_GRAPHICS / OFFSCREEN_RENDER) run the same
+// attached walk with repopulation on, which renders UP/OVER/DOWN correctly there.
 static int    g_btn_attached_walk = 0;
 
 // Phase 1e: transient enumeration of removed button-state children.
@@ -466,7 +553,33 @@ extern int ng_find_button(size_t char_id);
 extern int ng_find_textfield(size_t char_id);
 extern unsigned int ng_increment_auto_instance_counter(void);
 
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
+// The MovieClip that owns sprite entry `obj`, by its instance name. The name
+// lookup is GLOBAL (first clip with that name anywhere), so when two clips
+// share a name the hit can be a different clip than obj's own. If the hit is
+// bound to some other display object, prefer a same-named clip already bound
+// to this exact entry (s26 n-pixel-pass: an attachMovie'd clip's nested child
+// `kid` next to a timeline `_root.kid` -- the pump pre-binds the child's clip
+// to the entry it advances, see ng_attached_run_tree). The scan runs only on
+// that mismatch. Every build (the advance_sprite_frames _currentframe sync
+// below is shared; exec_sprite_frame is CI-mode only).
+static MovieClip* ng_mc_for_sprite_obj(DisplayObject* obj)
+{
+	extern MovieClip* actionFindMovieClipByName(const char* instance_name);
+	if (obj == NULL || obj->instance_name == NULL) return NULL;
+	MovieClip* mc = actionFindMovieClipByName(obj->instance_name);
+	if (mc != NULL && mc->display_obj != NULL && mc->display_obj != (void*)obj) {
+		extern MovieClip* child_mc_cache[];
+		extern int child_mc_count;
+		for (int i = 0; i < child_mc_count; i++) {
+			MovieClip* c = child_mc_cache[i];
+			if (c != NULL && c != mc && c->display_obj == (void*)obj && c->depth != INT_MIN
+			    && strcmp(c->name, obj->instance_name) == 0)
+				return c;
+		}
+	}
+	return mc;
+}
+
 
 int actionEagerInitActive(void) {
 	return g_eager_init_depth > 0 && g_button_state_change_depth == 0;
@@ -542,6 +655,25 @@ extern MovieClip* g_current_context;
 extern void actionSetCurrentContext(MovieClip* mc);
 
 // Execute a sprite frame function with correct MC context and g_current_sprite_obj.
+// s30 w1-rm-avm1-gnash: a sprite's own frame-1 DoAction and its onClipLoad
+// can run before process_sprite_init_at_depth copies the DefineSprite HEADER
+// frame count into the clip, so they read the createMovieClip defaults (1/1/1).
+// FP32 (gnash misc-swfmill.all/zeroframe_definesprite, golden
+// a00b11c22d000) reads the header there: _framesloaded = _totalframes =
+// declared, and _currentframe = 0 for a 0-frame sprite. Idempotent with the
+// later init (same values).
+static void sync_sprite_counters_pre_init(DisplayObject* obj, MovieClip* mc)
+{
+	if (obj == NULL || mc == NULL || !obj->sprite_needs_init) return;
+	if (obj->char_id == 0 || obj->char_id >= dictionary_capacity) return;
+	Character* ch = &dictionary[obj->char_id];
+	if (ch->type != CHAR_TYPE_SPRITE) return;
+	mc->totalframes = (int)ch->sprite_declared_frames;
+	mc->framesloaded = (int)ch->sprite_declared_frames;
+	if (ch->sprite_declared_frames == 0)
+		mc->currentframe = 0;
+}
+
 void exec_sprite_frame(SWFAppContext* app_context, DisplayObject* obj, frame_func f)
 {
 	DisplayObject* saved = g_current_sprite_obj;
@@ -553,9 +685,9 @@ void exec_sprite_frame(SWFAppContext* app_context, DisplayObject* obj, frame_fun
 	{
 		// Find existing MC (no creation) to avoid spurious auto-named MC entries
 		// during advance_sprite_frames display-list loop-back re-execution.
-		extern MovieClip* actionFindMovieClipByName(const char* instance_name);
-		MovieClip* mc = actionFindMovieClipByName(obj->instance_name);
+		MovieClip* mc = ng_mc_for_sprite_obj(obj);
 		if (mc) { mc->display_obj = (void*)obj; actionSetCurrentContext(mc); actionSetBaseClip(mc); }
+		sync_sprite_counters_pre_init(obj, mc);
 	}
 
 	// Each sprite frame starts with a fresh SetTarget state (no explicit root target)
@@ -600,6 +732,7 @@ void exec_sprite_frame(SWFAppContext* app_context, DisplayObject* obj, frame_fun
 // ---------------------------------------------------------------------------
 // Forward declaration for the inner processing logic (processes a single depth index).
 static void process_sprite_init_at_depth(SWFAppContext* app_context, MovieClip* parent_mc, size_t depth_idx);
+void ng_goto_inline_place_hook(SWFAppContext* app_context, size_t depth);
 
 static void process_sprite_needs_init(SWFAppContext* app_context, MovieClip* parent_mc)
 {
@@ -930,20 +1063,9 @@ static void process_sprite_init_at_depth(SWFAppContext* app_context, MovieClip* 
 		}
 }
 
-#else
-// Graphics builds (wasm and native): use exec_sprite_frame from graphics_stubs.c
-// so sprite frame_funcs run with the right MC context (saves/restores
-// g_current_sprite_obj, g_current_context, base_clip, settarget state, and
-// active transform_data). Previously this was a bare `(f)(app)` — sprite
-// scripts ran in the root's context, which broke any test exercising
-// SetTarget / sprite-relative variable lookup in sprite-emitted code.
-extern void exec_sprite_frame(SWFAppContext* app_context, DisplayObject* obj, frame_func f);
-#define CALL_FRAME(app, obj, f) exec_sprite_frame(app, obj, f)
-#endif
 
 // Public wrapper for process_sprite_needs_init (called from tag_stubs.c for
 // attachMovie'd sprite child initialization).
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
 void process_sprite_needs_init_public(SWFAppContext* app_context, MovieClip* parent_mc)
 {
 	process_sprite_needs_init(app_context, parent_mc);
@@ -954,7 +1076,6 @@ void ng_set_script_only_mode(int mode)
 {
 	g_script_only_mode = mode;
 }
-#endif
 
 // ---------------------------------------------------------------------------
 // Helper 1: Advance sprite timelines recursively
@@ -963,6 +1084,16 @@ void ng_set_script_only_mode(int mode)
 // sprites (goto paths still recurse immediately).  The deferred recursion is
 // performed by advance_nested_sprite_frames() after the root frame script.
 int g_advance_defer_nested = 0;
+
+// Set by ng_attached_run_tree for the duration of its advance_sprite_frames
+// call: the temp entry it advances and the attachMovie'd clip that owns it.
+// That entry has no instance_name (ng_attachMovie mints a standalone
+// display_obj), so the post-frame child-init block below cannot find the
+// owner by name; without this it parented every sprite the clip's timeline
+// places to _root (s27 n-ragdoll-strokes: N's ninja limbs became
+// _root.instanceNNN / _root.footL orphans).
+static DisplayObject* g_attached_advance_obj = NULL;
+static MovieClip* g_attached_advance_mc = NULL;
 
 // When > 0, advance_sprite_frames is recursing into a parent's display list as
 // part of a manual-nav (gotoAndStop/gotoAndPlay) catch-up rebuild. A child
@@ -973,7 +1104,7 @@ int g_advance_defer_nested = 0;
 // (advance_nested_sprite_frames) intentionally DOES advance a nested clip on the
 // tick it was placed by a parent's frame script (execution_order4's clip1.child),
 // so the placed-this-tick skip is restricted to the goto catch-up path. See
-// SWFRecompDocs/status/2026-06-21-riddle-school-nested-clip-placed-this-tick-advance.md.
+// SWFRecomp-CC-history:SWFRecompDocs/status/2026-06-21-riddle-school-nested-clip-placed-this-tick-advance.md.
 int g_in_manual_nav_catchup_recurse = 0;
 
 // When 1, advance_sprite_frames BUILDS just-allocated nested sprites (runs their
@@ -1031,9 +1162,7 @@ static void invalidate_descendants_of_mc(SWFAppContext* app_context, MovieClip* 
 static void invalidate_mc_for_dl_entry(SWFAppContext* app_context, DisplayObject* obj);
 #endif
 
-// Forward decl — definition further down in this file. Used by both
-// browser-WASM (pending_remove finalize path in tagShowFrame and the
-// Place tags' consume_pending_remove block) and NO_GRAPHICS/OFFSCREEN_RENDER.
+// Forward decl — definition further down in this file. Used by every build.
 static void clear_display_entry(SWFAppContext* app_context, size_t depth);
 
 // ---------------------------------------------------------------------------
@@ -1218,11 +1347,19 @@ static void ng_sprite_park_no_end_tag(DisplayObject* obj)
 // Iterates the current global display_list for sprites and advances their
 // timelines.  After executing each sprite's frame function (while globals are
 // swapped to the sprite's list), recurse to advance any nested sprites.
+static void advance_sprite_frames_impl(SWFAppContext* app_context);
 void advance_sprite_frames(SWFAppContext* app_context)
 {
 #if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
 	if (catch_up_mode) return;
 #endif
+	const size_t saved_key = actionAQGetOrderKey();
+	advance_sprite_frames_impl(app_context);
+	actionAQSetOrderKey(saved_key);
+}
+
+static void advance_sprite_frames_impl(SWFAppContext* app_context)
+{
 
 	// Iterate in reverse-instantiation order (largest place_seq first), mirroring
 	// Ruffle's clip_exec_list LIFO traversal in core/src/avm1/runtime.rs (push at
@@ -1281,6 +1418,10 @@ void advance_sprite_frames(SWFAppContext* app_context)
 		DisplayObject* obj = &display_list[cur_depth];
 		if (obj->char_id == 0) continue;
 		if (obj->attach_registration) continue; // timeline owned by the attached-clip pump
+		// s29 browser-attach-order: entries this clip's advance queues keep its
+		// exec-list slot (actionAQOrderSortSince). A nested recursion stamps its
+		// own children and restores this on return (key saved at entry).
+		if (obj->place_seq != 0) actionAQSetOrderKey(obj->place_seq);
 		Character* ch = &dictionary[obj->char_id];
 
 		// Recurse into button display lists to advance their sprite children
@@ -1629,8 +1770,7 @@ void advance_sprite_frames(SWFAppContext* app_context)
 		// (mirrors swf_core.c's update of root_movieclip.currentframe).
 		if (obj->instance_name != NULL)
 		{
-			extern MovieClip* actionFindMovieClipByName(const char* instance_name);
-			MovieClip* smc = actionFindMovieClipByName(obj->instance_name);
+			MovieClip* smc = ng_mc_for_sprite_obj(obj);
 			if (smc) smc->currentframe = (int)frame + 1;
 		}
 
@@ -1666,11 +1806,15 @@ void advance_sprite_frames(SWFAppContext* app_context)
 		// Mark eligible for AS2 onEnterFrame dispatch (sprite actually advanced)
 		obj->enterframe_eligible = 1;
 
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
 		// Initialize any children placed by the frame function (deferred Phase 2
 		// scripts from eager init). Sprite frame functions don't have tagShowFrame,
 		// so process_sprite_needs_init must be called explicitly here.
 		// Only if any child actually needs init (avoid unnecessary MC lookups).
+		// s30 browser-clip-event-order: every build. Browser-WASM left a child
+		// placed by a sprite's LATER frame at sprite_initialized 0 forever (the
+		// tagShowFrame pass only reaches children of sprites that need init
+		// themselves), so its onClipEvent(enterFrame) never fired (gnash
+		// action_execution_order_test11 mc11/mc21/mc12).
 		{
 			int any_needs_init = 0;
 			for (size_t ci = 1; ci <= max_depth; ci++) {
@@ -1680,14 +1824,23 @@ void advance_sprite_frames(SWFAppContext* app_context)
 				}
 			}
 			if (any_needs_init) {
-				extern MovieClip* actionFindMovieClipByName(const char* instance_name);
 				extern MovieClip root_movieclip;
-				MovieClip* parent_for_init = (obj->instance_name != NULL)
-					? actionFindMovieClipByName(obj->instance_name) : NULL;
+				// The children's parent is the clip that owns `obj`.
+				// - Named entry: ng_mc_for_sprite_obj prefers the clip bound to
+				//   this very entry over a same-named one elsewhere.
+				// - The attachMovie'd clip ng_attached_run_tree is advancing:
+				//   unnamed entry, owner handed over explicitly.
+				// _root is only the last resort. A child parented there is an
+				// orphan: AS sees _root.<name>, and the OFFSCREEN attached pass
+				// draws it a second time at the stage origin, leaving the shared
+				// child entries on dynamic transform slots so the real compose
+				// reads an identity local matrix (N's d=0 limb bones showed).
+				MovieClip* parent_for_init = ng_mc_for_sprite_obj(obj);
+				if (parent_for_init == NULL && obj == g_attached_advance_obj)
+					parent_for_init = g_attached_advance_mc;
 				process_sprite_needs_init(app_context, parent_for_init ? parent_for_init : &root_movieclip);
 			}
 		}
-#endif
 
 		// Recurse: advance nested sprites within this sprite's display list.
 		// When g_advance_defer_nested is set (top-level call from swf_core.c),
@@ -1882,11 +2035,19 @@ void ng_construct_pending_registerclass_sprites(SWFAppContext* app_context)
 // Deferred recursion pass: for each root-level sprite, swap into its display
 // list and call advance_sprite_frames (which will now recurse normally since
 // g_advance_defer_nested is 0).
+static void advance_nested_sprite_frames_impl(SWFAppContext* app_context);
 void advance_nested_sprite_frames(SWFAppContext* app_context)
 {
 #if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
 	if (catch_up_mode) return;
 #endif
+	const size_t saved_key = actionAQGetOrderKey();
+	advance_nested_sprite_frames_impl(app_context);
+	actionAQSetOrderKey(saved_key);
+}
+
+static void advance_nested_sprite_frames_impl(SWFAppContext* app_context)
+{
 
 	// Reverse-instantiation order (place_seq DESC) — same Ruffle clip_exec_list
 	// LIFO semantics as advance_sprite_frames. The cap is tested against the
@@ -1934,6 +2095,7 @@ void advance_nested_sprite_frames(SWFAppContext* app_context)
 		DisplayObject* obj = &display_list[cur_depth];
 		if (obj->char_id == 0) continue;
 		if (obj->attach_registration) continue; // timeline owned by the attached-clip pump
+		if (obj->place_seq != 0) actionAQSetOrderKey(obj->place_seq);  // s29 browser-attach-order
 		Character* ch = &dictionary[obj->char_id];
 		if (ch->type != CHAR_TYPE_SPRITE) continue;
 		if (obj->sprite_display_list == NULL) continue;
@@ -2167,7 +2329,30 @@ static void ng_attached_run_tree(SWFAppContext* app_context, DisplayObject* obj,
 	// The attached root's display_obj has no instance_name, so the advance
 	// helper cannot resolve its MovieClip: run its frame under its own context.
 	if (self_mc && obj->instance_name == NULL) { actionSetCurrentContext(self_mc); actionSetBaseClip(self_mc); }
+	// A NAMED nested child resolves its clip by name inside the advance
+	// (exec_sprite_frame binds display_obj + context; the natural-advance
+	// _currentframe sync). Pre-bind self_mc to the live entry so
+	// ng_mc_for_sprite_obj picks it even when another clip shares the name
+	// (s26 n-pixel-pass, ASan-pinned heap-use-after-free on N's episode-select
+	// menu: the GLOBAL hit got display_obj = &tmp[1], was never repointed, and
+	// read freed memory after free(tmp) below). Repointed to obj after the
+	// copy-back.
+	if (self_mc && obj->instance_name != NULL) self_mc->display_obj = (void*)&tmp[1];
+	// Unknown self_mc: the name lookup binds whatever clip it finds to &tmp[1].
+	MovieClip* name_hit = NULL;
+	void* name_hit_prev = NULL;
+	if (self_mc == NULL && obj->instance_name != NULL) {
+		extern MovieClip* actionFindMovieClipByName(const char* instance_name);
+		name_hit = actionFindMovieClipByName(obj->instance_name);
+		if (name_hit) name_hit_prev = name_hit->display_obj;
+	}
+	DisplayObject* saved_att_obj = g_attached_advance_obj;
+	MovieClip* saved_att_mc = g_attached_advance_mc;
+	g_attached_advance_obj = &tmp[1];
+	g_attached_advance_mc = self_mc;
 	advance_sprite_frames(app_context);
+	g_attached_advance_obj = saved_att_obj;
+	g_attached_advance_mc = saved_att_mc;
 	actionSetCurrentContext(saved_ctx2);
 	actionSetBaseClip(saved_base2);
 	g_advance_defer_nested = saved_defer;
@@ -2176,6 +2361,12 @@ static void ng_attached_run_tree(SWFAppContext* app_context, DisplayObject* obj,
 	// queued frame-script payloads captured &tmp[1]: repoint them at obj
 	actionQueueRebaseSpriteObjPayloads(out_dl, 2 * sizeof(DisplayObject), (char*)obj - sizeof(DisplayObject));
 	if (out_dl != tmp) { free(tmp); tmp = out_dl; } // defensive: helper never grows a 1-entry list
+	// Unknown self_mc: exec_sprite_frame bound the global name hit to &tmp[1].
+	// Never leave it pointing into tmp: back to obj if that is what it held
+	// (or it held nothing), else to its own previous display object.
+	if (name_hit != NULL && name_hit->display_obj == (void*)&tmp[1])
+		name_hit->display_obj = (name_hit_prev == NULL || name_hit_prev == (void*)obj)
+		                        ? (void*)obj : name_hit_prev;
 	size_t next = tmp[1].sprite_current_frame;
 	*obj = tmp[1];
 	free(tmp);
@@ -2218,9 +2409,49 @@ static int ng_att_root_cmp(const void* a, const void* b)
 	return x->idx < y->idx ? -1 : (x->idx > y->idx);
 }
 
+// s26 per-movie display list (phase 1): sprites a loaded movie placed into a
+// dynamic holder's shell (MovieClip.loaded_dl_shell) are in no list the root
+// advance walks, so their timelines would freeze. Run the same sprite advance
+// over each shell, swapped in as the active list, under the holder's context
+// (the shape ng_attached_run_tree uses for an attached clip's own list).
+// Nested children advance inline (no Phase-3 deferral) -- HOLD: exec order.
+static void ng_advance_child_movie_shells(SWFAppContext* app_context)
+{
+	extern MovieClip* child_mc_cache[];
+	extern int child_mc_count;
+	extern int g_advance_defer_nested;
+	for (int i = 0; i < child_mc_count; i++) {
+		MovieClip* mc = child_mc_cache[i];
+		if (mc == NULL || mc->loaded_dl_shell == NULL || mc->display_obj != NULL) continue;
+		if (mc->depth == INT_MIN || mc->avm1_removed || mc->unloaded) continue;
+		DisplayObject* sh = (DisplayObject*)mc->loaded_dl_shell;
+		if (sh->sprite_display_list == NULL || sh->sprite_max_depth == 0) continue;
+		DisplayObject* saved_dl = display_list;
+		size_t saved_max = max_depth, saved_cap = display_list_capacity;
+		display_list = sh->sprite_display_list;
+		max_depth = sh->sprite_max_depth;
+		display_list_capacity = sh->sprite_dl_capacity;
+		int saved_defer = g_advance_defer_nested;
+		g_advance_defer_nested = 0;
+		MovieClip* saved_ctx = g_current_context;
+		MovieClip* saved_base = actionGetBaseClip();
+		actionSetCurrentContext(mc);
+		actionSetBaseClip(mc);
+		advance_sprite_frames(app_context);
+		actionSetCurrentContext(saved_ctx);
+		actionSetBaseClip(saved_base);
+		g_advance_defer_nested = saved_defer;
+		sh->sprite_display_list = display_list;
+		sh->sprite_max_depth = max_depth;
+		sh->sprite_dl_capacity = display_list_capacity;
+		display_list = saved_dl; max_depth = saved_max; display_list_capacity = saved_cap;
+	}
+}
+
 void ng_advance_attached_clip_playheads(SWFAppContext* app_context)
 {
 	if (catch_up_mode) return;
+	ng_advance_child_movie_shells(app_context);
 	extern MovieClip* child_mc_cache[];
 	extern int child_mc_count;
 	// Collect the eligible attached roots, then run them newest-attached
@@ -2246,10 +2477,6 @@ void ng_advance_attached_clip_playheads(SWFAppContext* app_context)
 		DisplayObject* obj = (DisplayObject*)mc->display_obj;
 		if (obj == NULL) continue;
 		if (obj->sprite_manual_next_frame) continue;     // a pending goto handles its own nav
-		// Browser-WASM "pfx*" one-shot morph particles keep their dedicated
-		// counter path (advance_attached_clip_natural): re-running their
-		// placement tags draws ratio-0 morph geometry under ratio-N matrices.
-		if (obj->natural_oneshot) continue;
 		if (obj->char_id == 0) continue;
 		Character* ch = &dictionary[obj->char_id];
 		if (ch->type != CHAR_TYPE_SPRITE) continue;
@@ -2318,19 +2545,31 @@ void ng_record_sprite_self_goto(DisplayObject* obj)
 
 void ng_apply_pending_sprite_self_gotos(SWFAppContext* app_context)
 {
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
 	if (catch_up_mode) { g_self_goto_count = 0; return; }
-#endif
 	size_t n = g_self_goto_count;
 	g_self_goto_count = 0;   // consume now so replays below don't re-enter the list
 	for (size_t i = 0; i < n; i++)
 	{
 		DisplayObject* obj = g_self_goto_objs[i];
 		if (obj == NULL || obj->char_id == 0) continue;
+		// attachMovie'd clip root: its entry is a standalone display_obj (no
+		// instance name, not in any timeline list), so no name lookup or
+		// deferred top-of-loop path ever reaches it (ng_attached_run_tree
+		// returns on a pending manual nav). Bind its clip by display_obj.
+		MovieClip* att_mc = NULL;
+		if (obj->instance_name == NULL) {
+			extern MovieClip* child_mc_cache[];
+			extern int child_mc_count;
+			for (int ai = 0; ai < child_mc_count; ai++) {
+				MovieClip* c = child_mc_cache[ai];
+				if (c != NULL && c->display_obj == (void*)obj && c->depth != INT_MIN) { att_mc = c; break; }
+			}
+		}
 		// Only a still-PLAYING pending nav is the gotoAndPlay self-loop. A
 		// gotoAndStop (is_playing==0) keeps its manual flag and the deferred
-		// top-of-loop path handles it next tick exactly as before.
-		if (!obj->sprite_manual_next_frame || !obj->sprite_is_playing) continue;
+		// top-of-loop path handles it next tick exactly as before. An attached
+		// root has no deferred path, so its gotoAndStop is applied here too.
+		if (!obj->sprite_manual_next_frame || (!obj->sprite_is_playing && att_mc == NULL)) continue;
 		Character* ch = &dictionary[obj->char_id];
 		if (ch->type != CHAR_TYPE_SPRITE || ch->sprite_frame_count == 0) continue;
 
@@ -2353,6 +2592,16 @@ void ng_apply_pending_sprite_self_gotos(SWFAppContext* app_context)
 		max_depth = obj->sprite_max_depth;
 		display_list_capacity = obj->sprite_dl_capacity;
 
+#if !defined(NO_GRAPHICS) && !defined(OFFSCREEN_RENDER)
+		// Browser: retire the child MovieClips of the entries freed below, so
+		// they don't orphan in child_mc_cache (the replay re-materializes the
+		// target frame's placements). From the deleted advance_attached_clip_frames.
+		for (size_t j = 1; j <= max_depth; ++j)
+		{
+			if (display_list[j].char_id != 0)
+				invalidate_mc_for_dl_entry(app_context, &display_list[j]);
+		}
+#endif
 		for (size_t j = 1; j <= max_depth; ++j)
 		{
 			if (display_list[j].sprite_display_list != NULL)
@@ -2367,13 +2616,28 @@ void ng_apply_pending_sprite_self_gotos(SWFAppContext* app_context)
 
 		int saved_sg_cm = catch_up_mode;
 		catch_up_mode = 1;
+		// An attached root's entry is unnamed, so exec_sprite_frame cannot bind
+		// its clip as the context, and this pass runs with _root as context:
+		// tagPlaceObject2's Phase-7b pre-create then parented every NAMED child
+		// of the replayed frames to _root (orphans the OFFSCREEN attached pass
+		// draws at identity, leaving the real children's compose with an
+		// identity local matrix: regression/avm1_attached_clip_selfgoto_child_parent
+		// image). Bind the clip as ng_attached_run_tree does for its advance.
+		MovieClip* sg_saved_ctx = g_current_context;
+		MovieClip* sg_saved_base = actionGetBaseClip();
+		if (att_mc) { actionSetCurrentContext(att_mc); actionSetBaseClip(att_mc); }
 		for (size_t f = 0; f <= target; f++)
 			if (f < ch->sprite_frame_count && ch->sprite_frame_funcs[f] != NULL)
 				CALL_FRAME(app_context, obj, ch->sprite_frame_funcs[f]);
+		if (att_mc) { actionSetCurrentContext(sg_saved_ctx); actionSetBaseClip(sg_saved_base); }
 		catch_up_mode = saved_sg_cm;
 
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
-		// Initialize children placed by the rebuilt target frame.
+		// Initialize children placed by the rebuilt target frame. Browser-WASM:
+		// timeline sprites only (s30 browser-timeline-self-goto); an attached root
+		// takes the build-only tail below instead.
+#if !defined(NO_GRAPHICS) && !defined(OFFSCREEN_RENDER)
+		if (att_mc == NULL)
+#endif
 		{
 			int any_needs_init = 0;
 			for (size_t ci = 1; ci <= max_depth; ci++) {
@@ -2385,10 +2649,29 @@ void ng_apply_pending_sprite_self_gotos(SWFAppContext* app_context)
 			if (any_needs_init) {
 				extern MovieClip* actionFindMovieClipByName(const char* instance_name);
 				extern MovieClip root_movieclip;
-				MovieClip* parent_for_init = (obj->instance_name != NULL)
-					? actionFindMovieClipByName(obj->instance_name) : NULL;
+				// Children belong to the navigating clip, never _root (same
+				// rule as advance_sprite_frames' post-frame init, 438121c22).
+				MovieClip* parent_for_init = att_mc ? att_mc : ng_mc_for_sprite_obj(obj);
 				process_sprite_needs_init(app_context, parent_for_init ? parent_for_init : &root_movieclip);
 			}
+		}
+
+#if !defined(NO_GRAPHICS) && !defined(OFFSCREEN_RENDER)
+		// Browser: build the sprites the target frame placed (their frame 0),
+		// without advancing pre-existing siblings -- ng_gotoFrameByMC's browser
+		// tail, which the deleted advance_attached_clip_frames approximated.
+		if (att_mc)
+		{
+			extern int g_build_only;
+			int saved_defer = g_advance_defer_nested;
+			int saved_bo = g_build_only;
+			g_advance_defer_nested = 0;
+			g_build_only = 1;
+			actionSetCurrentContext(att_mc); actionSetBaseClip(att_mc);
+			advance_sprite_frames(app_context);
+			actionSetCurrentContext(sg_saved_ctx); actionSetBaseClip(sg_saved_base);
+			g_build_only = saved_bo;
+			g_advance_defer_nested = saved_defer;
 		}
 #endif
 
@@ -2406,6 +2689,9 @@ void ng_apply_pending_sprite_self_gotos(SWFAppContext* app_context)
 		// tick; the observer already read the issuing frame in the flush).
 		obj->sprite_current_frame = (target + 1) % ch->sprite_frame_count;
 		obj->enterframe_eligible = 1;
+		// Attached roots report _currentframe from mc->currentframe, which
+		// only ng_attached_run_tree's natural advance writes.
+		if (att_mc) att_mc->currentframe = (int)target + 1;
 
 		obj->sprite_display_list = display_list;
 		obj->sprite_max_depth = max_depth;
@@ -2572,238 +2858,11 @@ void presync_nested_sprite_currentframe(SWFAppContext* app_context)
 }
 
 #if !defined(NO_GRAPHICS) && !defined(OFFSCREEN_RENDER)
-// ---------------------------------------------------------------------------
-// Browser-WASM: apply DEFERRED gotoAndStop/Play navigation to attachMovie'd
-// clips. The MC-targeted gotoAndStop handler (action.c) sets sprite-local nav
-// flags on an attached clip's standalone display_obj but does NOT execute the
-// frame inline — running it there would be reentrant (Doodle Jump calls
-// block.gotoAndStop(N) inside the levelcontainer's attachBlocks while-loop,
-// and a synchronous rebuild mid-loop caused game-overs). advance_sprite_frames
-// / advance_nested_sprite_frames only walk the root display list and timeline-
-// placed sprites, never the standalone display_obj of an attachMovie'd clip, so
-// nothing consumed those flags. This pass (called once per tick from
-// tagShowFrame, AFTER scripts/queues have drained) consumes them safely.
-//
-// For each attached clip with a pending nav flag it rebuilds the clip's own
-// sprite_display_list for the target frame, then runs advance_sprite_frames
-// over that list so any sprite the target frame placed (e.g. Doodle Jump's
-// blue moving platform: cloud frame 3 places sprite charId 32, which itself
-// contains the blue shape charId 35) gets its sub-display-list built and is
-// then recursed by render_display_list. Without the advance_sprite_frames step
-// the nested sprite stays empty and renders nothing. Gated to clips with the
-// flag set, so non-navigating attached clips (most Snake/Pong clips) are
-// untouched.
-void advance_attached_clip_frames(SWFAppContext* app_context)
-{
-	extern MovieClip* child_mc_cache[];
-	extern int child_mc_count;
-	extern size_t g_place_gen;
-	for (int i = 0; i < child_mc_count; i++)
-	{
-		MovieClip* mc = child_mc_cache[i];
-		if (mc == NULL || mc->depth == INT_MIN || mc->display_obj == NULL) continue;
-		DisplayObject* d = (DisplayObject*)mc->display_obj;
-		if (!d->sprite_manual_next_frame) continue;       // only pending navs
-		// Skip timeline-placed clips whose display_obj lives in the global
-		// display_list array — those are consumed by advance_sprite_frames.
-		uintptr_t dl_lo = (uintptr_t)display_list;
-		uintptr_t dl_hi = dl_lo + (uintptr_t)display_list_capacity * sizeof(DisplayObject);
-		if ((uintptr_t)d >= dl_lo && (uintptr_t)d < dl_hi) continue;
-		if (d->char_id == 0) continue;
-		Character* ch = &dictionary[d->char_id];
-		if (ch->type != CHAR_TYPE_SPRITE || ch->sprite_frame_count == 0) continue;
-
-		d->sprite_manual_next_frame = 0;
-		size_t target = d->sprite_next_frame;
-		if (target >= ch->sprite_frame_count) target = ch->sprite_frame_count - 1;
-
-		DisplayObject* saved_dl = display_list;
-		size_t saved_max = max_depth;
-		size_t saved_cap = display_list_capacity;
-		MovieClip* saved_ctx = g_current_context;
-
-		display_list = d->sprite_display_list;
-		max_depth = d->sprite_max_depth;
-		display_list_capacity = d->sprite_dl_capacity;
-
-		// Full rebuild from frame 0 (gotoAndStop is a jump). Free nested
-		// sub-lists and clear so a backward jump doesn't leave stale entries.
-		// First invalidate the cached child MovieClips for the entries we're
-		// about to free, so a manual nav (gotoAndStop/Play) on an attached clip
-		// doesn't orphan its old auto-instance children in child_mc_cache (same
-		// leak as the natural loop-back in advance_sprite_frames). The rebuild
-		// below re-materializes the target frame's placements.
-		for (size_t j = 1; j <= max_depth; ++j)
-		{
-			if (display_list[j].char_id != 0)
-				invalidate_mc_for_dl_entry(app_context, &display_list[j]);
-		}
-		for (size_t j = 1; j <= max_depth; ++j)
-		{
-			if (display_list[j].sprite_display_list != NULL)
-			{
-				ng_freeSpriteDL(app_context, display_list[j].sprite_display_list,
-			                display_list[j].sprite_dl_capacity);
-				display_list[j].sprite_display_list = NULL;
-			}
-			display_list[j].char_id = 0;
-		}
-		max_depth = 0;
-
-		actionSetCurrentContext(mc);
-		g_place_gen++;
-		int saved_cm = catch_up_mode;
-		// Intermediate frames: placement tags only. The TARGET frame runs with
-		// the caller's mode so its DoAction QUEUES (drains post-frame) — Flash
-		// runs a goto's target-frame actions; ng_gotoFrameByMC (the CI path for
-		// the same goto) does the same. Queued, never inline, so the reentrancy
-		// that made this pass deferred (Doodle Jump's attachBlocks loop) cannot
-		// recur.
-		for (size_t f = 0; f <= target && f < ch->sprite_frame_count; f++)
-		{
-			catch_up_mode = (f < target) ? 1 : saved_cm;
-			if (ch->sprite_frame_funcs[f] != NULL)
-				exec_sprite_frame(app_context, d, ch->sprite_frame_funcs[f]);
-		}
-		catch_up_mode = saved_cm;
-
-		// Build/advance sprites the target frame placed (nested sub-lists).
-		advance_sprite_frames(app_context);
-
-		actionSetCurrentContext(saved_ctx);
-
-		d->sprite_display_list = display_list;
-		d->sprite_max_depth = max_depth;
-		d->sprite_dl_capacity = display_list_capacity;
-		// NEXT frame to run (the attached-root convention, see
-		// ng_record_attached_playable): gotoAndPlay(T) shows T now and the shared
-		// pump (ng_advance_attached_clip_playheads, next tick's Phase 1) runs T+1.
-		d->sprite_current_frame = (target + 1) % ch->sprite_frame_count;
-		mc->currentframe = (int)target + 1;
-
-		display_list = saved_dl;
-		max_depth = saved_max;
-		display_list_capacity = saved_cap;
-		{ extern size_t g_tick_count; d->placed_at_tick = g_tick_count; }
-	}
-}
-
-// ---------------------------------------------------------------------------
-// Browser-WASM per-tick countdown of one-shot "pfx*" PARTICLE clips only.
-//
-// s24: every other attached clip — including the explicitly gotoAndPlay'd coins
-// and drones this pass was written for (v2 below) — now plays its real timeline
-// (frame tags + DoActions + nested children) through the pump shared with the CI
-// modes, ng_advance_attached_clip_playheads, called from swf.c's tick. That pump
-// skips natural_oneshot clips, which stay here for the morph-ratio reason below.
-// History of the gotoAndPlay'd half, kept for the record:
-//
-// Browser-WASM has no auto-advance for standalone attachMovie'd clips' own
-// timelines (advance_attached_clip_frames only services pending MANUAL navs; the
-// OFFSCREEN ng_advance_attached_clip_playheads counter pump is gated out). So a
-// coin's mc.gotoAndPlay("COLLECTED") (GoldObject.Dissapear) or a drone's
-// gotoAndPlay("...prefire") jumps once via ng_gotoFrameByMC and then FREEZES — the
-// disappear/transition animation never plays, leaving the clip on screen forever
-// (visual bug + needless overdraw).
-//
-// SAFETY (this is v2 — v1 advanced ALL is_playing clips and ran their frame
-// scripts, which let timeIndicator-class GUI clips re-create child clips every
-// tick and exploded `bar` to the 4096 cap):
-//   * Only clips with goto_play_active (set ONLY by ng_gotoFrameByMC(play=1)) are
-//     touched — never default-is_playing GUI/HUD clips.
-//   * Frames run with catch_up_mode=1 → PLACEMENT TAGS ONLY, NO DoAction. Nothing
-//     can attachMovie/createEmptyMovieClip from a frame script, so no chain
-//     reaction. (Trade-off: an animation whose end-frame *script* does the next
-//     transition won't transition — it just animates to its last frame.)
-//   * child_mc_count is snapshotted before the loop, so any clip created this tick
-//     can't be swept into the same pass.
-//   * One-shot: when the playhead wraps to frame 0 the clip stops (no loop), so a
-//     gotoAndPlay to a label plays forward once and parks on its last frame
-//     (matches a disappear/transition ending in stop()).
-// Browser-WASM only (OFFSCREEN keeps its counter pump; NO_GRAPHICS not
-// built here) → CI byte-identical, not CI-observable.
-void advance_attached_clip_natural(SWFAppContext* app_context)
-{
-	extern MovieClip* child_mc_cache[];
-	extern int child_mc_count;
-	extern size_t g_tick_count;
-	if (catch_up_mode) return;
-	uintptr_t dl_lo = (uintptr_t)display_list;
-	uintptr_t dl_hi = dl_lo + (uintptr_t)display_list_capacity * sizeof(DisplayObject);
-	int n = child_mc_count;   // snapshot: clips created this pass must not cascade in
-	for (int i = 0; i < n; i++)
-	{
-		MovieClip* mc = child_mc_cache[i];
-		if (mc == NULL || mc->depth == INT_MIN || mc->avm1_removed) continue;
-		if (mc->display_obj == NULL) continue;
-		DisplayObject* d = (DisplayObject*)mc->display_obj;
-		// One-shot particles only ("pfx*", REMOVED on wrap to mimic their
-		// final-frame removeMovieClip — see ng_attachMovie flagging).
-		int is_oneshot = d->natural_oneshot;
-		if (!is_oneshot) continue;
-		// Standalone attached clips only — timeline-placed clips advance via
-		// advance_sprite_frames (the flag is inert on them).
-		if ((uintptr_t)d >= dl_lo && (uintptr_t)d < dl_hi) continue;
-		if (!d->sprite_is_playing) { d->natural_oneshot = 0; continue; }
-		if (d->sprite_manual_next_frame) continue;
-		if (d->placed_at_tick == g_tick_count) continue; // placed this tick -> show frame 1 first
-		if (d->char_id == 0) { d->natural_oneshot = 0; continue; }
-		Character* ch = &dictionary[d->char_id];
-		if (ch->type != CHAR_TYPE_SPRITE || ch->sprite_frame_count <= 1) { d->natural_oneshot = 0; continue; }
-		size_t fc = ch->sprite_frame_count;
-
-		// sprite_current_frame is the NEXT frame to execute (ng_gotoFrameByMC left
-		// it at (target+1)%fc; a fresh attach leaves it at 1). If it wrapped to 0 the
-		// one-shot animation has played its last frame.
-		size_t frame = d->sprite_current_frame;
-		if (frame == 0)
-		{
-			if (is_oneshot)
-			{
-				// Particle reached the end of its authored lifetime: the SWF's final
-				// frame would call this.removeMovieClip() (never executed — we don't run
-				// the particle's frame scripts) — do the removal directly so the clip
-				// stops rendering and its child_mc_cache slot can be reclaimed (no
-				// leftover line, no overdraw).
-				extern void actionInvalidateCachedMovieClipDirect(SWFAppContext*, MovieClip*);
-				d->sprite_is_playing = 0;
-				d->natural_oneshot = 0;
-				actionInvalidateCachedMovieClipDirect(app_context, mc);
-				continue;
-			}
-			d->sprite_is_playing = 0;
-			continue;
-		}
-
-		if (is_oneshot)
-		{
-			// Attached morph-shape particles ("pfx*" — DefineLaserCharge/Spark etc.
-			// are DefineMorphShapes animated by per-frame RATIO) CANNOT be ratio-
-			// interpolated per-instance in this renderer: morph interpolation runs as
-			// a per-character pre-pass into a SHARED vertex buffer over the ROOT
-			// display_list only (tag.c ~5802), and render_display_list draws attached
-			// morphs at morph_start_offset (ratio 0). Re-running each frame's placement
-			// tags would apply that frame's MATRIX (authored for the ratio-N morphed
-			// geometry) to the ratio-0 geometry actually drawn → corrupt scale/position
-			// (the user's "data looks corrupt"). So DON'T re-run placement tags: keep
-			// the particle at its consistent attach-time frame-0 appearance and just
-			// count its authored lifetime down, then remove on wrap (above). This keeps
-			// the leftover-line + overdraw fix (the particle still self-removes) without
-			// the morph mismatch. Trade-off: the particle doesn't play its grow/fade
-			// in-between frames (a faithful version needs per-instance morph vertex
-			// buffers — a separate renderer change).
-			d->sprite_current_frame = (frame + 1) % fc;
-			mc->currentframe = (int)frame + 1;
-			continue;
-		}
-	}
-}
-
 // Browser-WASM: promote sprite_initialized 1→2 inside attachMovie'd clips'
 // standalone display lists. upgrade_sprite_initialized (called from tagShowFrame)
 // only walks the global display_list, so nested sprites placed inside an attached
 // clip (e.g. Doodle Jump's blue platform charId 32 "aaa", placed by
-// advance_attached_clip_frames into the cloud's STANDALONE list) never reach 2 and
+// its goto into the cloud's STANDALONE list) never reach 2 and
 // gather_clip_ef_entries (which requires >=2) skips them — so their
 // onClipEvent(enterFrame) clip actions never fire. Run the same recursive
 // promotion over each attached clip's standalone list once per tick.
@@ -3006,25 +3065,56 @@ u32 ng_get_original_transform_id(DisplayObject* obj)
 static u32 g_next_dynamic_cxform_slot;   // next available slot in cxform_buffer
 static u32 g_cxform_slot_capacity;       // total slots available
 
-// Save/restore stack for cxform_id overrides during render
-#define MAX_CXFORM_OVERRIDES 256
+// Save/restore stack for cxform_id overrides during render. Growable (s26
+// w2-robustness-land): it was a fixed 256-entry array whose overflow pushes
+// were silently NOT recorded, so a tinted container with > 256 children left
+// stale dynamic cxform ids on those children into the next frame, where the
+// dynamic slot has been reused for other content. Pushes are recorded for
+// inherited parent slots too, not only the dynamic slots.
 typedef struct { DisplayObject* obj; u32 original_id; } CxformOverride;
-static CxformOverride g_cxform_overrides[MAX_CXFORM_OVERRIDES];
+static CxformOverride* g_cxform_overrides;
+static size_t g_cxform_override_cap;
 static int g_cxform_override_count;
 
+static int g_attached_cx_cache_n;   // attached_mc_world_cxform slot dedupe
+static void lga_reset(void);
 static void cxform_overrides_reset(void)
 {
 	g_cxform_override_count = 0;
+	lga_reset();   // s27: the recorded LAYER group alphas pair with these slots
+	// Called at both per-frame rewinds of g_next_dynamic_cxform_slot: every
+	// cached dynamic slot is about to be reused for other content.
+	g_attached_cx_cache_n = 0;
 }
 
 static void cxform_overrides_push(DisplayObject* obj, u32 original_id)
 {
-	if (g_cxform_override_count < MAX_CXFORM_OVERRIDES)
+	if ((size_t) g_cxform_override_count < g_cxform_override_cap
+		|| ng_table_grow((void**) &g_cxform_overrides, &g_cxform_override_cap,
+		                 sizeof(*g_cxform_overrides), 256))
 	{
 		g_cxform_overrides[g_cxform_override_count].obj = obj;
 		g_cxform_overrides[g_cxform_override_count].original_id = original_id;
 		g_cxform_override_count++;
 	}
+}
+
+// The id an entry had before this tick's cxform overrides re-pointed it (its
+// baked placement slot), for the runtime-ColorMatrix fold.
+static u32 cxform_original_id(const DisplayObject* obj)
+{
+	for (int i = 0; i < g_cxform_override_count; i++)
+		if (g_cxform_overrides[i].obj == obj) return g_cxform_overrides[i].original_id;
+	return obj->cxform_id;
+}
+
+// s26 w2-text-cx-jpeg3: the same lookup for action.c's AVM1/timeline text
+// colour transform (actionIterateTextFields / ...Glyphs / the orphan walk),
+// which can run while compose_children has an entry re-pointed at an
+// inherited or minted GPU-only slot.
+u32 tag_entry_baked_cxform_id(const DisplayObject* obj)
+{
+	return cxform_original_id(obj);
 }
 
 static void cxform_overrides_restore(void)
@@ -3138,8 +3228,107 @@ static void dyn_mc_compose_parent_chain(float xform[16], const MovieClip* mc)
 	}
 }
 
+static int cab_snap_delta(DisplayObject* obj, const float world[16],
+                          float* dx, float* dy);
+// s25 w2-dynclip-cxform: the colour channel of a DYNAMIC clip. Color.setRGB /
+// setTransform and transform.colorTransform write mc->cx_*, and a runtime
+// ColorMatrixFilter lands in mc->dyn_cm (action.c avm1DynClipCaptureCM), but
+// the Drawing-API leaves were always drawn with cxform 0, so none of it ever
+// rendered (dynclip R3). local = cx o CM (Ruffle display_object.rs
+// render_base: the filters run on the cached bitmap, the colour transform
+// after). The alpha MULTIPLIER is left at 1: `_alpha` keeps its existing route
+// (folded into the fill/line alpha in fillDrawingInfos, the group alpha of a
+// filter root, AttachedBitmapInfo.alpha), so it is never applied twice.
+// `post` = 1 uses only the CMs after the first non-CM filter (dyn_cm_post):
+// what a filter root's own glow / shadow colour goes through.
+static void compose_cxform20(float out[20], const float* outer, const float* inner);
+static void dyn_mc_local_cxform(float out[20], const MovieClip* mc, int post)
+{
+	memset(out, 0, 20 * sizeof(float));
+	out[0]  = mc->cx_ra / 100.0f;
+	out[5]  = mc->cx_ga / 100.0f;
+	out[10] = mc->cx_ba / 100.0f;
+	out[15] = 1.0f;
+	out[16] = mc->cx_rb / 255.0f;
+	out[17] = mc->cx_gb / 255.0f;
+	out[18] = mc->cx_bb / 255.0f;
+	out[19] = mc->cx_ab / 255.0f;
+	u8 bit = post ? 2 : 1;
+	if (mc->dyn_cm_flags & bit) {
+		float t[20];
+		compose_cxform20(t, out, post ? mc->dyn_cm_post : mc->dyn_cm);
+		memcpy(out, t, sizeof(t));
+	}
+}
+
+static int dyn_cx_is_identity(const float cx[20])
+{
+	for (int k = 0; k < 16; k++)
+		if (fabsf(cx[k] - ((k % 5) == 0 ? 1.0f : 0.0f)) > 1e-6f) return 0;
+	for (int k = 16; k < 20; k++)
+		if (fabsf(cx[k]) > 1e-6f) return 0;
+	return 1;
+}
+
+// World colour transform of dynamic clip `mc`: its local one composed under
+// every dynamic ancestor's (the same chain dyn_mc_compose_parent_chain walks
+// for the matrix; it stops at _root or the first placed / attached clip).
+// Returns 1 when the result is non-identity.
+static void build_cxform_from_obj(float out[20], const DisplayObject* obj);
+// s26 w1-pixel-layer-colour (w2-dynclip §6 limit 1): the dynamic chain ends at
+// a PLACED ancestor (or _root). Compose that ancestor's own colour transform
+// and every placed ancestor above it: its runtime override (Color / _alpha,
+// cx_overridden) or its baked PlaceObject CXFORM. Called from
+// apply_dynamic_mc_transforms, which runs BEFORE compose_children rewrites
+// entry slots, so an entry's cxform_id is still its own (baked) slot here.
+static SWFAppContext* g_placed_anchor_app = NULL;   // set by apply_dynamic_mc_transforms
+static void placed_anchor_world_cxform(float out[20], const MovieClip* mc)
+{
+	SWFAppContext* app_context = g_placed_anchor_app;
+	if (app_context == NULL) return;
+	const MovieClip* p = mc->parent;
+	int guard = 0;
+	while (p != NULL && p != &root_movieclip && p->display_obj == NULL && guard++ < 64)
+		p = p->parent;
+	GEN_EXTERN_CXFORM_DATA;
+	u32 baked = (app_context->cxform_data_size > 0)
+		? (u32)(app_context->cxform_data_size / (20 * sizeof(float))) : 0;
+	for (; p != NULL && p != &root_movieclip && guard++ < 128; p = p->parent)
+	{
+		const DisplayObject* e = (const DisplayObject*) p->display_obj;
+		if (e == NULL || p->depth == INT_MIN) continue;
+		float own[20], t[20];
+		if (e->cx_overridden) build_cxform_from_obj(own, e);
+		else if (e->cxform_id != 0 && e->cxform_id < baked)
+			memcpy(own, (const float*)app_context->cxform_data + e->cxform_id * 20, sizeof(own));
+		else continue;
+		compose_cxform20(t, own, out);
+		memcpy(out, t, sizeof(t));
+	}
+}
+
+static int dyn_mc_world_cxform(float out[20], const MovieClip* mc, int self_post)
+{
+	dyn_mc_local_cxform(out, mc, self_post);
+	int guard = 0;
+	const MovieClip* top = mc;
+	for (MovieClip* p = dyn_mc_dynamic_parent(mc); p != NULL && guard < 64;
+	     p = dyn_mc_dynamic_parent(p), guard++)
+	{
+		top = p;
+		float P[20], t[20];
+		dyn_mc_local_cxform(P, p, 0);
+		if (dyn_cx_is_identity(P)) continue;
+		compose_cxform20(t, P, out);
+		memcpy(out, t, sizeof(t));
+	}
+	placed_anchor_world_cxform(out, top);
+	return !dyn_cx_is_identity(out);
+}
+
 static void apply_dynamic_mc_transforms(SWFAppContext* app_context)
 {
+	g_placed_anchor_app = app_context;
 	extern MovieClip* child_mc_cache[];
 	extern int child_mc_count;
 
@@ -3149,14 +3338,53 @@ static void apply_dynamic_mc_transforms(SWFAppContext* app_context)
 		// Clear any stale slot from previous ticks (per-tick allocator
 		// resets g_next_dynamic_xform_slot, so stashed IDs are invalid).
 		mc->dynamic_xform_slot = 0;
+		mc->dynamic_cxform_slot = 0;
 		if (mc->depth == INT_MIN) continue;       // removed
-		if (mc->display_obj != NULL) continue;    // placed — handled by display_list loop
+		if (mc->display_obj != NULL) {
+			// s25 w1-pixel-drawing PROTOTYPE: a clip WITH a display entry
+			// draws its Drawing-API paths through last_transform_id, the
+			// baked LOCAL slot. That misses AS-set _x/_y (attachMovie'd clips
+			// keep slot 0) and every ancestor. Give a drawing clip that is
+			// AS-moved or nested a world slot. Root-level timeline clips with
+			// no AS edits keep the old route (local == world there).
+			if (mc->drawing_state == NULL) continue;
+			if (mc->as_set_flags == 0 && (mc->parent == NULL || mc->parent == &root_movieclip)) continue;
+			extern int actionGetMCWorldMatrixTwips(void* mc_v, double out[6]);
+			double w[6];
+			if (!actionGetMCWorldMatrixTwips(mc, w)) continue;
+			u32 ws = g_next_dynamic_xform_slot;
+			if (ws >= g_xform_slot_capacity) continue;
+			g_next_dynamic_xform_slot++;
+			float wx[16] = { (float)w[0], (float)w[1], 0, 0, (float)w[2], (float)w[3], 0, 0,
+			                 0, 0, 1, 0, (float)w[4], (float)w[5], 0, 1 };
+			renderer_write_transform(context, ws, wx);
+			mc->dynamic_xform_slot = ws;
+			mc->dyn_xform_lin[0] = wx[0]; mc->dyn_xform_lin[1] = wx[1];
+			mc->dyn_xform_lin[2] = wx[4]; mc->dyn_xform_lin[3] = wx[5];
+			continue;
+		}
+		// s25 w2-dynclip-cxform: mint the colour slot first (the matrix arm
+		// below skips identity-transform clips). Only non-identity colours
+		// take a slot, so an untinted movie spends none of the budget.
+		if (mc->drawing_state != NULL || mc->attached_bitmap_pixels != NULL) {
+			float cx[20];
+			if (dyn_mc_world_cxform(cx, mc, 0)
+			    && g_next_dynamic_cxform_slot < g_cxform_slot_capacity) {
+				u32 cslot = g_next_dynamic_cxform_slot++;
+				renderer_write_cxform(context, cslot, cx);
+				memcpy(mc->dyn_cx, cx, sizeof(cx));
+				mc->dynamic_cxform_slot = cslot;
+			}
+		}
 		// s23 w2-dynclip-transform: a dynamic child of a dynamic parent must
 		// inherit the parent's AS-set transform (Flash composes the whole
 		// chain; empty_child_filter_bounds drew both clips' parts unscaled at
 		// the origin). Only the fully-dynamic chain composes here.
 		int chain_xf = dyn_mc_chain_has_xform(mc);
-		if (mc->as_set_flags == 0 && !chain_xf) continue;  // identity — fall through to last_transform_id
+		extern int actionGetPlacedAncestorWorldMatrix(void* mc_v, double out[6]);
+		double placed_w[6];
+		int has_placed = actionGetPlacedAncestorWorldMatrix(mc, placed_w);
+		if (mc->as_set_flags == 0 && !chain_xf && !has_placed) continue;  // identity — fall through to last_transform_id
 
 		u32 new_slot = g_next_dynamic_xform_slot;
 		if (new_slot >= g_xform_slot_capacity) continue;  // exhausted
@@ -3176,6 +3404,31 @@ static void apply_dynamic_mc_transforms(SWFAppContext* app_context)
 		if (mc->as_set_flags != 0)
 			apply_as_transform(xform, mc, (u8)(1|2|4|8|16));
 		if (chain_xf) dyn_mc_compose_parent_chain(xform, mc);
+		// s25 w1-pixel-drawing PROTOTYPE: the dynamic chain ends at a
+		// timeline-placed sprite; compose its world matrix on top.
+		if (has_placed) {
+			float a = xform[0], b = xform[1], c = xform[4], d = xform[5];
+			float tx = xform[12], ty = xform[13];
+			xform[0]  = (float)(placed_w[0] * a  + placed_w[2] * b);
+			xform[1]  = (float)(placed_w[1] * a  + placed_w[3] * b);
+			xform[4]  = (float)(placed_w[0] * c  + placed_w[2] * d);
+			xform[5]  = (float)(placed_w[1] * c  + placed_w[3] * d);
+			xform[12] = (float)(placed_w[0] * tx + placed_w[2] * ty + placed_w[4]);
+			xform[13] = (float)(placed_w[1] * tx + placed_w[3] * ty + placed_w[5]);
+			// The placed ancestor's cacheAsBitmap / filter blit snap carries
+			// its whole subtree (Ruffle blits the cache texture once).
+			MovieClip* pa = mc->parent;
+			while (pa != NULL && pa->display_obj == NULL) pa = pa->parent;
+			if (pa != NULL) {
+				float pw[16] = { (float)placed_w[0], (float)placed_w[1], 0, 0,
+				                 (float)placed_w[2], (float)placed_w[3], 0, 0,
+				                 0, 0, 1, 0, (float)placed_w[4], (float)placed_w[5], 0, 1 };
+				float sdx, sdy;
+				if (cab_snap_delta((DisplayObject*)pa->display_obj, pw, &sdx, &sdy)) {
+					xform[12] += sdx; xform[13] += sdy;
+				}
+			}
+		}
 
 		renderer_write_transform(context, new_slot, xform);
 		mc->dynamic_xform_slot = new_slot;
@@ -3269,12 +3522,68 @@ static int cx_is_identity(const float cx[20])
 	return 1;
 }
 
+// The ColorMatrixFilter members of an AVM1 RUNTIME filter list (`mc.filters = [..., new ColorMatrixFilter(m)]`).
+// Only runtime lists are folded here: they are the MC-owned FilterListData
+// whose depth is (size_t)-1 (action.c avm1McFilterList). SWF-authored
+// PlaceObject3 ColorMatrix members are already folded into the placement
+// cxform by the recompiler and must not be applied twice.
+// The CM is a straight-RGBA 4x5 matrix, the same shape as our cxform
+// (column-major 4x4 + add/255), so it composes as one: Ruffle runs it as a
+// filter pass over the cached bitmap, before the object's colour transform
+// (display_object.rs render_base), i.e. effective = cx o CM. Exact for a
+// CM-only list and for CMs that follow every other filter. `suffix` = 1
+// composes only the CMs AFTER the first non-CM member (what a filter's own
+// colour must go through). A CM BEFORE a glow/shadow is approximated: only
+// the per-pass clamp ordering differs.
+static int obj_runtime_cm(const DisplayObject* obj, float out[20], int suffix)
+{
+	const FilterListData* fl = (const FilterListData*) obj->filter_chain;
+	if (fl == NULL || fl->depth != (size_t) -1 || fl->count == 0) return 0;
+	int have = 0, seen_filter = 0;
+	for (u8 n = 0; n < fl->count; n++)
+	{
+		const FilterListEntry* e = &fl->entries[n];
+		if (e->type != 6) { seen_filter = 1; continue; }
+		if (suffix && !seen_filter) continue;
+		float m[20];
+		for (int col = 0; col < 4; col++)
+			for (int row = 0; row < 4; row++)
+				m[col * 4 + row] = e->cm_matrix[row * 5 + col];
+		for (int row = 0; row < 4; row++)
+			m[16 + row] = e->cm_matrix[row * 5 + 4] / 255.0f;
+		if (!have) { memcpy(out, m, sizeof(m)); have = 1; }
+		else { float t[20]; compose_cxform20(t, m, out); memcpy(out, t, sizeof(t)); }
+	}
+	return have;
+}
+
+static void cx_set_identity(float out[20])
+{
+	memset(out, 0, 20 * sizeof(float));
+	out[0] = out[5] = out[10] = out[15] = 1.0f;
+}
+
 // Seed the recursive cxform composition from a ROOT display-list entry: its
 // runtime override when it has one, otherwise its baked placement slot.
 // Returns 1 (and fills out) only when the result is non-identity — an identity
 // seed is passed down as NULL so children keep their own baked slots and the
 // dynamic-slot budget is untouched.
+static int root_seed_cxform_base(SWFAppContext* app_context, DisplayObject* obj,
+	float out[20]);
 static int root_seed_cxform(SWFAppContext* app_context, DisplayObject* obj,
+	float out[20])
+{
+	float rcm[20];
+	if (obj_runtime_cm(obj, rcm, 0)) {
+		float base[20], t[20];
+		if (!root_seed_cxform_base(app_context, obj, base)) cx_set_identity(base);
+		compose_cxform20(t, base, rcm);
+		memcpy(out, t, sizeof(t));
+		return !cx_is_identity(out);
+	}
+	return root_seed_cxform_base(app_context, obj, out);
+}
+static int root_seed_cxform_base(SWFAppContext* app_context, DisplayObject* obj,
 	float out[20])
 {
 	if (obj->cx_overridden) {
@@ -3284,15 +3593,36 @@ static int root_seed_cxform(SWFAppContext* app_context, DisplayObject* obj,
 	GEN_EXTERN_CXFORM_DATA;
 	u32 baked = (app_context->cxform_data_size > 0)
 		? (u32)(app_context->cxform_data_size / (20 * sizeof(float))) : 0;
-	if (obj->cxform_id != 0 && obj->cxform_id < baked) {
+	u32 seed_id = cxform_original_id(obj);
+	if (seed_id != 0 && seed_id < baked) {
 		// app_context->cxform_data, not the `cxform_data` symbol: with child
 		// movies linked the id is an index into the COMBINED table and the
 		// symbol is only the root's prefix of it (multi-SWF render slice).
-		memcpy(out, (const float*)app_context->cxform_data + obj->cxform_id * 20,
+		memcpy(out, (const float*)app_context->cxform_data + seed_id * 20,
 		       20 * sizeof(float));
 		return !cx_is_identity(out);
 	}
 	return 0;
+}
+
+// The two root "runtime cxform" loops: an AS-overridden cxform (cx_*), and a
+// runtime ColorMatrixFilter on a ROOT entry folded on top of whatever cxform
+// the entry already has. A sprite / button needs the minted
+// slot too: compose_children hands an un-tinted child the PARENT'S SLOT.
+static int root_entry_runtime_cxform(SWFAppContext* app_context,
+	DisplayObject* obj, float cx[20])
+{
+	float rcm[20];
+	int has_cm = obj_runtime_cm(obj, rcm, 0);
+	if (!obj->cx_overridden && !has_cm) return 0;
+	if (obj->cx_overridden) build_cxform_from_obj(cx, obj);
+	else if (!root_seed_cxform_base(app_context, obj, cx)) cx_set_identity(cx);
+	if (has_cm) {
+		float t[20];
+		compose_cxform20(t, cx, rcm);
+		memcpy(cx, t, sizeof(t));
+	}
+	return 1;
 }
 
 // Ruffle lerp_color: (a*start + b*end) as u8 — TRUNCATION on the u8 scale, per
@@ -3309,6 +3639,36 @@ static inline float morph_lerp_color_u8(float start, float end, float t)
 	u32 su = (u32) (start * 255.0f + 0.5f);
 	u32 eu = (u32) (end   * 255.0f + 0.5f);
 	return (float) (u32) (a_w * su + b_w * eu) / 255.0f;
+}
+
+// Draw one morph-shape instance at ITS ratio (renderer_draw_morph lerps into
+// per-frame dynamic vertices/colour slots). The compose passes used to lerp
+// into the character's single shared vertex region, so two instances of one
+// morph at different ratios in one frame both drew the last-composed ratio
+// (N's gold pickups, s26 n-gold-streaks).
+static void draw_morph_instance(SWFAppContext* app_context, const Character* ch,
+	u16 ratio, u32 transform_id, u32 cxform_id)
+{
+	float t = (float) ratio / 65535.0f;
+	const u32* start = (const u32*) (app_context->shape_data + ch->morph_start_offset * 4 * sizeof(u32));
+	const float* end = (const float*) (app_context->morph_end_shape_data + ch->morph_end_offset * 2 * sizeof(float));
+	float colors_stack[16 * 4];
+	float* colors = colors_stack;
+	u32 ncol = (u32) ch->morph_color_count;
+	if (ncol > 16) {
+		colors = (float*) malloc((size_t) ncol * 4 * sizeof(float));
+		if (colors == NULL) ncol = 0, colors = colors_stack;
+	}
+	for (u32 c = 0; c < ncol; c++) {
+		const float* sc = (const float*) (app_context->color_data) + (ch->morph_color_start + c) * 4;
+		const float* ec = (const float*) (app_context->morph_end_color_data) + (ch->morph_end_color_start + c) * 4;
+		for (int k = 0; k < 4; k++)
+			colors[c * 4 + k] = morph_lerp_color_u8(sc[k], ec[k], t);
+	}
+	renderer_draw_morph(context, ch->morph_start_offset, ch->morph_start_size,
+		start, end, t, (u32) ch->morph_color_start, ncol, colors,
+		transform_id, cxform_id);
+	if (colors != colors_stack) free(colors);
 }
 
 // ---------------------------------------------------------------------------
@@ -3339,10 +3699,87 @@ static inline float morph_lerp_color_u8(float start, float end, float t)
 // CPU-side transform table, which a dynamic slot has no entry in).
 static int opaque_bg_local_bounds(DisplayObject* obj, float* b);
 
+// s26 w2-cm-chain-cab-edge: an entry whose PlaceObject3 ColorMatrixFilters the
+// recompiler could NOT fold exactly into its placement cxform
+// (swf.cpp PlaceCmCompose::live: a clamp between chained CMs, or an alpha row
+// that reads colour / RGB rows that read alpha, which an AA edge
+// unpremultiplies differently) carries them as LIVE type-6 chain members
+// (tagSetColorMatrixLive). Such an entry takes the filter route even with no
+// type 1-4 filter (filter_type == 0), and render_filtered_core runs each CM as
+// a per-texel pass (renderer_run_color_matrix), like avm2_render_filtered.
+static inline int obj_filter_routed(const DisplayObject* obj)
+{
+	return obj->filter_type != 0
+	    || (obj->cm_live && obj->filter_chain != NULL);
+}
+
+// s27 w2-applyfilter-cm: a LIVE ColorMatrix-only entry (no type 1-4 filter,
+// no cacheAsBitmap). FP32 does NOT snap it. First measured on the alpha-bias
+// case (regression/avm1_po3_cm_alpha_bias_edge: half-coverage (255,127,127)
+// at x = 110 / y = 80 of a rect at 110.5, where Ruffle snaps to whole pixels
+// 111..169); s27 w2b-avm1-applyfilter-flash widened it to EVERY live CM-only
+// entry on the FP32 capture of regression/avm1_po3_color_matrix_live, whose
+// quadrant 4 (A' = 0.5 R, no bias, rect at 110.5) covers 110..169 x 80..119
+// in Flash (the half-covered rim reads the full (255,127,127): the alpha is
+// computed from unpremultiplied red) where Ruffle's snap gives 111..169.
+static int obj_live_cm_only(const DisplayObject* obj)
+{
+	if (!obj->cm_live || obj->filter_type != 0 || obj->cache_as_bitmap) return 0;
+	const FilterListData* fl = (const FilterListData*) obj->filter_chain;
+	if (fl == NULL || fl->count == 0) return 0;
+	for (u8 i = 0; i < fl->count; i++)
+		if (fl->entries[i].type != 6) return 0;
+	return 1;
+}
+
+// The composed world of a live CM-only entry, noted where compose_children
+// writes its slot (the renderer's xform mirror is not always allocated). One
+// row per entry (latest wins); a row is used only while its slot is current.
+#define CM_WORLD_NOTES 32
+static struct { const DisplayObject* obj; u32 slot; float m[16]; } g_cm_world[CM_WORLD_NOTES];
+static int g_cm_world_next = 0;
+static void cm_world_note(const DisplayObject* obj, const float composed[16])
+{
+	if (!obj_live_cm_only(obj)) return;
+	int k;
+	for (k = 0; k < CM_WORLD_NOTES; k++)
+		if (g_cm_world[k].obj == obj) break;
+	if (k == CM_WORLD_NOTES) { k = g_cm_world_next; g_cm_world_next = (k + 1) % CM_WORLD_NOTES; }
+	g_cm_world[k].obj = obj;
+	g_cm_world[k].slot = obj->transform_id;
+	memcpy(g_cm_world[k].m, composed, sizeof(g_cm_world[k].m));
+}
+
 // Entries Ruffle bitmap-caches: explicit cacheAsBitmap, or any filter list.
 static inline int cab_snaps(const DisplayObject* obj)
 {
-	return obj->cache_as_bitmap || obj->filter_type != 0;
+	if (obj_live_cm_only(obj)) return 0;
+	return obj->cache_as_bitmap || obj_filter_routed(obj);
+}
+
+// s30 w2-lowq-land: an UNFILTERED cacheAsBitmap entry whose blit snap MOVED
+// its subtree (cab_snap_delta != 0) carries the LOW vertex-tie exemption in
+// its matrix's z scale, m[10] = 2 (it multiplies z = 0: no position change;
+// m[8] / m[9] are taken by the TSNAP accumulator; children composed from the
+// matrix inherit m[10] >= 2). The tie bias
+// (render_webgpu.c LOWQ_VS_POSITION) is a rule on Flash's own cache-space
+// geometry; our snap shifts that geometry by the blit remainder, which
+// manufactures exact-centre ties Flash never sees (visual/cache_as_bitmap/
+// scroll_rect, FP32 exact: the -0.5 px stroke bounds snap the subtree +0.5 px
+// and put the cyan fill's right edge on 229.5). Kill switch
+// SWF_LOWQ_TIE_CAB_EXEMPT=0.
+static inline void cab_tie_exempt(const DisplayObject* obj, float m[16])
+{
+#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+	static int on = -1;
+	if (on < 0) {
+		const char* e = getenv("SWF_LOWQ_TIE_CAB_EXEMPT");
+		on = !(e != NULL && e[0] == '0');
+	}
+	if (on && obj != NULL && obj->filter_type == 0) m[10] = 2.0f;
+#else
+	(void)obj; (void)m;
+#endif
 }
 
 // World-space AABB minimum of `obj`'s local bounds under `world`, in twips.
@@ -3380,6 +3817,7 @@ static int build_filter_chain(const DisplayObject* obj,
 static void filter_draw_offset_px(const DisplayObject* obj, double vs,
                                   double* ox, double* oy)
 {
+	// PASS_SCALES, ported from Ruffle swf/src/types/blur_filter.rs.
 	static const double pass_scales[15] = {
 		1.0, 2.1, 2.7, 3.1, 3.5, 3.8, 4.0, 4.2, 4.4, 4.6, 5.0, 6.0, 6.0, 7.0, 7.0 };
 	FilterListEntry scratch;
@@ -3434,6 +3872,26 @@ static int cab_snap_delta(DisplayObject* obj, const float world[16],
 	// visual/filters/blur_scales_with_screen 30440 -> 0 and
 	// drop_shadow_scales_with_screen 400 -> 0.
 	if (obj == NULL || !cab_snaps(obj)) return 0;
+#if !defined(MSAA_SAMPLES) || MSAA_SAMPLES > 1
+	// s29 w2-pixel-gaps-land (w1-pixel-flash-gaps prototype C): Flash 32 at
+	// quality HIGH composites an UNFILTERED cacheAsBitmap shape at its
+	// sub-pixel position: FP32 lowq_sample_point.high.png row 3 (a 25-px rect
+	// at (7.5, 127.5) has 50 % edges and 25 % corners), identical on the real
+	// screen (s29 --screen capture), and the FP32 golden of
+	// visual/cache_as_bitmap/avm1_color (1200 -> 230 channels). LOW keeps the
+	// snap: its aliased raster can't tell the two apart and the LOW
+	// Flash-golden scroll_rect needs it. (MSAA_SAMPLES is only defaulted
+	// further down this file, hence the !defined arm.) Kill switch:
+	// SWF_CAB_HIGH_SNAP=1 restores the HIGH snap.
+	if (obj->filter_type == 0) {
+		static int cab_high_snap = -1;
+		if (cab_high_snap < 0) {
+			const char* e = getenv("SWF_CAB_HIGH_SNAP");
+			cab_high_snap = (e != NULL && e[0] == '1');
+		}
+		if (!cab_high_snap) return 0;
+	}
+#endif
 	float xmin, ymin;
 	if (!cab_world_bounds_min(obj, world, &xmin, &ymin)) return 0;
 	// Ruffle's bounds (and the blit it snaps) are taken under the STAGE VIEW
@@ -3457,9 +3915,21 @@ static int cab_snap_delta(DisplayObject* obj, const float world[16],
 static void cab_snap_in_place(DisplayObject* obj, float world[16])
 {
 	float dx, dy;
-	if (!cab_snap_delta(obj, world, &dx, &dy)) return;
+	int snapped = cab_snap_delta(obj, world, &dx, &dy);
+	// s28 w2-lowq-sample-point: an UNFILTERED cacheAsBitmap subtree is blitted
+	// from its own cache raster, which keeps the pixel-centre rule
+	// (visual/cache_as_bitmap/scroll_rect, Flash exact). Flag it in the
+	// matrix's z column (it multiplies z = 0, so it changes no position; it is
+	// inherited by every child composed from this matrix); vs_main skips the
+	// quality=low vector shift for flagged draws.
+#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+	if (obj != NULL && obj->filter_type == 0 && cab_snaps(obj))
+		world[11] = 1.0f;
+#endif
+	if (!snapped) return;
 	world[12] += dx;
 	world[13] += dy;
+	cab_tie_exempt(obj, world);
 }
 
 // Snap a ROOT sprite/button's placement matrix before it is handed to
@@ -3485,6 +3955,7 @@ static const float* cab_snap_world(DisplayObject* obj, const float* in,
 	memcpy(out, in, 16 * sizeof(float));
 	out[12] += dx;
 	out[13] += dy;
+	cab_tie_exempt(obj, out);
 	if (g_next_dynamic_xform_slot < g_xform_slot_capacity)
 	{
 		u32 slot = g_next_dynamic_xform_slot++;
@@ -3513,12 +3984,406 @@ static void cab_snap_root_leaf(SWFAppContext* app_context, DisplayObject* obj)
 	memcpy(snapped, src, sizeof(snapped));
 	snapped[12] += dx;
 	snapped[13] += dy;
+	cab_tie_exempt(obj, snapped);
 	u32 slot = g_next_dynamic_xform_slot++;
 	xform_overrides_push(obj, obj->transform_id);
 	obj->transform_id = slot;
 	renderer_write_transform(context, slot, snapped);
 }
 
+// ---------------------------------------------------------------------------
+// s29 w2-lowq-tsnap: Flash LOW translation snap (TSNAP), PER DISPLAY-LIST
+// LEVEL. Flash Player 32 at quality=LOW (lowq_tsnap_tie_probe, LNX == WIN ==
+// --screen): every placed object's device translation is rounded half-DOWN,
+// ceil(T - 0.5), at its own level, and the children compose under the
+// SNAPPED parent. Rows 0-2 (root rects / triangle at x + .25/.35/.45/.5/.55/
+// .65/.75) and all eight nested (parent, child) fraction pairs of row 3 fit
+// this exactly; snapping only the composed WORLD translation misses three
+// nested cells and moved the blend_modes / layers FP32 goldens away (s29
+// w1-lowq-next). Ties go to EVEN on the twip grid (lowq_tsnap_round).
+//
+// Out of scope (unchanged): bitmap-cached / filtered entries (cab_snap_delta
+// owns their snap: no double snap), text characters (the LOW text-field and
+// glyph placement is unmodelled; sprite_with_frames moved away under a text
+// snap), AVM1 Drawing-API holders and dynamic-slot root leaves.
+// Kill switch: SWF_LOWQ_TSNAP=0. Compiled in at MSAA_SAMPLES == 1 only.
+#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+static int lowq_tsnap_on(void)
+{
+	static int on = -1;
+	if (on < 0)
+	{
+		const char* e = getenv("SWF_LOWQ_TSNAP");
+		on = !(e != NULL && e[0] == '0');
+	}
+	return on;
+}
+
+// Round a device-px translation to whole px, ties to EVEN, on the twip grid
+// (the twip quantise removes float noise, so an exact x.5 is a real tie).
+// Every .5 placement in the probe sits at an even integer + .5 (so it cannot
+// tell half-even from half-down); the half-even arm is what fits the .5-on-
+// ODD cases: visual/drawing_api/drawing_order's outer sprite at (253.5,
+// 246.5) -> (254, 246), all four LOW bands, and avm2/symbol_class_conflict's
+// sprite at 411.5 -> 412. SWF_LOWQ_TSNAP=d selects half-down (A/B only).
+double lowq_tsnap_round(double t)
+{
+	static int half_down = -1;
+	if (half_down < 0)
+	{
+		const char* e = getenv("SWF_LOWQ_TSNAP");
+		half_down = (e != NULL && e[0] == 'd');
+	}
+	double q = nearbyint(t * 20.0) / 20.0;
+	return half_down ? ceil(q - 0.5) : nearbyint(q);
+}
+
+// s30 w1-lowq-residues prototype: the tie is decided on the object's device
+// offset from its (already snapped, whole-px) PARENT origin, not on the
+// composed world value. Same result except at .5 ties under an ODD snapped
+// parent: visual/blend_modes/layer_alpha (FP32): sprite 5 at local y -90.5
+// under a parent at 140.95 -> 141: Flash rows 51..95 (rhe(-90.5) = -90), the
+// world rule put it at rhe(50.5) = 50. Kill switch SWF_LOWQ_TSNAP_LOCAL=0.
+int lowq_tsnap_local_on(void)
+{
+	static int on = -1;
+	if (on < 0)
+	{
+		const char* e = getenv("SWF_LOWQ_TSNAP_LOCAL");
+		on = !(e != NULL && e[0] == '0');
+	}
+	return on;
+}
+static float g_tsnap_origin[2];   // parent composed translation (twips), per call
+static int g_tsnap_have_origin;
+// Shared with avm2_display.c: delta (px) that snaps device translation t whose
+// parent origin is o (px); falls back to the world rule when o is fractional.
+double lowq_tsnap_delta_px(double t, double o, int have_o)
+{
+	if (have_o && lowq_tsnap_local_on())
+	{
+		double oq = nearbyint(o * 20.0) / 20.0;
+		if (oq == nearbyint(oq))
+		{
+			double off = t - oq;
+			return lowq_tsnap_round(off) - off;
+		}
+	}
+	return lowq_tsnap_round(t) - t;
+}
+
+static int lowq_tsnap_delta(const DisplayObject* obj, const float world[16],
+                            float* dx, float* dy)
+{
+	*dx = 0.0f; *dy = 0.0f;
+	if (!lowq_tsnap_on() || obj == NULL || obj->char_id == 0) return 0;
+	if (cab_snaps(obj)) return 0;
+	if (dictionary[obj->char_id].type == CHAR_TYPE_TEXT) return 0;
+	double vs = (context != NULL && context->stage_scale > 0.0f)
+	          ? (double) context->stage_scale : 1.0;
+	double tx = (double) world[12] / 20.0 * vs;
+	double ty = (double) world[13] / 20.0 * vs;
+	if (!isfinite(tx) || !isfinite(ty) || fabs(tx) > 1e8 || fabs(ty) > 1e8) return 0;
+	double ox = (double) g_tsnap_origin[0] / 20.0 * vs;
+	double oy = (double) g_tsnap_origin[1] / 20.0 * vs;
+	*dx = (float) (lowq_tsnap_delta_px(tx, ox, g_tsnap_have_origin) * 20.0 / vs);
+	*dy = (float) (lowq_tsnap_delta_px(ty, oy, g_tsnap_have_origin) * 20.0 / vs);
+	return (*dx != 0.0f) || (*dy != 0.0f);
+}
+
+// Per-level state. Inside a bitmap-cached / filtered subtree nothing snaps
+// (cab_snap_delta owns that subtree's snap: no double snap; visual/filters/*
+// and visual/cache_as_bitmap/scroll_rect moved away from Flash when the
+// cached subtree's children were snapped), and a text entry composes under
+// the UNSNAPPED parent (g_tsnap_acc = the ancestors' accumulated shift).
+// compose_children saves / restores the state per level; a root caller
+// seeds the outermost level through g_tsnap_seed_* (consumed at depth 0).
+static int g_tsnap_depth;
+static int g_tsnap_off, g_tsnap_seed_off;
+static float g_tsnap_acc[2], g_tsnap_seed_acc[2];
+
+static void lowq_tsnap_level(const DisplayObject* obj, float world[16])
+{
+	if (!lowq_tsnap_on() || obj == NULL || obj->char_id == 0) return;
+	if (dictionary[obj->char_id].type == CHAR_TYPE_TEXT)
+	{
+		world[12] -= g_tsnap_acc[0];
+		world[13] -= g_tsnap_acc[1];
+		return;
+	}
+	if (g_tsnap_off > 0) return;
+	if (cab_snaps(obj)) { g_tsnap_off++; return; }
+	float dx, dy;
+	if (!lowq_tsnap_delta(obj, world, &dx, &dy)) return;
+	world[12] += dx;
+	world[13] += dy;
+	g_tsnap_acc[0] += dx;
+	g_tsnap_acc[1] += dy;
+}
+
+// Seed the outermost compose_children level for a root container (or an
+// attached clip) whose matrix the caller has just snapped by (dx, dy).
+static void lowq_tsnap_seed(int off, float dx, float dy)
+{
+	g_tsnap_seed_off = off;
+	g_tsnap_seed_acc[0] = dx;
+	g_tsnap_seed_acc[1] = dy;
+}
+
+// Attached clip: snap its composed matrix in place and seed its subtree.
+static void lowq_tsnap_attached(const DisplayObject* obj, float world[16])
+{
+	float dx = 0.0f, dy = 0.0f;
+	if (obj != NULL && obj->char_id != 0 && cab_snaps(obj))
+	{
+		lowq_tsnap_seed(1, 0.0f, 0.0f);
+		return;
+	}
+	if (lowq_tsnap_delta(obj, world, &dx, &dy))
+	{
+		world[12] += dx;
+		world[13] += dy;
+	}
+	lowq_tsnap_seed(0, dx, dy);
+}
+
+// Root sprite / button: same contract as cab_snap_world (the container's own
+// slot moves too, for its opaqueBackground / focus rect); seeds the subtree.
+static const float* lowq_tsnap_world(DisplayObject* obj, const float* in,
+                                     float out[16])
+{
+	float dx, dy;
+	if (obj != NULL && obj->char_id != 0 && cab_snaps(obj))
+	{
+		lowq_tsnap_seed(1, 0.0f, 0.0f);
+		return in;
+	}
+	lowq_tsnap_seed(0, 0.0f, 0.0f);
+	if (!lowq_tsnap_delta(obj, in, &dx, &dy)) return in;
+	lowq_tsnap_seed(0, dx, dy);
+	memcpy(out, in, 16 * sizeof(float));
+	out[12] += dx;
+	out[13] += dy;
+	if (g_next_dynamic_xform_slot < g_xform_slot_capacity)
+	{
+		u32 slot = g_next_dynamic_xform_slot++;
+		xform_overrides_push(obj, obj->transform_id);
+		obj->transform_id = slot;
+		renderer_write_transform(context, slot, out);
+	}
+	return out;
+}
+
+// Root leaf (shape / morph / edittext-free): same contract as
+// cab_snap_root_leaf.
+static void lowq_tsnap_root_leaf(SWFAppContext* app_context, DisplayObject* obj)
+{
+	if (obj == NULL || obj->char_id == 0) return;
+	CharacterType t = dictionary[obj->char_id].type;
+	if (t != CHAR_TYPE_SHAPE && t != CHAR_TYPE_MORPH_SHAPE) return;
+	u32 baked = (u32)(app_context->transform_data_size / (16 * sizeof(float)));
+	if (obj->transform_id >= baked) return;   // already a dynamic slot
+	const float* src = (const float*)app_context->transform_data + obj->transform_id * 16;
+	float dx, dy;
+	if (!lowq_tsnap_delta(obj, src, &dx, &dy)) return;
+	if (g_next_dynamic_xform_slot >= g_xform_slot_capacity) return;
+	float snapped[16];
+	memcpy(snapped, src, sizeof(snapped));
+	snapped[12] += dx;
+	snapped[13] += dy;
+	u32 slot = g_next_dynamic_xform_slot++;
+	xform_overrides_push(obj, obj->transform_id);
+	obj->transform_id = slot;
+	renderer_write_transform(context, slot, snapped);
+}
+// s29 w2b-lowq-stroke: the shift TSNAP added to a shape entry's translation
+// (own + ancestors, twips) rides its slot's free z-column x / y (m[8], m[9];
+// the column multiplies z = 0, so it moves nothing). hairline_restage
+// (render_webgpu.c) strokes 1-px noScale hairlines with the UNSNAPPED
+// translation (from_shumway/acid/acid-stroke-0). Slot copy only: `composed`
+// itself (handed to the children) is unchanged.
+static const float* lowq_tsnap_slot_xform(const DisplayObject* obj,
+                                          const float composed[16], float buf[16])
+{
+	if (!lowq_tsnap_on() || obj == NULL || obj->char_id == 0 || g_tsnap_off > 0) return composed;
+	if (g_tsnap_acc[0] == 0.0f && g_tsnap_acc[1] == 0.0f) return composed;
+	CharacterType t = dictionary[obj->char_id].type;
+	if (t != CHAR_TYPE_SHAPE && t != CHAR_TYPE_MORPH_SHAPE) return composed;
+	if (cab_snaps(obj)) return composed;
+	memcpy(buf, composed, 16 * sizeof(float));
+	buf[8] = g_tsnap_acc[0];
+	buf[9] = g_tsnap_acc[1];
+	return buf;
+}
+#define LOWQ_TSNAP_SLOT(o, c, buf) lowq_tsnap_slot_xform((o), (c), (buf))
+#define LOWQ_TSNAP_IN_PLACE(o, w) lowq_tsnap_level((o), (w))
+#define LOWQ_TSNAP_ATTACHED(o, w) lowq_tsnap_attached((o), (w))
+#define LOWQ_TSNAP_SEED_CLEAR() lowq_tsnap_seed(0, 0.0f, 0.0f)
+#define LOWQ_TSNAP_WORLD(o, in, buf) lowq_tsnap_world((o), (in), (buf))
+#define LOWQ_TSNAP_ROOT_LEAF(a, o) lowq_tsnap_root_leaf((a), (o))
+#else
+#define LOWQ_TSNAP_SLOT(o, c, buf) (c)
+#define LOWQ_TSNAP_IN_PLACE(o, w) ((void) 0)
+#define LOWQ_TSNAP_ATTACHED(o, w) ((void) 0)
+#define LOWQ_TSNAP_SEED_CLEAR() ((void) 0)
+#define LOWQ_TSNAP_WORLD(o, in, buf) (in)
+#define LOWQ_TSNAP_ROOT_LEAF(a, o) ((void) 0)
+#endif
+
+// ---------------------------------------------------------------------------
+// s27 w2-layer-alpha-group: blendMode = LAYER as a TRANSPARENCY GROUP.
+// Flash Player 32 (oracle capture SWFRecomp-CC-history:SWFRecompDocs/plans/flash-oracle-captures/n3_layer_alpha): a
+// LAYER clip at alpha 50% holding two overlapping OPAQUE rects shows only the
+// top rect at the overlap, (128,128,255) — its children are composited
+// opaquely into the group and the alpha is applied ONCE to the group. The
+// per-child model (ours before, and Ruffle's render_base, which pushes the
+// cxform before capturing the blend's commands) gives (127,63,191).
+//
+// compose_children bakes every ancestor's cxform into each leaf's slot, so
+// the split happens here: for a LAYER sprite whose concatenated cxform has a
+// pure alpha MULTIPLIER m in (0,1) (no alpha offset, no colour->alpha terms),
+// its subtree (and its own Drawing-API content, via its cxform_id) is
+// composed with m stripped, and m is recorded for the render arms, which hand
+// it to renderer_set_group_alpha just before the LAYER composite. The RGB rows
+// stay per child: an affine colour map commutes with normal-over.
+//
+// Only where the render arms are certain to open a group: never for a
+// filtered LAYER entry (its filter offscreen is its group, a separate
+// composite) nor anywhere under a filtered or bitmap-cached ancestor (a
+// padded filter capture refuses child layers), and at most two blend-group
+// ancestors deep (the child-layer stack is CHILD_LAYER_MAX = 4).
+// ---------------------------------------------------------------------------
+//
+// s27 w2b-group-alpha-triggers: Flash Player 32 groups for MORE triggers than
+// LAYER (w2-local-oracles/w2-layer-alpha-group, pixel (80,50)):
+//   * a FILTERED clip (n3g_filter_cm, identity ColorMatrix + 50%): its filter
+//     layer is the group; the row is applied by render_filtered_core at the
+//     filter composite (renderer_composite_filtered_group);
+//   * every non-NORMAL blend mode (n3g_multiply, MULTIPLY + 50% on white):
+//     the blend layer is the group, the row is applied to the layer inside
+//     the blend composite (trivial and complex shaders alike);
+//   * an alpha OFFSET on a grouping clip (n3g_layer_aadd, LAYER, mult 1,
+//     offset -128 -> (128,128,254)): the row a' = a*m + o is applied to the
+//     unpremultiplied group at the composite.
+//   * cacheAsBitmap alone does NOT group (n3g_cab stays per child).
+// A non-LAYER blend group only opens on the main pass (is_layered refuses
+// inside any offscreen), so it splits only with no blend / filter ancestor.
+#define LGA_MAX 128
+static struct { const DisplayObject* obj; float ga; float go; u32 orig_cx; } g_lga[LGA_MAX];
+static int g_lga_n;
+static int g_lga_block;       // > 0 while composing under a filtered ancestor
+static int g_lga_blend_anc;   // blend-mode (> 1) ancestors of the subtree
+
+static void lga_reset(void) { g_lga_n = 0; }
+
+static int lga_index(const DisplayObject* obj)
+{
+	for (int i = g_lga_n - 1; i >= 0; --i)
+		if (g_lga[i].obj == obj) return i;
+	return -1;
+}
+
+// Hand obj's recorded group alpha row (if any) to the NEXT group composite.
+static void lga_set_for_entry(const DisplayObject* obj)
+{
+	int i = lga_index(obj);
+	if (i >= 0) renderer_set_group_alpha_row(context, g_lga[i].ga, g_lga[i].go);
+	else renderer_set_group_alpha(context, 1.0f);
+}
+
+// Blend modes whose composite is a group (Flash: every mode but NORMAL;
+// ALPHA / ERASE only act on an enclosing LAYER, never composite on their own).
+static inline int lga_blend_groups(u8 m)
+{
+	return m >= 3 && m <= 14 && m != 11 && m != 12;
+}
+
+// A NORMAL entry whose PlaceObject3 filter list the recompiler folded whole
+// into its cxform (ColorMatrix-only, swf.cpp PlaceCmCompose, not ::live): no
+// filter layer opens, but Flash still bitmap-caches a clip with ANY filter,
+// so it is a group (n3g_filter_cm is exactly this: an identity CM + 50%).
+// When its alpha row splits, the render arms give it a LAYER-shaped group
+// (premultiplied over: the same composite as a group with no blend mode).
+static inline int obj_cm_folded(const DisplayObject* obj)
+{
+	return obj->blend_mode <= 1 && !obj_filter_routed(obj)
+	    && obj->filter_chain != NULL
+	    && ((const FilterListData*) obj->filter_chain)->count > 0;
+}
+static inline int lga_fold_group(const DisplayObject* obj)
+{
+	return obj_cm_folded(obj) && lga_index(obj) >= 0;
+}
+// The blend mode a render arm composites obj's group with.
+static inline u8 lga_group_mode(const DisplayObject* obj)
+{
+	return lga_fold_group(obj) ? 2 : obj->blend_mode;
+}
+
+// Whether the render arms are certain to open a group for obj.
+static int lga_entry_groups(const DisplayObject* obj)
+{
+	if (g_lga_block > 0) return 0;
+	if (obj_filter_routed(obj)) return 1;            // the filter layer
+	if (obj->blend_mode == 2 || obj_cm_folded(obj)) return g_lga_blend_anc < 2;
+	if (lga_blend_groups(obj->blend_mode))
+		return g_lga_blend_anc == 0
+		    && renderer_blend_mode_is_layered(context, obj->blend_mode);
+	return 0;
+}
+
+// `cx` is the entry's concatenated cxform (NULL = identity) and `slot` the GPU
+// slot holding it. On a split, *sub_cx / *sub_slot are rewritten to the
+// alpha-stripped values the subtree composes against, obj->cxform_id is
+// re-pointed at the stripped slot (restored by cxform_overrides_restore), and
+// the multiplier is recorded. Returns 1 on a split.
+static int lga_split_entry(DisplayObject* obj, const float* cx,
+	float stripped[20], const float** sub_cx, u32* sub_slot)
+{
+	if (cx == NULL || g_lga_n >= LGA_MAX || !lga_entry_groups(obj)) return 0;
+	if (cx[3] != 0.0f || cx[7] != 0.0f || cx[11] != 0.0f) return 0;
+	float m = cx[15], o = cx[19];   // s27 w2b: the whole alpha row
+	if (!(m > 0.0f && m <= 1.0f) || (m == 1.0f && o == 0.0f)) return 0;
+	memcpy(stripped, cx, 20 * sizeof(float));
+	stripped[15] = 1.0f;
+	stripped[19] = 0.0f;
+	u32 orig_cx = obj->cxform_id;
+	u32 slot = 0;
+	int ident = cx_is_identity(stripped);
+	if (!ident) {
+		if (g_next_dynamic_cxform_slot >= g_cxform_slot_capacity) return 0;
+		slot = g_next_dynamic_cxform_slot++;
+		renderer_write_cxform(context, slot, stripped);
+	}
+	if (obj->cxform_id != slot) {
+		cxform_overrides_push(obj, obj->cxform_id);
+		obj->cxform_id = slot;
+	}
+	g_lga[g_lga_n].obj = obj;
+	g_lga[g_lga_n].ga = m;
+	g_lga[g_lga_n].go = o;
+	g_lga[g_lga_n].orig_cx = orig_cx;
+	g_lga_n++;
+	*sub_cx = ident ? NULL : stripped;
+	*sub_slot = slot;
+	return 1;
+}
+
+// Ancestor bookkeeping around a recursive compose of obj's subtree.
+static inline void lga_enter(const DisplayObject* obj)
+{
+	if (obj_filter_routed(obj)) g_lga_block++;
+	if (obj->blend_mode > 1 || lga_fold_group(obj)) g_lga_blend_anc++;
+}
+static inline void lga_leave(const DisplayObject* obj)
+{
+	if (obj_filter_routed(obj)) g_lga_block--;
+	if (obj->blend_mode > 1 || lga_fold_group(obj)) g_lga_blend_anc--;
+}
+
+#ifndef NO_GRAPHICS
+static int attached_mc_local_cxform(float out[20], const MovieClip* mc);
+#endif
 // `parent_cx` carries the parent's concatenated colour transform as VALUES
 // (NULL = identity). Passing values rather than the parent's GPU slot id is
 // what lets this compose instead of inherit — the slot itself can't be read
@@ -3529,6 +4394,19 @@ static void compose_children(SWFAppContext* app_context, DisplayObject* dl,
 {
 	const float* transforms = (const float*)app_context->transform_data;
 	if (parent_cx != NULL && cx_is_identity(parent_cx)) parent_cx = NULL;
+#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+	// s29 w2-lowq-tsnap: per-level snap state (see lowq_tsnap_level).
+	if (g_tsnap_depth == 0)
+	{
+		g_tsnap_off = g_tsnap_seed_off;
+		g_tsnap_acc[0] = g_tsnap_seed_acc[0];
+		g_tsnap_acc[1] = g_tsnap_seed_acc[1];
+		lowq_tsnap_seed(0, 0.0f, 0.0f);
+	}
+	g_tsnap_depth++;
+	const int tsnap_entry_off = g_tsnap_off;
+	const float tsnap_entry_acc[2] = { g_tsnap_acc[0], g_tsnap_acc[1] };
+#endif
 
 	// Depth 0 is a real SWF depth (UI16; Ruffle's display list keys on it like
 	// any other) and tagPlaceObject2 stores it at dl[0], so the walk starts at
@@ -3539,7 +4417,16 @@ static void compose_children(SWFAppContext* app_context, DisplayObject* dl,
 	for (size_t i = 0; i <= dl_max_depth; ++i)
 	{
 		DisplayObject* obj = &dl[i];
+#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+		g_tsnap_off = tsnap_entry_off;
+		g_tsnap_acc[0] = tsnap_entry_acc[0];
+		g_tsnap_acc[1] = tsnap_entry_acc[1];
+#endif
 		if (obj->char_id == 0) continue;
+		// s28 w2-occupied-depth: SWF-5 keep-both entries compose as siblings
+		// of this entry, under the same parent (1-element list walk).
+		if (obj->ng_under != NULL)
+			compose_children(app_context, obj->ng_under, 0, parent_composed, parent_cx, parent_cxform_id);
 
 		Character* ch = &dictionary[obj->char_id];
 
@@ -3616,6 +4503,30 @@ static void compose_children(SWFAppContext* app_context, DisplayObject* dl,
 		}
 		float composed[16];
 		hit_test_mat4_multiply(composed, parent_composed, local_xform);
+		// Ruffle TransformStack::push -> render/src/matrix.rs `Matrix * Matrix`:
+		// the composed translation is round_ties_even(a*tx + c*ty) (f32) plus
+		// the parent's integer-twip translation. A float world matrix put
+		// nested edges a fraction of a twip off and flipped pixel-centre ties.
+		{
+			float rx = parent_composed[0] * local_xform[12] + parent_composed[4] * local_xform[13];
+			float ry = parent_composed[1] * local_xform[12] + parent_composed[5] * local_xform[13];
+			if (isfinite(rx) && isfinite(ry) && fabsf(rx) < 2.0e9f && fabsf(ry) < 2.0e9f)
+			{
+				composed[12] = nearbyintf(rx) + parent_composed[12];
+				composed[13] = nearbyintf(ry) + parent_composed[13];
+			}
+		}
+		// s29 w2-lowq-tsnap: quality=LOW per-level translation snap (before
+		// the scrollRect translate: the crop and the content both ride it).
+#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+		g_tsnap_origin[0] = parent_composed[12];
+		g_tsnap_origin[1] = parent_composed[13];
+		g_tsnap_have_origin = 1;
+#endif
+		LOWQ_TSNAP_IN_PLACE(obj, composed);
+#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+		g_tsnap_have_origin = 0;
+#endif
 
 		// MovieClip.scrollRect, the TRANSLATE half (Ruffle
 		// display_object.rs:1189 `transform_stack.push(translate(-x_min,
@@ -3645,7 +4556,17 @@ static void compose_children(SWFAppContext* app_context, DisplayObject* dl,
 				u32 crop_slot = 0;
 				if (g_next_dynamic_xform_slot < g_xform_slot_capacity) {
 					crop_slot = g_next_dynamic_xform_slot++;
+					// s28 w2-lowq-sample-point: the scrollRect crop keeps the
+					// pixel-centre rule at quality=low (z-column flag, see
+					// cab_snap_in_place; it changes no position).
+#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+					float crop_m[16];
+					memcpy(crop_m, composed, sizeof(crop_m));
+					crop_m[11] = 1.0f;
+					renderer_write_transform(context, crop_slot, crop_m);
+#else
 					renderer_write_transform(context, crop_slot, composed);
+#endif
 					have_crop_slot = 1;
 				}
 				// transform_data translations are twips (apply_as_transform:
@@ -3673,15 +4594,19 @@ static void compose_children(SWFAppContext* app_context, DisplayObject* dl,
 
 		// Allocate a dynamic transform slot to avoid overwriting shared slots
 		u32 new_slot = g_next_dynamic_xform_slot;
+		float tsnap_slot_buf[16];   // s29 w2b-lowq-stroke (LOWQ_TSNAP_SLOT)
+		const float* slot_xform = LOWQ_TSNAP_SLOT(obj, composed, tsnap_slot_buf);
+		(void) tsnap_slot_buf;
 		if (new_slot < g_xform_slot_capacity) {
 			g_next_dynamic_xform_slot++;
 			xform_overrides_push(obj, obj->transform_id);
 			obj->transform_id = new_slot;
-			renderer_write_transform(context, new_slot, composed);
+			renderer_write_transform(context, new_slot, slot_xform);
 		} else {
 			// Fallback: overwrite in-place (may cause visual artifacts)
-			renderer_write_transform(context, obj->transform_id, composed);
+			renderer_write_transform(context, obj->transform_id, slot_xform);
 		}
+		cm_world_note(obj, composed);
 
 		// Color transform for this child and its subtree — TRUE composition
 		// (out = parent(child)), not inheritance. The old code had exactly two
@@ -3694,22 +4619,23 @@ static void compose_children(SWFAppContext* app_context, DisplayObject* dl,
 		// already here; what was missing was the parent's VALUES.
 		float own_cx[20];
 		int have_own = 0;
+		int attached_own_cx = 0;
 		if (obj->cx_overridden) {
 			// Timeline-placed child whose entry carries a runtime cxform
 			// (mcSyncAlphaToDisplayObj writes through mc->display_obj, which
 			// IS this entry for timeline children).
 			build_cxform_from_obj(own_cx, obj);
 			have_own = 1;
-		} else if (attached_mc != NULL && (attached_mc->as_set_flags & 32)) {
+		} else if (attached_mc != NULL
+		           && ((attached_mc->as_set_flags & 32)
+		               || attached_mc_local_cxform(own_cx, attached_mc))) {
 			// attachMovie-placed child: its display_obj is a STANDALONE
 			// struct (see build_attached_mc_local_xform), so runtime state
-			// lives on the MC — mirror the spatial overlay and build an
-			// alpha-only cxform from mc->alpha.
-			memset(own_cx, 0, sizeof(own_cx));
-			own_cx[0] = own_cx[5] = own_cx[10] = 1.0f;
-			own_cx[15] = attached_mc->alpha / 100.0f;
-			if (own_cx[15] < 0.0f) own_cx[15] = 0.0f;
+			// lives on the MC — mirror the spatial overlay and build the
+			// cxform from mc->cx_* (Color) and mc->alpha (_alpha).
+			attached_mc_local_cxform(own_cx, attached_mc);
 			have_own = 1;
+			attached_own_cx = 1;
 		} else {
 			// Static PlaceObject cxform on this entry — previously only ever
 			// consulted at the ROOT call sites, and silently dropped here.
@@ -3721,6 +4647,19 @@ static void compose_children(SWFAppContext* app_context, DisplayObject* dl,
 				       (const float*)app_context->cxform_data + obj->cxform_id * 20,
 				       sizeof(own_cx));
 				have_own = 1;
+			}
+		}
+
+		int own_rt_cm = 0;
+		{
+			float rcm[20];
+			if (obj_runtime_cm(obj, rcm, 0)) {
+				float t[20];
+				if (!have_own) cx_set_identity(own_cx);
+				compose_cxform20(t, own_cx, rcm);
+				memcpy(own_cx, t, sizeof(t));
+				have_own = 1;
+				own_rt_cm = 1;
 			}
 		}
 
@@ -3749,8 +4688,8 @@ static void compose_children(SWFAppContext* app_context, DisplayObject* dl,
 		if (parent_cx != NULL && !have_own) {
 			eff_slot = parent_cxform_id;
 		} else if (eff_cx_valid
-		           && (parent_cx != NULL || obj->cx_overridden
-		               || (attached_mc != NULL && (attached_mc->as_set_flags & 32)))) {
+		           && (parent_cx != NULL || obj->cx_overridden || own_rt_cm
+		               || attached_own_cx)) {
 			u32 cx_slot = g_next_dynamic_cxform_slot;
 			if (cx_slot < g_cxform_slot_capacity) {
 				g_next_dynamic_cxform_slot++;
@@ -3764,6 +4703,15 @@ static void compose_children(SWFAppContext* app_context, DisplayObject* dl,
 		}
 		const float* child_cx = (eff_cx_valid && !cx_is_identity(eff_cx))
 			? eff_cx : NULL;
+
+		// s27 w2b: a FILTERED leaf shape's alpha moves to its filter composite
+		// (the glow / shadow must not show through the crisp source).
+		if ((ch->type == CHAR_TYPE_SHAPE || ch->type == CHAR_TYPE_MORPH_SHAPE)
+		    && obj_filter_routed(obj))
+		{
+			const float* lsub; u32 lslot; float lcx[20];
+			lga_split_entry(obj, child_cx, lcx, &lsub, &lslot);
+		}
 
 		switch (ch->type)
 		{
@@ -3789,7 +4737,7 @@ static void compose_children(SWFAppContext* app_context, DisplayObject* dl,
 					{
 						const float* glyph_local = &transforms[(ch->transform_start + (u32)j) * 16];
 						float glyph_composed[16];
-						hit_test_mat4_multiply(glyph_composed, composed, glyph_local);
+						tag_text_glyph_compose(glyph_composed, composed, glyph_local);
 						u32 dst = tg_dyn ? (tgbase + (u32)j) : (ch->transform_start + (u32)j);
 						renderer_write_transform(context, dst, glyph_composed);
 					}
@@ -3797,53 +4745,26 @@ static void compose_children(SWFAppContext* app_context, DisplayObject* dl,
 				break;
 
 			case CHAR_TYPE_MORPH_SHAPE:
-			{
-				float t = (float)obj->ratio / 65535.0f;
-				size_t num_verts = ch->morph_start_size;
-
-				u32* start = (u32*)(app_context->shape_data + ch->morph_start_offset * 4 * sizeof(u32));
-				float* end = (float*)(app_context->morph_end_shape_data + ch->morph_end_offset * 2 * sizeof(float));
-				u32* scratch = (u32*)malloc(num_verts * 4 * sizeof(u32));
-
-				for (size_t v = 0; v < num_verts; v++)
-				{
-					float sx = *(float*)&start[v*4 + 0];
-					float sy = *(float*)&start[v*4 + 1];
-					float ex = end[v*2 + 0];
-					float ey = end[v*2 + 1];
-					float ix = sx + t * (ex - sx);
-					float iy = sy + t * (ey - sy);
-					scratch[v*4 + 0] = *(u32*)&ix;
-					scratch[v*4 + 1] = *(u32*)&iy;
-					scratch[v*4 + 2] = start[v*4 + 2];
-					scratch[v*4 + 3] = start[v*4 + 3];
-				}
-
-				renderer_update_vertices(context,
-					ch->morph_start_offset * 4 * sizeof(u32),
-					scratch, num_verts * 4 * sizeof(u32));
-				free(scratch);
-
-				for (size_t c = 0; c < ch->morph_color_count; c++)
-				{
-					float* sc = (float*)(app_context->color_data) + (ch->morph_color_start + c) * 4;
-					float* ec = (float*)(app_context->morph_end_color_data) + (ch->morph_end_color_start + c) * 4;
-					float interp[4];
-					for (int k = 0; k < 4; k++)
-						interp[k] = morph_lerp_color_u8(sc[k], ec[k], t);
-					renderer_update_colors(context,
-						(ch->morph_color_start + c) * 4 * sizeof(float),
-						interp, 4 * sizeof(float));
-				}
+				// Lerped per instance at draw time (draw_morph_instance): a
+				// compose-time write to the character's shared vertex region made
+				// every instance draw the last-composed ratio.
 				break;
-			}
 
 			case CHAR_TYPE_SPRITE:
 			{
 				if (obj->sprite_display_list != NULL)
+				{
+					// s27: a LAYER sprite's alpha moves to its group composite.
+					const float* sub_cx = child_cx;
+					u32 sub_slot = eff_slot;
+					float lga_cx[20];
+					lga_split_entry(obj, child_cx, lga_cx, &sub_cx, &sub_slot);
+					lga_enter(obj);
 					compose_children(app_context,
 						obj->sprite_display_list, obj->sprite_max_depth,
-						composed, child_cx, eff_slot);
+						composed, sub_cx, sub_slot);
+					lga_leave(obj);
+				}
 				break;
 			}
 
@@ -3889,9 +4810,13 @@ static void compose_children(SWFAppContext* app_context, DisplayObject* dl,
 				}
 
 				if (obj->sprite_display_list != NULL && obj->sprite_max_depth > 0)
+				{
+					lga_enter(obj);
 					compose_children(app_context,
 						obj->sprite_display_list, obj->sprite_max_depth,
 						composed, child_cx, eff_slot);
+					lga_leave(obj);
+				}
 				break;
 			}
 
@@ -3899,6 +4824,12 @@ static void compose_children(SWFAppContext* app_context, DisplayObject* dl,
 				break;
 		}
 	}
+#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+	g_tsnap_off = tsnap_entry_off;
+	g_tsnap_acc[0] = tsnap_entry_acc[0];
+	g_tsnap_acc[1] = tsnap_entry_acc[1];
+	g_tsnap_depth--;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -3926,7 +4857,12 @@ static int cxform_forces_invisible(SWFAppContext* app_context, u32 cxform_id)
 	const float* cx = (const float*)app_context->cxform_data + cxform_id * 20;
 	// 20-float layout: 4x4 column-major mult (alpha mult at [15]) + vec4 add
 	// (alpha add at [19]); see apply_cxform in render_webgpu.c.
-	return (cx[15] <= 0.0001f && cx[19] <= 0.0001f);
+	// s26 w1-pixel-layer-colour: the WHOLE output-alpha row ([3],[7],[11],
+	// [15]), not just a->a. A folded PlaceObject3 ColorMatrix whose alpha
+	// row reads colour (e.g. A' = 0.5 R, a->a = 0) is visible; only when no
+	// input can raise alpha above 0 is the entry invisible.
+	return (cx[3] <= 0.0001f && cx[7] <= 0.0001f && cx[11] <= 0.0001f
+	        && cx[15] <= 0.0001f && cx[19] <= 0.0001f);
 }
 
 // Helper: render a single object into the current render pass
@@ -3936,6 +4872,14 @@ static int cxform_forces_invisible(SWFAppContext* app_context, u32 cxform_id)
 // the layer composite would write colour. It just draws into the stencil as
 // usual, which is all a mask needs.
 static int g_clip_mask_capture = 0;
+extern void actionDrawingInlineReset(void);
+extern void* actionFindMCForDisplayObj(const void* obj);
+extern int actionRenderMCDrawingsInline(void* mc_v, DrawingRenderCallback cb, void* user_data);
+extern int actionRenderHolderDrawingsInline(void* mc_v, DrawingRenderCallback cb, void* user_data);
+extern int actionRenderMCDrawingsInlineEntryCx(void* mc_v, DrawingRenderCallback cb, void* user_data, u32 entry_cx_slot);
+extern void* actionGetRootMC(void);
+static void drawing_render_cb(const DrawingRenderInfo* info, void* user_data);
+
 
 // ---------------------------------------------------------------------------
 // AVM1 setMask (mask defect B) — paint-time pairing hooks
@@ -3950,7 +4894,7 @@ static int g_clip_mask_capture = 0;
 // The only DisplayObject* touched is `mc->display_obj`, RE-READ at every use —
 // storing one would dangle across ng_spriteDLRealloc / ng_freeSpriteDL and
 // silently re-target on depth reuse. Design + the UAF that killed the previous
-// sketch: SWFRecompDocs/plans/session13-fanout-reports/wave1-gfx-maskB.md §2/§3.
+// sketch: SWFRecomp-CC-history:SWFRecompDocs/plans/session13-fanout-reports/wave1-gfx-maskB.md §2/§3.
 #define AVM1_MASK_PAINT_MAX 64
 
 // Non-NULL only while draw_mc_mask_geometry replays ONE text field's glyphs
@@ -4098,11 +5042,24 @@ static void draw_entry_opaque_background(SWFAppContext* app_context,
 	u32 rgb = obj->opaque_bg_rgb;
 	// cxform slot 0 (identity): Ruffle's draw_rect takes a Color, never a
 	// ColorTransform, so the background ignores the placement cxform.
-	renderer_draw_rect(context, b[0], b[2], w, h,
-		(float) ((rgb >> 16) & 0xFF) / 255.0f,
-		(float) ((rgb >> 8) & 0xFF) / 255.0f,
-		(float) (rgb & 0xFF) / 255.0f,
-		1.0f, obj->transform_id, 0);
+	// s28 lowq-corner-rule: at quality=low the background rect takes neither
+	// the vertex y rule nor the centre rule: Flash fills device pixels
+	// floor(min) .. ceil(max) inclusive (visual/opaque_background). A
+	// cacheAsBitmap-snapped entry draws it from the SNAPPED slot, which Flash
+	// does not use (visual/cache_as_bitmap/avm2_button: Flash 12..112, the
+	// outward rule on the snapped slot 13..113), so it only skips the y rule.
+	if (cab_snaps(obj))
+		renderer_draw_rect_nolowq(context, b[0], b[2], w, h,
+			(float) ((rgb >> 16) & 0xFF) / 255.0f,
+			(float) ((rgb >> 8) & 0xFF) / 255.0f,
+			(float) (rgb & 0xFF) / 255.0f,
+			1.0f, obj->transform_id, 0);
+	else
+		renderer_draw_rect_centre(context, b[0], b[2], w, h,
+			(float) ((rgb >> 16) & 0xFF) / 255.0f,
+			(float) ((rgb >> 8) & 0xFF) / 255.0f,
+			(float) (rgb & 0xFF) / 255.0f,
+			1.0f, obj->transform_id, 0);
 }
 
 #ifndef NO_GRAPHICS
@@ -4125,6 +5082,21 @@ static int g_tf_filter_depth = -1;
 static int g_tf_filter_max_depth = 0;
 static void tf_draw_filtered_root_entry(SWFAppContext* app_context);
 #endif
+
+// s28 w2-occupied-depth: compose a ROOT entry's SWF-5 keep-both chain. Root
+// entries have no parent matrix (identity) and no parent colour transform;
+// compose_children's per-frame override slots handle the rest exactly as for
+// a nested child.
+static void ng_compose_root_under(SWFAppContext* app_context, DisplayObject* obj)
+{
+	static const float ident[16] = {
+		1.0f, 0.0f, 0.0f, 0.0f,
+		0.0f, 1.0f, 0.0f, 0.0f,
+		0.0f, 0.0f, 1.0f, 0.0f,
+		0.0f, 0.0f, 0.0f, 1.0f,
+	};
+	compose_children(app_context, obj->ng_under, 0, ident, NULL, 0);
+}
 
 static void render_single_object(SWFAppContext* app_context, DisplayObject* obj)
 {
@@ -4175,8 +5147,7 @@ static void render_single_object(SWFAppContext* app_context, DisplayObject* obj)
 				obj->transform_id, obj->cxform_id);
 			break;
 		case CHAR_TYPE_MORPH_SHAPE:
-			renderer_draw_shape(context, ch->morph_start_offset, ch->morph_start_size,
-				obj->transform_id, obj->cxform_id);
+			draw_morph_instance(app_context, ch, obj->ratio, obj->transform_id, obj->cxform_id);
 			break;
 		case CHAR_TYPE_TEXT:
 #ifndef NO_GRAPHICS
@@ -4209,6 +5180,8 @@ static void render_single_object(SWFAppContext* app_context, DisplayObject* obj)
 			}
 			break;
 		case CHAR_TYPE_SPRITE:
+			if (!g_clip_mask_capture)
+				actionRenderMCDrawingsInlineEntryCx(actionFindMCForDisplayObj(obj), drawing_render_cb, NULL, obj->cxform_id);
 			if (obj->sprite_display_list != NULL)
 				render_display_list(app_context, obj->sprite_display_list, obj->sprite_max_depth);
 			break;
@@ -4308,6 +5281,9 @@ static int build_filter_chain(const DisplayObject* obj,
 		}
 		u8 t = fl->entries[i].type;
 		if (t >= 1 && t <= 4) chain[n++] = &fl->entries[i];
+		// Live (unfolded) ColorMatrix members run in list order
+		// (tagSetColorMatrixLive); folded ones are already in the cxform.
+		else if (t == 6 && obj->cm_live) chain[n++] = &fl->entries[i];
 	}
 	if (n == 0)
 	{
@@ -4349,8 +5325,25 @@ static int build_filter_chain(const DisplayObject* obj,
 // AS-set runtime override. A slot minted by compose_children for a nested
 // COMPOSED cxform lives on the GPU with no CPU mirror, so a filtered object
 // deep inside a tinted container behaves exactly as it did before.
+static int filtered_object_cxform_base(SWFAppContext* app_context,
+                                       const DisplayObject* obj, float out[20]);
 static int filtered_object_cxform(SWFAppContext* app_context,
                                   const DisplayObject* obj, float out[20])
+{
+	// A runtime ColorMatrixFilter AFTER a filter recolours that
+	// filter's output too ([Glow(blue), CM swap R/B] -> a RED halo in Flash).
+	float rcm[20];
+	if (obj_runtime_cm(obj, rcm, 1)) {
+		float base[20], t[20];
+		if (!filtered_object_cxform_base(app_context, obj, base)) cx_set_identity(base);
+		compose_cxform20(t, base, rcm);
+		memcpy(out, t, sizeof(t));
+		return 1;
+	}
+	return filtered_object_cxform_base(app_context, obj, out);
+}
+static int filtered_object_cxform_base(SWFAppContext* app_context,
+                                       const DisplayObject* obj, float out[20])
 {
 	if (obj->cx_overridden) { build_cxform_from_obj(out, obj); return 1; }
 	if (obj->cxform_id == 0) return 0;
@@ -4381,18 +5374,30 @@ static void cxform_apply_rgba(const float cx[20], double* r, double* g,
 }
 
 // A drop shadow's sampling offset in whole DEVICE pixels: the shadow at x is
-// the blurred layer at x + (sx, sy). Same rounding as the nearest-offset block
-// in render_filtered_object (Ruffle samples NEAREST: floor(-off + 0.5)).
-// Returns 0 when the offset is zero.
+// the blurred layer at x + (sx, sy): the whole-pixel part of the shadow offset
+// (s28: floor; was Ruffle's NEAREST floor(-off + 0.5)), the fraction left in
+// g_shadow_frac_{x,y} for the composite. Returns 0 when the offset is zero.
+static float g_shadow_frac_x = 0.0f, g_shadow_frac_y = 0.0f;
 static int filter_shadow_offset_px(RenderContext* rc, const FilterListEntry* f,
                                    int* sx, int* sy)
 {
 	float vs = (rc != NULL && rc->stage_scale > 0.0f) ? rc->stage_scale : 1.0f;
 	float xd = cosf(f->angle) * f->distance * vs;
 	float yd = sinf(f->angle) * f->distance * vs;
-	*sx = (int) floorf(-xd + 0.5f);
-	*sy = (int) floorf(-yd + 0.5f);
-	return (*sx != 0) || (*sy != 0);
+	// s28 w2-filter-residuals-land: Flash reads the blurred layer at the
+	// FRACTIONAL offset (bilinear; FP32 w2b_shadow_shape_a50 capture, 768 px
+	// -> 0 > 1; regression/avm1_runtime_filters case D and
+	// avm1_nested_po3_filters re-goldened to FP32), not Ruffle's NEAREST texel
+	// (RUFFLE_VS_FLASH_DIFFERENCES.md). Whole part here (floor; the offset is
+	// first rounded to 1/256 so float noise at an integer cannot flip it), the
+	// sub-texel remainder in g_shadow_frac_{x,y}, read bilinearly by the
+	// composite (renderer_compose_filter's LINEAR filter_sampler).
+	float ox = roundf(-xd * 256.0f) / 256.0f, oy = roundf(-yd * 256.0f) / 256.0f;
+	*sx = (int) floorf(ox);
+	*sy = (int) floorf(oy);
+	g_shadow_frac_x = ox - (float) *sx;
+	g_shadow_frac_y = oy - (float) *sy;
+	return (*sx != 0) || (*sy != 0) || g_shadow_frac_x != 0.0f || g_shadow_frac_y != 0.0f;
 }
 
 // Compose a NON-FINAL glow / drop shadow / bevel of a chain back INTO the
@@ -4431,7 +5436,7 @@ static void compose_chain_entry_to_layer(SWFAppContext* app_context,
 	float uvy = fit_y / ((float)app_context->height * vs);
 	float du, dv;
 	if (is_bevel) { du = floorf(xd + 0.5f) * uvx; dv = floorf(yd + 0.5f) * uvy; }
-	else { du = -floorf(-xd + 0.5f) * uvx; dv = -floorf(-yd + 0.5f) * uvy; }
+	else { du = xd * uvx; dv = yd * uvy; }   // s28: fractional, bilinear (Flash)
 	double c_r = f->color_r, c_g = f->color_g, c_b = f->color_b, c_a = f->color_a;
 	double h_r = f->highlight_r, h_g = f->highlight_g, h_b = f->highlight_b, h_a = f->highlight_a;
 	if (have_obj_cx)
@@ -4464,6 +5469,7 @@ static int g_filter_root_entry = 0;
 static double filter_chain_reach_px(const FilterListEntry* const* chain, int m,
                                     double vs)
 {
+	// PASS_SCALES, ported from Ruffle swf/src/types/blur_filter.rs.
 	static const double pass_scales[15] = {
 		1.0, 2.1, 2.7, 3.1, 3.5, 3.8, 4.0, 4.2, 4.4, 4.6, 5.0, 6.0, 6.0, 7.0, 7.0 };
 	double g = 0.0;
@@ -4567,6 +5573,11 @@ typedef struct FilteredSource {
 	void (*draw)(SWFAppContext* app_context, void* ctx);
 	void* ctx;
 	float group_alpha;
+	// s25 w2-dynclip-cxform: the root's world colour transform as the A3
+	// `obj_cx` (the filter's own colour takes it; the leaves drawn by `draw`
+	// already carry it through their dynamic cxform slots).
+	int have_cx;
+	float cx[20];
 } FilteredSource;
 
 static void filtered_draw_source(SWFAppContext* app_context, DisplayObject* obj,
@@ -4584,6 +5595,59 @@ static void render_filtered_object(SWFAppContext* app_context, DisplayObject* ob
 	render_filtered_core(app_context, obj, NULL);
 }
 
+// s27 w2b-avm1-applyfilter-flash: the DEVICE-pixel rect of Flash's filter
+// cache for `obj` (inclusive): floor() of its world AABB on both ends, so a
+// 60 x 40 px shape at whole pixel 110,10 spans 110..170 x 10..50 (FP32,
+// regression/avm1_po3_color_matrix_live quadrant 2) and one at 110.5 spans
+// 110..169 (regression/avm1_po3_cm_alpha_bias_edge: column 170 stays white).
+// Reads the entry's world matrix back from the renderer's CPU slot mirror.
+// A baked root slot reads transform_data (as cab_snap_root_leaf does); a
+// composed slot the note above (or the renderer's CPU mirror, when present).
+static int cm_cache_rect_px(SWFAppContext* app_context, DisplayObject* obj, int r[4])
+{
+#if !defined(NO_GRAPHICS)
+	if (context == NULL) return 0;
+	u32 t = obj->transform_id;
+	u32 baked = (u32)(app_context->transform_data_size / (16 * sizeof(float)));
+	const float* w;
+	w = NULL;
+	for (int k = 0; k < CM_WORLD_NOTES; k++)
+		if (g_cm_world[k].obj == obj && g_cm_world[k].slot == t) { w = g_cm_world[k].m; break; }
+	if (w != NULL)
+		;
+	else if (t < baked && app_context->transform_data != NULL)
+		w = (const float*) app_context->transform_data + (size_t) t * 16;
+	else if (context->xform_mirror != NULL && context->xform_mirror_valid != NULL
+	         && t < context->xform_slot_count && context->xform_mirror_valid[t])
+		w = &context->xform_mirror[(size_t) t * 16];
+	else
+		return 0;
+	float b[4];
+	if (!opaque_bg_local_bounds(obj, b)) return 0;
+	const float xs[4] = { b[0], b[1], b[0], b[1] };
+	const float ys[4] = { b[2], b[2], b[3], b[3] };
+	double xmin = 1e30, ymin = 1e30, xmax = -1e30, ymax = -1e30;
+	for (int k = 0; k < 4; k++)
+	{
+		double X = (double) w[0] * xs[k] + (double) w[4] * ys[k] + (double) w[12];
+		double Y = (double) w[1] * xs[k] + (double) w[5] * ys[k] + (double) w[13];
+		if (X < xmin) xmin = X;
+		if (X > xmax) xmax = X;
+		if (Y < ymin) ymin = Y;
+		if (Y > ymax) ymax = Y;
+	}
+	double vs = context->stage_scale > 0.0f ? (double) context->stage_scale : 1.0;
+	r[0] = (int) floor(xmin / 20.0 * vs + 1e-6);
+	r[1] = (int) floor(ymin / 20.0 * vs + 1e-6);
+	r[2] = (int) floor(xmax / 20.0 * vs + 1e-6);
+	r[3] = (int) floor(ymax / 20.0 * vs + 1e-6);
+	return r[2] >= r[0] && r[3] >= r[1];
+#else
+	(void) app_context; (void) obj; (void) r;
+	return 0;
+#endif
+}
+
 static void render_filtered_core(SWFAppContext* app_context, DisplayObject* obj,
                                  const FilteredSource* src)
 {
@@ -4598,6 +5662,7 @@ static void render_filtered_core(SWFAppContext* app_context, DisplayObject* obj,
 			if (src->list->entries[i].type >= 1 && src->list->entries[i].type <= 4)
 				chain[chain_n++] = &src->list->entries[i];
 		if (chain_n == 0) { src->draw(app_context, src->ctx); return; }
+		if (src->have_cx) { memcpy(obj_cx, src->cx, sizeof(obj_cx)); have_obj_cx = 1; }
 	}
 	else
 	{
@@ -4608,6 +5673,20 @@ static void render_filtered_core(SWFAppContext* app_context, DisplayObject* obj,
 	// Group alpha: every filter (the last included) composes INTO the layer,
 	// which is then blitted once at that alpha.
 	int group = (src != NULL && src->group_alpha < 1.0f);
+	// s27 w2b: a TIMELINE filtered entry whose alpha row compose split off
+	// (lga_split_entry) is a group too. The filter's own colour (A3) takes the
+	// entry's ORIGINAL colour transform minus that row: the row now applies
+	// once, at the composite, to the source and filter output alike.
+	int lga_i = (src == NULL) ? lga_index(obj) : -1;
+	if (lga_i >= 0)
+	{
+		group = 1;
+		u32 cur_cx = obj->cxform_id;
+		obj->cxform_id = g_lga[lga_i].orig_cx;
+		have_obj_cx = filtered_object_cxform(app_context, obj, obj_cx);
+		obj->cxform_id = cur_cx;
+		if (have_obj_cx) { obj_cx[15] = 1.0f; obj_cx[19] = 0.0f; }
+	}
 	// Only the LAST filter's composition flags reach the framebuffer; the
 	// earlier ones fold into the blur ping-pong. Same rule (and the same
 	// caveats) as avm2_display.c::avm2_render_filtered, whose `.filters` array
@@ -4626,7 +5705,7 @@ static void render_filtered_core(SWFAppContext* app_context, DisplayObject* obj,
 		f_knockout  = (flags >> 2) & 1;
 		f_composite = (flags >> 1) & 1;
 		int f_on_top = flags & 1;
-		// ruffle bevel.rs: onTop wins over inner ("full"), else inner, else outer.
+		// ruffle render/wgpu/src/filters/bevel.rs: onTop wins over inner ("full"), else inner, else outer.
 		bevel_type = f_on_top ? 2 : (f_inner ? 1 : 0);
 	}
 	else
@@ -4635,7 +5714,7 @@ static void render_filtered_core(SWFAppContext* app_context, DisplayObject* obj,
 		f_knockout  = (flags >> 1) & 1;
 		f_inner     = (flags >> 2) & 1;
 	}
-	// ruffle bevel.rs hard-codes composite_source = 1 for bevels.
+	// ruffle render/wgpu/src/filters/bevel.rs hard-codes composite_source = 1 for bevels.
 	if (is_bevel) f_composite = 1;
 
 	// CHAINED (s18): a filter's "composite source" is the LAYER it received,
@@ -4666,6 +5745,13 @@ static void render_filtered_core(SWFAppContext* app_context, DisplayObject* obj,
 	int shader_composite = (draw_source_after || draw_source_before) ? 0 : f_composite;
 
 	g_filter_capture_depth++;
+	// s26 w1-pixel-layer-colour (lead N1): a filtered object drawn INSIDE an
+	// open layered offscreen (blend group / child layer) captures into fresh
+	// textures while the group's are parked, and its composite resumes the
+	// GROUP, not the main surface (render_webgpu_begin_nested_filter). It used
+	// to clear the group and land on the main surface. Refuses (0) outside
+	// any offscreen, so the root/unnested path is unchanged.
+	int nested = renderer_begin_nested_filter(context);
 	renderer_suspend_pass(context);
 	// s23 padded filter layer: capture into a layer padded by the filter's
 	// reach when the object may cross the stage edge, so its off-stage part
@@ -4682,8 +5768,42 @@ static void render_filtered_core(SWFAppContext* app_context, DisplayObject* obj,
 		else if (filter_capture_needs_pad(app_context, obj, &reach))
 			renderer_set_filter_pad(context, reach);
 	}
+	// s27 w2-applyfilter-cm: a LIVE ColorMatrix-only chain on a shape leaf
+	// with a CPU-readable colour transform runs in the Flash/Ruffle order:
+	// source drawn with an IDENTITY cx, the CMs, then the cx as one more
+	// per-texel pass (Ruffle render_base draws the cache with the object's
+	// colour transform at the blit). FP32 capture of
+	// regression/avm1_po3_cm_live_under_cxform: grey 200, [CM x2, CM x0.5],
+	// cx 0.5 -> 63 (ours before: cx first, 100). A sprite's children carry
+	// its cx in their own composed slots, so sprites keep the old order (the
+	// recompiler folds those: swf.cpp PlaceCmCompose::live).
+	int cm_cx_after = 0;
+	// Baked placement cx only (!cx_overridden): an AS override may sit in a
+	// slot composed with an ancestor's tint, which an identity draw would drop.
+	if (src == NULL && obj->cm_live && have_obj_cx && !obj->cx_overridden
+	    && !cx_is_identity(obj_cx)
+	    && (dictionary[obj->char_id].type == CHAR_TYPE_SHAPE
+	        || dictionary[obj->char_id].type == CHAR_TYPE_MORPH_SHAPE))
+	{
+		cm_cx_after = 1;
+		for (int i = 0; i < chain_n; i++)
+			if (chain[i]->type != 6) { cm_cx_after = 0; break; }
+	}
+	// s27 w2b-avm1-applyfilter-flash: the cache rect an alpha-bias CM tints
+	// (see cm_cache_rect_px). A live CM-only entry is unsnapped, so its slot
+	// matrix is exactly where it is drawn.
+	int cm_rect[4] = { 0, 0, 0, 0 };
+	int have_cm_rect = (src == NULL && obj_live_cm_only(obj) && cm_cache_rect_px(app_context, obj, cm_rect));
 	renderer_begin_offscreen_pass(context);
-	filtered_draw_source(app_context, obj, src);
+	if (cm_cx_after)
+	{
+		u32 saved_cx = obj->cxform_id;
+		obj->cxform_id = 0;
+		filtered_draw_source(app_context, obj, src);
+		obj->cxform_id = saved_cx;
+	}
+	else
+		filtered_draw_source(app_context, obj, src);
 	renderer_end_offscreen_pass(context);
 	// Unchained: the snapshot IS the source, so take it now. Chained: the
 	// snapshot must be the layer entering the LAST filter, so it is taken
@@ -4710,6 +5830,9 @@ static void render_filtered_core(SWFAppContext* app_context, DisplayObject* obj,
 		&& filter_shadow_offset_px(context, last, &shadow_shift_x, &shadow_shift_y);
 	if (shadow_pre_shifted)
 		renderer_set_blur_shift(context, shadow_shift_x, shadow_shift_y);
+	// Snapshot the sub-texel remainder now (the composite below reads it).
+	float shadow_frac_x = shadow_pre_shifted ? g_shadow_frac_x : 0.0f;
+	float shadow_frac_y = shadow_pre_shifted ? g_shadow_frac_y : 0.0f;
 
 	// filter_tex_a is the ping-pong's own input AND output, so an N-long list
 	// chains for free: N plain blurs are bit-equal to one blur of quality N,
@@ -4723,6 +5846,29 @@ static void render_filtered_core(SWFAppContext* app_context, DisplayObject* obj,
 	{
 		const FilterListEntry* f = chain[fi];
 		int f_last = (fi == chain_n - 1);
+		// s26 w2-cm-chain-cab-edge: a LIVE ColorMatrix member is a per-texel
+		// pass in place on the layer, at any position in the chain, clamped
+		// per pass on unpremultiplied colour (Ruffle color_matrix.wgsl). As
+		// the LAST member it composites through the legacy blit-back, like a
+		// blur (`legacy` below: last->type is not 2/3/4). Same arm as
+		// avm2_display.c avm2_render_filtered.
+		if (f->type == 6)
+		{
+			// s27 w2-applyfilter-cm: an alpha bias leaves a = 0 texels of the
+			// stage-sized layer empty (the object's cache in Flash/Ruffle
+			// holds only its bounds); see render_webgpu_set_cm_keep_empty.
+			if (f->cm_matrix[19] > 0.0f)
+			{
+				renderer_set_cm_keep_empty(context, 1);
+				// s27 w2b-avm1-applyfilter-flash: ... except inside the
+				// object's cache rect, where Flash tints empty texels too.
+				if (have_cm_rect)
+					renderer_set_cm_bias_rect(context, cm_rect[0], cm_rect[1],
+					                          cm_rect[2], cm_rect[3]);
+			}
+			renderer_run_color_matrix(context, f->cm_matrix);
+			continue;
+		}
 		// The layer the last filter receives is this chain's "source".
 		if (chained && f_last)
 			renderer_snapshot_filter_source(context);
@@ -4744,6 +5890,7 @@ static void render_filtered_core(SWFAppContext* app_context, DisplayObject* obj,
 		// A3: the filter's own colour carries the object's colour transform.
 		double fr = f->color_r, fg = f->color_g, fb = f->color_b, fa = f->color_a;
 		if (have_obj_cx) cxform_apply_rgba(obj_cx, &fr, &fg, &fb, &fa);
+		renderer_set_blur_exact(context, f_is_blur);   // s27 prototype
 		renderer_run_blur(context,
 			f->blur_x, f->blur_y,
 			f->quality,
@@ -4753,17 +5900,45 @@ static void render_filtered_core(SWFAppContext* app_context, DisplayObject* obj,
 			compose_chain_entry_to_layer(app_context, f, have_obj_cx, obj_cx);
 	}
 
+	if (cm_cx_after)
+	{
+		// The 20-float cxform (column-major 4x4, add / 255) as a 4x5 CM row
+		// matrix with the bias in 0..255.
+		float m20[20];
+		for (int r = 0; r < 4; r++)
+		{
+			for (int c = 0; c < 4; c++) m20[r * 5 + c] = obj_cx[c * 4 + r];
+			m20[r * 5 + 4] = obj_cx[16 + r] * 255.0f;
+		}
+		if (m20[19] > 0.0f)
+		{
+			renderer_set_cm_keep_empty(context, 1);
+			if (have_cm_rect)
+				renderer_set_cm_bias_rect(context, cm_rect[0], cm_rect[1],
+				                          cm_rect[2], cm_rect[3]);
+		}
+		renderer_run_color_matrix(context, m20);
+	}
+
 	renderer_resume_pass(context);
 
 	if (group)
 	{
-		renderer_composite_filtered_alpha(context, src->group_alpha);
+		if (src != NULL)
+			renderer_composite_filtered_alpha(context, src->group_alpha);
+		else
+		{
+			renderer_set_group_alpha_row(context, g_lga[lga_i].ga, g_lga[lga_i].go);
+			renderer_composite_filtered_group(context);
+		}
+		if (nested) renderer_end_nested_filter(context);
 		g_filter_capture_depth--;
 		return;
 	}
 	if (legacy)
 	{
 		renderer_composite_filtered(context, 0.0f, 0.0f, 0, 0, 0, 0);
+		if (nested) renderer_end_nested_filter(context);
 		g_filter_capture_depth--;
 		return;
 	}
@@ -4795,9 +5970,10 @@ static void render_filtered_core(SWFAppContext* app_context, DisplayObject* obj,
 		float uvx = fit_x / ((float)app_context->width * vs);
 		float uvy = fit_y / ((float)app_context->height * vs);
 		if (is_bevel) { du = floorf(xd + 0.5f) * uvx; dv = floorf(yd + 0.5f) * uvy; }
-		else { du = -floorf(-xd + 0.5f) * uvx; dv = -floorf(-yd + 0.5f) * uvy; }
-		// Already applied inside the blur (shadow_pre_shifted above).
-		if (shadow_pre_shifted) { du = 0.0f; dv = 0.0f; }
+		else { du = xd * uvx; dv = yd * uvy; }   // s28: fractional, bilinear (Flash)
+		// Whole part already applied inside the blur (shadow_pre_shifted
+		// above); the sub-texel remainder is read bilinearly here.
+		if (shadow_pre_shifted) { du = -shadow_frac_x * uvx; dv = -shadow_frac_y * uvy; }
 	}
 
 	if (draw_source_before)
@@ -4819,7 +5995,7 @@ static void render_filtered_core(SWFAppContext* app_context, DisplayObject* obj,
 
 	if (is_bevel)
 	{
-		// ruffle filters.rs: the HIGHLIGHT samples at +offset, the shadow at
+		// ruffle render/wgpu/src/filters.rs: the HIGHLIGHT samples at +offset, the shadow at
 		// -offset, and the bevel is their difference.
 		renderer_compose_filter(context, 1, du, dv,
 			h_r, h_g, h_b, h_a,
@@ -4828,7 +6004,7 @@ static void render_filtered_core(SWFAppContext* app_context, DisplayObject* obj,
 	}
 	else
 	{
-		// ruffle drop_shadow.rs passes (-x, -y): sampling the blur "back" by the
+		// ruffle render/wgpu/src/filters/drop_shadow.rs passes (-x, -y): sampling the blur "back" by the
 		// offset displaces the shadow forward along the light direction.
 		renderer_compose_filter(context, 0, -du, -dv,
 			c_r, c_g, c_b, c_a,
@@ -4839,6 +6015,7 @@ static void render_filtered_core(SWFAppContext* app_context, DisplayObject* obj,
 	if (draw_source_after)
 		filtered_draw_source(app_context, obj, src);
 
+	if (nested) renderer_end_nested_filter(context);
 	g_filter_capture_depth--;
 }
 
@@ -4891,6 +6068,8 @@ static void render_display_list(SWFAppContext* app_context, DisplayObject* dl, s
 
 		DisplayObject* obj = &dl[i];
 		if (obj->char_id == 0) continue;
+		// s28 w2-occupied-depth: SWF-5 keep-both entries draw BEHIND this one.
+		if (obj->ng_under != NULL) render_display_list(app_context, obj->ng_under, 0);
 
 		// AVM1 setMask pairing (mask defect B). One branch when nothing in the
 		// movie ever called setMask.
@@ -4926,18 +6105,56 @@ static void render_display_list(SWFAppContext* app_context, DisplayObject* dl, s
 		{
 			// Alpha / Erase with no Layer above them: Flash drops the draw.
 			if (obj->blend_mode == 11 || obj->blend_mode == 12)
+			{
+				if (g_layer_group_depth == 0)
+					continue;
+				// s25 w2 exact model: the subtree renders into its OWN child
+				// layer, which then multiplies (alpha) or cuts (erase) the
+				// group once (ruffle alpha/erase.wgsl). Overlapping draws
+				// inside the child composite normally first.
+				if (renderer_begin_child_layer(context))
+				{
+					render_single_object(app_context, obj);
+					renderer_end_child_layer(context, obj->blend_mode);
+					continue;
+				}
+				// Fallback (the group is not the open offscreen, or a child
+				// layer is already open): s25 per-draw model, multiply (alpha)
+				// or cut (erase) the group's offscreen by each draw's alpha.
+				renderer_set_blend_mode(context, obj->blend_mode);
+				render_single_object(app_context, obj);
+				renderer_set_blend_mode(context, 0);
 				continue;
-			if (obj->filter_type == 0
-			    && renderer_blend_mode_is_layered(context, obj->blend_mode))
+			}
+			// s27 w2b: lga_group_mode = 2 for a folded-CM group (obj_cm_folded).
+			if (!obj_filter_routed(obj)
+			    && renderer_blend_mode_is_layered(context, lga_group_mode(obj)))
 			{
 				renderer_suspend_pass(context);
 				renderer_capture_backdrop(context, obj->blend_mode);
 				renderer_begin_offscreen_pass(context);
+				if (obj->blend_mode == 2) g_layer_group_depth++;
 				render_single_object(app_context, obj);
+				if (obj->blend_mode == 2) g_layer_group_depth--;
 				renderer_end_offscreen_pass(context);
 				renderer_resume_pass(context);
-				renderer_composite_blend(context, obj->blend_mode,
+				lga_set_for_entry(obj);   // s27 transparency group (w2b: every mode)
+				renderer_composite_blend(context, lga_group_mode(obj),
 					active_clip_depth > 0 ? 1 : 0);
+				continue;
+			}
+			// s25 w2: a LAYER nested in a filter/blend offscreen (where
+			// is_layered refuses) still isolates its subtree: one child layer
+			// in that offscreen, composited premultiplied-over.
+			if ((obj->blend_mode == 2 || lga_fold_group(obj)) && !obj_filter_routed(obj)
+			    && renderer_begin_child_layer(context))
+			{
+				int real_layer = (obj->blend_mode == 2);
+				if (real_layer) g_layer_group_depth++;
+				render_single_object(app_context, obj);
+				if (real_layer) g_layer_group_depth--;
+				lga_set_for_entry(obj);   // s27 (w2b: alpha row)
+				renderer_end_child_layer(context, 2);
 				continue;
 			}
 		}
@@ -4974,8 +6191,7 @@ static void render_display_list(SWFAppContext* app_context, DisplayObject* dl, s
 			else if (mch->type == CHAR_TYPE_MORPH_SHAPE)
 			{
 				renderer_begin_clip_mask(context);
-				renderer_draw_shape(context, mch->morph_start_offset, mch->morph_start_size,
-					obj->transform_id, obj->cxform_id);
+				draw_morph_instance(app_context, mch, obj->ratio, obj->transform_id, obj->cxform_id);
 				renderer_end_clip_mask(context);
 				active_clip_depth = obj->clip_depth;
 			}
@@ -5070,10 +6286,13 @@ static void render_display_list(SWFAppContext* app_context, DisplayObject* dl, s
 		//
 		// Gated on !g_clip_mask_capture like the blend arm above: a filtered
 		// masker contributes its raw silhouette to the stencil.
-		if (obj->filter_type != 0 && !g_clip_mask_capture
+		if (obj_filter_routed(obj) && !g_clip_mask_capture
 		    && g_filter_capture_depth == 0)
 		{
+			// s25 w2: a filtered LAYER entry's filter offscreen IS its group.
+			if (obj->blend_mode == 2) g_layer_group_depth++;
 			render_filtered_object(app_context, obj);
+			if (obj->blend_mode == 2) g_layer_group_depth--;
 		}
 		else
 		switch (ch->type)
@@ -5084,8 +6303,7 @@ static void render_display_list(SWFAppContext* app_context, DisplayObject* dl, s
 				break;
 
 			case CHAR_TYPE_MORPH_SHAPE:
-				renderer_draw_shape(context, ch->morph_start_offset, ch->morph_start_size,
-					obj->transform_id, obj->cxform_id);
+				draw_morph_instance(app_context, ch, obj->ratio, obj->transform_id, obj->cxform_id);
 				break;
 
 			case CHAR_TYPE_TEXT:
@@ -5135,6 +6353,8 @@ static void render_display_list(SWFAppContext* app_context, DisplayObject* dl, s
 				break;
 
 			case CHAR_TYPE_SPRITE:
+				if (!g_clip_mask_capture)
+					actionRenderMCDrawingsInlineEntryCx(actionFindMCForDisplayObj(obj), drawing_render_cb, NULL, obj->cxform_id);
 				if (obj->sprite_display_list != NULL)
 					render_display_list(app_context, obj->sprite_display_list, obj->sprite_max_depth);
 				break;
@@ -5208,14 +6428,11 @@ static Character* resolve_hit_shape(size_t hit_char_id, u32* out_hit_transform_i
 	return NULL;
 }
 
-#if !defined(NO_GRAPHICS) && !defined(OFFSCREEN_RENDER)
-// Browser-WASM only: also update DefineButton2 states inside attachMovie'd /
-// createEmptyMovieClip'd clips (child_mc_cache), which live outside the root
-// display_list. Defined below, after compute_mc_world_xform/render_attached_child.
-// Gated like the AS2-button-fire block below — NO_GRAPHICS / OFFSCREEN
-// dispatch attached-clip buttons via their own per-event / process_sprite path.
+// All modes (browser-WASM, OFFSCREEN, NO_GRAPHICS): also update DefineButton2
+// states inside attachMovie'd / createEmptyMovieClip'd clips (child_mc_cache),
+// which live outside the root display_list. Defined below, after
+// compute_mc_world_xform/render_attached_child.
 static void ng_update_button_states_attached(SWFAppContext* app_context, int* found_hover);
-#endif
 
 // Button hit testing + state machine + action dispatch.
 // Runs on every mouse event (in NO_GRAPHICS mode) so that transitions fire
@@ -5235,6 +6452,74 @@ static void ng_update_button_states_attached(SWFAppContext* app_context, int* fo
 // behaviour; ng_update_button_states_in_level sets it for an AVM1 child level.
 static const float (*g_btn_hit_td)[16] = NULL;
 
+// s26 w2-attached-holder-render: ng_update_button_states runs the walk below
+// in three phases so that (a) ONE topmost interactive object wins across the
+// root walk AND the attached (child_mc_cache) walk, by Flash render order, and
+// (b) the OLD hovered button's rollOut/dragOut fires before the NEW one's
+// rollOver (Ruffle player.rs update_mouse_state: RollOut{cur} then
+// RollOver{new}).
+//   BTN_PHASE_LEGACY: single pass, first hit in visit order wins (the
+//                     AVM1-under-AVM2 level walk keeps this).
+//   BTN_PHASE_PICK:   collect, per walk unit, its first hit (button or
+//                     button-mode sprite) with its render-order key; no state
+//                     change, no actions. The greatest key wins.
+//   BTN_PHASE_LEAVE:  every button except the winner, as a forced miss.
+//   BTN_PHASE_ENTER:  the winner only, with its real hit test.
+// The key is the depth path from the stage (level prefix, then the AS depth
+// of each enclosing clip, then the entry's own depth): a longer path with an
+// equal prefix is a descendant, drawn above its ancestor; greater = on top.
+enum { BTN_PHASE_LEGACY = 0, BTN_PHASE_PICK, BTN_PHASE_LEAVE, BTN_PHASE_ENTER };
+#define BTN_PICK_PATH_MAX 48
+static int g_btn_phase = BTN_PHASE_LEGACY;
+static int g_btn_path[BTN_PICK_PATH_MAX];
+static int g_btn_path_n;
+static int g_btn_pick_key[BTN_PICK_PATH_MAX];
+static int g_btn_pick_key_n;               // 0 = no winner yet
+static DisplayObject* g_btn_pick_obj;      // winning DefineButton entry
+static MovieClip* g_btn_pick_sprite;       // winning button-mode sprite
+// s27 item 1: the last outermost pick's winner (read by ng_btn_last_pick).
+static DisplayObject* g_btn_last_pick_obj;
+static MovieClip* g_btn_last_pick_sprite;
+static unsigned g_btn_last_pick_seq;
+// 1 when the last outermost ng_update_button_states pick was won by a
+// DefineButton (*sprite = NULL) or a button-mode sprite (*sprite set); 0 when
+// nothing was picked. *seq changes on every pick, so a caller can tell a
+// fresh pick from a stale one.
+int ng_btn_last_pick(MovieClip** sprite, unsigned* seq)
+{
+	if (sprite) *sprite = g_btn_last_pick_sprite;
+	if (seq) *seq = g_btn_last_pick_seq;
+	return g_btn_last_pick_obj != NULL || g_btn_last_pick_sprite != NULL;
+}
+
+static void btn_path_push(int v)
+{
+	if (g_btn_path_n < BTN_PICK_PATH_MAX) g_btn_path[g_btn_path_n] = v;
+	g_btn_path_n++;
+}
+static void btn_path_pop(void) { if (g_btn_path_n > 0) g_btn_path_n--; }
+
+// PICK phase: offer the entry at list index `idx` (current path + idx).
+static void btn_pick_offer(DisplayObject* obj, MovieClip* sprite_mc, size_t idx)
+{
+	int key[BTN_PICK_PATH_MAX];
+	int n = g_btn_path_n < BTN_PICK_PATH_MAX - 1 ? g_btn_path_n : BTN_PICK_PATH_MAX - 1;
+	memcpy(key, g_btn_path, (size_t) n * sizeof(int));
+	key[n++] = (int) idx - 16384;            // SWF depth -> AS depth units
+	if (g_btn_pick_key_n > 0) {
+		int m = n < g_btn_pick_key_n ? n : g_btn_pick_key_n;
+		int cmp = 0;
+		for (int k = 0; k < m && cmp == 0; k++)
+			if (key[k] != g_btn_pick_key[k]) cmp = key[k] < g_btn_pick_key[k] ? -1 : 1;
+		if (cmp == 0) cmp = n < g_btn_pick_key_n ? -1 : (n > g_btn_pick_key_n ? 1 : 0);
+		if (cmp <= 0) return;                // ties keep the earlier unit
+	}
+	memcpy(g_btn_pick_key, key, (size_t) n * sizeof(int));
+	g_btn_pick_key_n = n;
+	g_btn_pick_obj = obj;
+	g_btn_pick_sprite = sprite_mc;
+}
+
 static void ng_update_button_states_in_dl(SWFAppContext* app_context,
 	DisplayObject* dl, size_t dl_max,
 	const float* parent_xf, MovieClip* parent_mc,
@@ -5253,6 +6538,13 @@ static void ng_update_button_states_in_dl(SWFAppContext* app_context,
 		// walks the render list looking for interactive children.
 		if (ch->type == CHAR_TYPE_SPRITE)
 		{
+			// CI modes alias a clip attached under a timeline parent into the
+			// parent's sprite_display_list (tag_stubs.c ng_attachMovie,
+			// attach_registration). Its transform there is slot 0 (identity), so
+			// it would hit-test at the parent's origin, and its button state
+			// would be stepped twice per event. ng_update_button_states_attached
+			// walks it under its real world transform instead.
+			if (obj->attach_registration) continue;
 			if (obj->sprite_display_list != NULL && obj->sprite_max_depth > 0)
 			{
 				const float* place_xf = (const float*)(app_context->transform_data) + obj->transform_id * 16;
@@ -5305,7 +6597,14 @@ static void ng_update_button_states_in_dl(SWFAppContext* app_context,
 						break;
 					}
 				}
-				if (sprite_mc != NULL && !*found_hover &&
+				if (g_btn_phase == BTN_PHASE_LEAVE || g_btn_phase == BTN_PHASE_ENTER)
+				{
+					// The pick already decided: only the winning sprite
+					// claims (its inner buttons stay untouched, as before).
+					if (sprite_mc != NULL && sprite_mc == g_btn_pick_sprite)
+						continue;
+				}
+				else if (sprite_mc != NULL && !*found_hover &&
 				    (actionMCHasButtonHandlers(sprite_mc) || has_mouse_clip_event))
 				{
 					float mx_px = app_context->mouse.stage_x / 20.0f;
@@ -5313,6 +6612,8 @@ static void ng_update_button_states_in_dl(SWFAppContext* app_context,
 					if (actionMCMouseInsidePick(sprite_mc, mx_px, my_px))
 					{
 						*found_hover = 1;
+						if (g_btn_phase == BTN_PHASE_PICK)
+							btn_pick_offer(NULL, sprite_mc, i);
 						continue;
 					}
 				}
@@ -5325,11 +6626,13 @@ static void ng_update_button_states_in_dl(SWFAppContext* app_context,
 				// so parent_mc falls back to root). Pong's "2 Player" button
 				// (button_20 inside the unnamed sprite_26) does a bare Play to
 				// advance sprite_26 frame 0→1 (the Enter Names screen).
+				btn_path_push((int)i - 16384);
 				ng_update_button_states_in_dl(app_context,
 					obj->sprite_display_list, obj->sprite_max_depth,
 					child_parent_xf, sprite_mc ? sprite_mc : parent_mc,
 					obj,
 					found_hover);
+				btn_path_pop();
 			}
 			continue;
 		}
@@ -5357,15 +6660,23 @@ static void ng_update_button_states_in_dl(SWFAppContext* app_context,
 
 			// A button is not a timeline; keep the same enclosing sprite for
 			// any buttons nested in this button's state display list.
+			btn_path_push((int)i - 16384);
 			ng_update_button_states_in_dl(app_context,
 				obj->sprite_display_list, obj->sprite_max_depth,
 				child_parent_xf, btn_mc ? btn_mc : parent_mc,
 				enclosing_sprite_obj,
 				found_hover);
+			btn_path_pop();
 		}
+
+		// Two-phase pick (see BTN_PHASE_*): LEAVE skips the winner, ENTER
+		// processes only the winner.
+		if (g_btn_phase == BTN_PHASE_LEAVE && obj == g_btn_pick_obj) continue;
+		if (g_btn_phase == BTN_PHASE_ENTER && obj != g_btn_pick_obj) continue;
 
 		u8 old_state = obj->button_state;
 		u8 new_state = old_state;
+		int hit_now = 0;
 
 		// Check _visible and enabled on the button's MovieClip
 		int mc_visible = actionGetMCVisible(app_context, obj->instance_name, parent_mc);
@@ -5418,6 +6729,7 @@ static void ng_update_button_states_in_dl(SWFAppContext* app_context,
 				if (hit)
 				{
 					*found_hover = 1;
+					hit_now = 1;
 					if (app_context->mouse.button_down)
 						new_state = 2;
 					else
@@ -5440,6 +6752,13 @@ static void ng_update_button_states_in_dl(SWFAppContext* app_context,
 				new_state = 3;
 			else
 				new_state = 0;
+		}
+
+		// PICK phase: record this unit's hit, change nothing.
+		if (g_btn_phase == BTN_PHASE_PICK)
+		{
+			if (hit_now) btn_pick_offer(obj, NULL, i);
+			continue;
 		}
 
 		// When disabled: Ruffle-compatible state tracking.
@@ -5710,22 +7029,12 @@ static void ng_update_button_states_in_dl(SWFAppContext* app_context,
 					MovieClip* saved_ctx = g_current_context;
 					DisplayObject* saved_sprite_obj = g_current_sprite_obj;
 					MovieClip* _btn_action_ctx = parent_mc;
-					// Attached-clip buttons (browser-WASM, e.g. N's menuMC, deeply
-					// nested under root via createEmptyMovieClip+attachMovie): resolve
-					// the action's unqualified variables/functions against ROOT, where
-					// AVM1 game globals live. Our function-call dispatch inherits the
-					// caller's g_current_context instead of switching to each callee's
-					// home timeline, so a `_root.foo()` chain run with parent_mc =
-					// instance31 (chid112) resolves `gui`/`userdata` on instance31 →
-					// undefined → no navigation. Root-placed DefineButton2 buttons
-					// already get root context (their parent IS root); this makes the
-					// nested ones behave the same. g_current_sprite_obj stays the
-					// enclosing sprite below, so bare Play/Stop/GotoFrame still target
-					// the button's own timeline. (g_btn_attached_walk is only ever set
-					// inside the browser-WASM attached-button walk → no effect in
-					// OFFSCREEN/NO_GRAPHICS.)
-					if (g_btn_attached_walk)
-						_btn_action_ctx = &root_movieclip;
+					// Attached-clip buttons used to be forced to ROOT context here
+					// (browser-only), a workaround for root-frame-1 functions storing
+					// base_clip = NULL in browser-WASM. n-play-game fixed that at the
+					// root (swf.c swfStart), so every button now runs in its parent
+					// clip as in Flash (`this` = the clip holding the button;
+					// regression avm1_attached_clip_button_click).
 					actionSetCurrentContext(_btn_action_ctx);
 					// Establish the "current sprite" so a bare Play/Stop/GotoFrame
 					// in the button's action targets the timeline CONTAINING the
@@ -5909,18 +7218,70 @@ int ng_update_button_states(SWFAppContext* app_context)
 		1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1
 	};
 
-	int found_hover = 0;
-	ng_update_button_states_in_dl(app_context,
-		display_list, max_depth,
-		identity, &root_movieclip,
-		NULL,
-		&found_hover);
-#if !defined(NO_GRAPHICS) && !defined(OFFSCREEN_RENDER)
-	// Browser-WASM: the root display_list above misses DefineButton2 buttons
-	// that live inside attachMovie'd / createEmptyMovieClip'd clips (e.g. N's
-	// entire menuMC UI). Walk those too.
-	ng_update_button_states_attached(app_context, &found_hover);
-#endif
+	// The root display_list misses DefineButton2 buttons that live inside
+	// attachMovie'd / createEmptyMovieClip'd clips (e.g. N's entire menuMC UI),
+	// so the attached walk covers those, in every mode (regression
+	// avm1_attached_clip_button_click). Both walks run in the three phases of
+	// BTN_PHASE_* so the topmost button wins across them and the old button's
+	// rollOut precedes the new one's rollOver (regression
+	// avm1_button_pick_order). Re-entrant: an action fired in LEAVE/ENTER that
+	// re-enters here gets a full pick of its own, then the outer state returns.
+	int saved_phase = g_btn_phase;
+	DisplayObject* saved_obj = g_btn_pick_obj;
+	MovieClip* saved_sprite = g_btn_pick_sprite;
+	int saved_key_n = g_btn_pick_key_n;
+	int saved_path_n = g_btn_path_n;
+	int saved_key[BTN_PICK_PATH_MAX];
+	int saved_path[BTN_PICK_PATH_MAX];
+	memcpy(saved_key, g_btn_pick_key, sizeof(saved_key));
+	memcpy(saved_path, g_btn_path, sizeof(saved_path));
+
+	// PICK
+	g_btn_phase = BTN_PHASE_PICK;
+	g_btn_pick_obj = NULL;
+	g_btn_pick_sprite = NULL;
+	g_btn_pick_key_n = 0;
+	int unit_hover = 0;
+	g_btn_path_n = 0;
+	btn_path_push(0);
+	ng_update_button_states_in_dl(app_context, display_list, max_depth,
+		identity, &root_movieclip, NULL, &unit_hover);
+	g_btn_path_n = 0;
+	ng_update_button_states_attached(app_context, &unit_hover);
+	int found_hover = g_btn_pick_key_n > 0;
+	// s27 w1-avm1-leftovers (item 1): publish the outermost pick's winner so
+	// action.c's AS-handler clip dispatch (actionDispatchMCPress /
+	// actionDispatchMCMouseMove) defers to a DefineButton that won above it.
+	if (saved_phase == BTN_PHASE_LEGACY) {
+		g_btn_last_pick_obj = g_btn_pick_obj;
+		g_btn_last_pick_sprite = g_btn_pick_sprite;
+		g_btn_last_pick_seq++;
+	}
+
+	// LEAVE: everything but the winner sees a miss (found_hover forced).
+	g_btn_phase = BTN_PHASE_LEAVE;
+	int forced = 1;
+	ng_update_button_states_in_dl(app_context, display_list, max_depth,
+		identity, &root_movieclip, NULL, &forced);
+	forced = 1;
+	ng_update_button_states_attached(app_context, &forced);
+
+	// ENTER: the winning button, with its real hit test.
+	if (g_btn_pick_obj != NULL) {
+		g_btn_phase = BTN_PHASE_ENTER;
+		int enter_hover = 0;
+		ng_update_button_states_in_dl(app_context, display_list, max_depth,
+			identity, &root_movieclip, NULL, &enter_hover);
+		ng_update_button_states_attached(app_context, &enter_hover);
+	}
+
+	g_btn_phase = saved_phase;
+	g_btn_pick_obj = saved_obj;
+	g_btn_pick_sprite = saved_sprite;
+	g_btn_pick_key_n = saved_key_n;
+	g_btn_path_n = saved_path_n;
+	memcpy(g_btn_pick_key, saved_key, sizeof(saved_key));
+	memcpy(g_btn_path, saved_path, sizeof(saved_path));
 	return found_hover;
 }
 
@@ -5949,9 +7310,9 @@ void upgrade_sprite_initialized(DisplayObject* dl, size_t dl_max)
 // every per-tick pass: upgrade_sprite_initialized, dispatch_enterframe_clip_
 // actions and hasClipEnterFrameHandlers all walk only the root display_list.
 // So the handler never fired (Ruffle fires it every frame — regression test
-// avm1_attach_clipevent_enterframe). Browser-WASM has its own separate passes
-// (upgrade_attached_clip_initialized / dispatch_attached_clip_enterframe) and
-// is untouched here.
+// avm1_attach_clipevent_enterframe). Browser-WASM keeps its own init
+// promotion (upgrade_attached_clip_initialized) but, since s30
+// browser-clip-event-order, shares the clip-event enterFrame gather below.
 //
 // Collects (dobj, mc) pairs, deduplicated by dobj so two cache MCs aliasing one
 // struct can never double-fire. Returns the pair count.
@@ -5959,12 +7320,10 @@ void upgrade_sprite_initialized(DisplayObject* dl, size_t dl_max)
 #define ATTACHED_STANDALONE_CAP 4096
 // Scratch for collect_attached_standalone. Static (not stack) — every consumer
 // finishes reading it before any AS handler runs, so it is never live across a
-// re-entrant call.
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
+// re-entrant call. s30 browser-clip-event-order: every build (the browser
+// root clip-event pass gathers attached clips through it too).
 static DisplayObject* g_att_sa_d[ATTACHED_STANDALONE_CAP];
 static MovieClip* g_att_sa_mc[ATTACHED_STANDALONE_CAP];
-#endif
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
 static size_t collect_attached_standalone(DisplayObject** out_d, MovieClip** out_mc)
 {
 	size_t n = 0;
@@ -5973,8 +7332,24 @@ static size_t collect_attached_standalone(DisplayObject** out_d, MovieClip** out
 	for (int i = 0; i < child_mc_count && n < ATTACHED_STANDALONE_CAP; i++)
 	{
 		MovieClip* mc = child_mc_cache[i];
-		if (mc == NULL || mc->depth == INT_MIN || mc->display_obj == NULL) continue;
+		if (mc == NULL || mc->depth == INT_MIN) continue;
 		if (mc->avm1_removed) continue;
+		// s26 w2 phase 2: a dynamic clip-target holder's loaded movie lives in
+		// the holder's shell (MovieClip.loaded_dl_shell, phase 1), which no
+		// root walk reaches. Yield (shell, holder) so clip-event enterFrame, the
+		// init upgrade and the keep-alive probe see the movie's children.
+		if (mc->display_obj == NULL && mc->loaded_dl_shell != NULL) {
+			DisplayObject* sh = (DisplayObject*)mc->loaded_dl_shell;
+			if (mc->unloaded || sh->sprite_display_list == NULL || sh->sprite_max_depth == 0) continue;
+			int sdup = 0;
+			for (size_t k = 0; k < n; k++) if (out_d[k] == sh) { sdup = 1; break; }
+			if (sdup) continue;
+			out_d[n] = sh;
+			out_mc[n] = mc;
+			n++;
+			continue;
+		}
+		if (mc->display_obj == NULL) continue;
 		DisplayObject* d = (DisplayObject*)mc->display_obj;
 		if (!d->attach_standalone || d->char_id == 0) continue;
 		if (d->sprite_display_list == NULL || d->sprite_max_depth == 0) continue;
@@ -5987,7 +7362,6 @@ static size_t collect_attached_standalone(DisplayObject** out_d, MovieClip** out
 	}
 	return n;
 }
-#endif
 
 // Promote sprite_initialized 1→2 inside attached clips' standalone lists. Called
 // at the tick boundary (swf_core.c / swf.c), so a clip attached (and init-drained)
@@ -6145,6 +7519,128 @@ static void dispatch_enterframe_clip_actions_recursive(SWFAppContext* app_contex
 	}
 }
 
+// One flat-list clip-event ENTER_FRAME entry (body of the flat dispatch loop;
+// s28 w2-test12-land split it out so the interleaved root pass below can fire
+// entries one at a time from actionDispatchEnterFrameHandlers).
+static void clip_ef_fire_entry(SWFAppContext* app_context, ClipEFEntry* entries, size_t e)
+{
+	DisplayObject* obj = entries[e].obj;
+	MovieClip* entry_parent = entries[e].parent_mc;
+	if (obj == NULL) return;        // entry's DL freed mid-dispatch (scrubbed)
+	if (obj->char_id == 0) return;  // entry may have been removed mid-dispatch
+	if (obj->sprite_initialized < 2) return;
+	if (obj->clip_action_count == 0) return;
+
+	// Set correct MC context for the clip action. Skip if the MC or any
+	// ancestor is Marked (queued for removal by tag-stream tagRemoveObject2)
+	// so ENTER_FRAME doesn't fire for clips being removed in this frame —
+	// see DEFERRED_CLIP_UNLOAD_PLAN, avm1/clip_events.
+	MovieClip* saved_ctx = g_current_context;
+	MovieClip* saved_base = actionGetBaseClip();
+	MovieClip* event_mc = NULL;
+	if (obj->instance_name != NULL) {
+		event_mc = actionFindOrCreateMovieClip(app_context, obj->instance_name, entry_parent);
+		if (event_mc) {
+			int _ef_skip = 0;
+			for (MovieClip* p = event_mc; p != NULL; p = p->parent) {
+				if (p->avm1_removed || p->pending_removal) { _ef_skip = 1; break; }
+			}
+			if (_ef_skip) return;
+			actionSetCurrentContext(event_mc);
+			// Set base_clip so actionBaseClipRemoved() detects removal during
+			// gotoAndPlay catch-up that removes this clip (e.g. opcode_guard_test
+			// mc2 EnterFrame: gotoAndPlay(8) removes mc2 mid-handler — Ruffle
+			// aborts the rest of the handler via the same base-clip check).
+			actionSetBaseClip(event_mc);
+		}
+	} else {
+		// Anonymous obj: skip if parent is Marked.
+		int _ef_skip = 0;
+		for (MovieClip* p = entry_parent; p != NULL; p = p->parent) {
+			if (p->avm1_removed || p->pending_removal) { _ef_skip = 1; break; }
+		}
+		if (_ef_skip) return;
+	}
+	for (size_t a = 0; a < obj->clip_action_count; a++)
+	{
+		if (obj->clip_actions[a].event_flags & CLIP_EVENT_ENTER_FRAME) {
+			obj->clip_actions[a].action(app_context);
+			// The handler may have grown (moved) or freed the display list
+			// holding this entry; entries[] is rebased by ng_spriteDLRealloc
+			// (or NULLed by ng_freeSpriteDL), so re-read the entry pointer
+			// before touching obj again.
+			obj = entries[e].obj;
+			if (obj == NULL) break;
+		}
+	}
+	actionSetCurrentContext(saved_ctx);
+	actionSetBaseClip(saved_base);
+}
+
+// s28 w2-test12-land: Flash dispatches a clip's onClipEvent(enterFrame) and its
+// onEnterFrame method together, in ONE exec-list walk (newest first), not all
+// clip events before all methods (FP32 regression/
+// avm1_enterframe_removed_same_tick: `t EF, n EF, c clipEvent(enterFrame), s EF`
+// for t/n/c/s placed in depth order 3..6). The ROOT per-tick pass therefore
+// only GATHERS its sorted entries (tagClipEFCollectRootPass); the method pass
+// (action.c actionDispatchEnterFrameHandlers) fires the pending entries whose
+// place_seq >= a visited clip's own before that clip's method
+// (tagClipEFFireNewerOrEqual), and the rest at its end (tagClipEFFireRemaining).
+// A clip's own clip event still precedes its method (avm1/clip_events).
+// s30 browser-clip-event-order: every build (browser-WASM fired all clip
+// events, then all attached clips' clip events, before the method pass).
+static int g_clip_ef_collect = 0;
+static int g_clip_ef_pend_active = 0;
+static ClipEFEntry* g_clip_ef_pend = NULL;
+static size_t g_clip_ef_pend_n = 0, g_clip_ef_pend_pos = 0;
+static ClipEFRebaseFrame g_clip_ef_pend_frame;
+
+static void clip_ef_pend_end(void)
+{
+	if (!g_clip_ef_pend_active) return;
+	g_clip_ef_pend_active = 0;
+	if (g_clip_ef_rebase_head == &g_clip_ef_pend_frame) {
+		g_clip_ef_rebase_head = g_clip_ef_pend_frame.prev;
+	} else {
+		for (ClipEFRebaseFrame* f = g_clip_ef_rebase_head; f != NULL; f = f->prev)
+			if (f->prev == &g_clip_ef_pend_frame) { f->prev = g_clip_ef_pend_frame.prev; break; }
+	}
+	free(g_clip_ef_pend);
+	g_clip_ef_pend = NULL;
+	g_clip_ef_pend_n = g_clip_ef_pend_pos = 0;
+}
+
+void tagClipEFFireNewerOrEqual(SWFAppContext* app_context, size_t place_seq)
+{
+	while (g_clip_ef_pend_active && g_clip_ef_pend_pos < g_clip_ef_pend_n
+	       && g_clip_ef_pend[g_clip_ef_pend_pos].place_seq >= place_seq) {
+		// s30 w1-exec-order: the queued actions of clips newer than this one
+		// (and than every enterFrame still pending) run first (action_queue.c
+		// actionAQRunExecNewer). They may rebase g_clip_ef_pend (rebase frame).
+		{
+			extern size_t actionEFPendingMethodBound(void);
+			size_t ps = g_clip_ef_pend[g_clip_ef_pend_pos].place_seq;
+			size_t mb = actionEFPendingMethodBound();
+			actionAQRunExecNewer(app_context, ps > mb ? ps : mb);
+			if (!g_clip_ef_pend_active || g_clip_ef_pend_pos >= g_clip_ef_pend_n) break;
+		}
+		size_t e = g_clip_ef_pend_pos++;
+		// Clip events always ran outside the method pass's
+		// g_inside_enterframe_dispatch window (it changes root-goto handling).
+		extern int g_inside_enterframe_dispatch;
+		int saved_inside = g_inside_enterframe_dispatch;
+		g_inside_enterframe_dispatch = 0;
+		clip_ef_fire_entry(app_context, g_clip_ef_pend, e);
+		g_inside_enterframe_dispatch = saved_inside;
+	}
+}
+
+void tagClipEFFireRemaining(SWFAppContext* app_context)
+{
+	tagClipEFFireNewerOrEqual(app_context, 0);
+	clip_ef_pend_end();
+}
+
 // Dispatch CLIP_EVENT_ENTER_FRAME in flat global LIFO order (place_seq DESC
 // across the entire display tree, not per-subtree). Mirrors Ruffle's
 // clip_exec_list which is a single global linked list traversed in reverse-
@@ -6164,27 +7660,31 @@ static void dispatch_enterframe_clip_actions_impl(SWFAppContext* app_context,
 	size_t n = 0;
 	int gathered = gather_clip_ef_entries(app_context, dl, dl_max, parent_mc,
 		entries, &n, CLIP_EF_FLAT_CAP);
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
 	// Root dispatch also gathers every attachMovie'd clip's standalone child
 	// list (see collect_attached_standalone), into the SAME flat list so the
 	// place_seq DESC sort below interleaves them with timeline clips exactly
-	// like Ruffle's single global exec list.
+	// like Ruffle's single global exec list. s30 browser-clip-event-order:
+	// every build (the browser's separate dispatch_attached_clip_enterframe
+	// pass, which fired all attached clips after every root clip, is gone).
 	size_t att_n = 0;
 	if (include_attached) {
 		att_n = collect_attached_standalone(g_att_sa_d, g_att_sa_mc);
-		for (size_t k = 0; k < att_n && gathered; k++)
+		for (size_t k = 0; k < att_n && gathered; k++) {
+			// s27 w2-loaded-shell-land: a movie loaded into a dynamic holder's
+			// shell gets its clip enterFrame in its own slot, AFTER the root's
+			// frame script (ng_dispatch_loaded_shell_enterframe; Flash Player
+			// 32, s26 avm1_loaded_shell_consumers: `t3 ... cx` every tick).
+			if (g_att_sa_mc[k]->display_obj == NULL
+			    && g_att_sa_mc[k]->loaded_dl_shell == (void*)g_att_sa_d[k]) continue;
 			gathered = gather_clip_ef_entries(app_context,
 				g_att_sa_d[k]->sprite_display_list, g_att_sa_d[k]->sprite_max_depth,
 				g_att_sa_mc[k], entries, &n, CLIP_EF_FLAT_CAP);
+		}
 	}
-#else
-	(void)include_attached;
-#endif
 	if (!gathered)
 	{
 		// Overflow: fall back to per-subtree recursion (pre-flat-LIFO behavior).
 		dispatch_enterframe_clip_actions_recursive(app_context, dl, dl_max, parent_mc);
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
 		// The collected pairs are consumed here before any handler can re-enter
 		// collect (static scratch); copy them off first.
 		if (att_n > 0) {
@@ -6194,7 +7694,8 @@ static void dispatch_enterframe_clip_actions_impl(SWFAppContext* app_context,
 				memcpy(ad, g_att_sa_d, att_n * sizeof(DisplayObject*));
 				memcpy(am, g_att_sa_mc, att_n * sizeof(MovieClip*));
 				for (size_t k = 0; k < att_n; k++) {
-					if (am[k]->depth == INT_MIN || am[k]->display_obj != (void*)ad[k]) continue;
+					if (am[k]->depth == INT_MIN) continue;
+					if (am[k]->display_obj != (void*)ad[k] && am[k]->loaded_dl_shell != (void*)ad[k]) continue;
 					dispatch_enterframe_clip_actions_recursive(app_context,
 						ad[k]->sprite_display_list, ad[k]->sprite_max_depth, am[k]);
 				}
@@ -6202,7 +7703,6 @@ static void dispatch_enterframe_clip_actions_impl(SWFAppContext* app_context,
 			free(ad);
 			free(am);
 		}
-#endif
 		return;
 	}
 
@@ -6217,64 +7717,32 @@ static void dispatch_enterframe_clip_actions_impl(SWFAppContext* app_context,
 		entries[b+1] = key;
 	}
 
+	// s28 w2-test12-land: the root pass hands its sorted entries to the
+	// method pass instead of firing them here (see clip_ef_fire_entry).
+	if (g_clip_ef_collect && include_attached && n > 0) {
+		g_clip_ef_collect = 0;
+		clip_ef_pend_end();
+		g_clip_ef_pend = (ClipEFEntry*) malloc(n * sizeof(ClipEFEntry));
+		if (g_clip_ef_pend != NULL) {
+			memcpy(g_clip_ef_pend, entries, n * sizeof(ClipEFEntry));
+			g_clip_ef_pend_n = n;
+			g_clip_ef_pend_pos = 0;
+			g_clip_ef_pend_frame.entries = g_clip_ef_pend;
+			g_clip_ef_pend_frame.n = n;
+			g_clip_ef_pend_frame.prev = g_clip_ef_rebase_head;
+			g_clip_ef_rebase_head = &g_clip_ef_pend_frame;
+			g_clip_ef_pend_active = 1;
+			return;
+		}
+	}
+
 	// Register the gathered array for pointer rebase while handlers run
 	// (see ClipEFRebaseFrame above).
 	ClipEFRebaseFrame _ef_frame = { entries, n, g_clip_ef_rebase_head };
 	g_clip_ef_rebase_head = &_ef_frame;
 
-	for (size_t e = 0; e < n; e++) {
-		DisplayObject* obj = entries[e].obj;
-		MovieClip* entry_parent = entries[e].parent_mc;
-		if (obj == NULL) continue;        // entry's DL freed mid-dispatch (scrubbed)
-		if (obj->char_id == 0) continue;  // entry may have been removed mid-dispatch
-		if (obj->sprite_initialized < 2) continue;
-		if (obj->clip_action_count == 0) continue;
-
-		// Set correct MC context for the clip action. Skip if the MC or any
-		// ancestor is Marked (queued for removal by tag-stream tagRemoveObject2)
-		// so ENTER_FRAME doesn't fire for clips being removed in this frame —
-		// see DEFERRED_CLIP_UNLOAD_PLAN, avm1/clip_events.
-		MovieClip* saved_ctx = g_current_context;
-		MovieClip* saved_base = actionGetBaseClip();
-		MovieClip* event_mc = NULL;
-		if (obj->instance_name != NULL) {
-			event_mc = actionFindOrCreateMovieClip(app_context, obj->instance_name, entry_parent);
-			if (event_mc) {
-				int _ef_skip = 0;
-				for (MovieClip* p = event_mc; p != NULL; p = p->parent) {
-					if (p->avm1_removed || p->pending_removal) { _ef_skip = 1; break; }
-				}
-				if (_ef_skip) continue;
-				actionSetCurrentContext(event_mc);
-				// Set base_clip so actionBaseClipRemoved() detects removal during
-				// gotoAndPlay catch-up that removes this clip (e.g. opcode_guard_test
-				// mc2 EnterFrame: gotoAndPlay(8) removes mc2 mid-handler — Ruffle
-				// aborts the rest of the handler via the same base-clip check).
-				actionSetBaseClip(event_mc);
-			}
-		} else {
-			// Anonymous obj: skip if parent is Marked.
-			int _ef_skip = 0;
-			for (MovieClip* p = entry_parent; p != NULL; p = p->parent) {
-				if (p->avm1_removed || p->pending_removal) { _ef_skip = 1; break; }
-			}
-			if (_ef_skip) continue;
-		}
-		for (size_t a = 0; a < obj->clip_action_count; a++)
-		{
-			if (obj->clip_actions[a].event_flags & CLIP_EVENT_ENTER_FRAME) {
-				obj->clip_actions[a].action(app_context);
-				// The handler may have grown (moved) or freed the display list
-				// holding this entry; entries[] is rebased by ng_spriteDLRealloc
-				// (or NULLed by ng_freeSpriteDL), so re-read the entry pointer
-				// before touching obj again.
-				obj = entries[e].obj;
-				if (obj == NULL) break;
-			}
-		}
-		actionSetCurrentContext(saved_ctx);
-		actionSetBaseClip(saved_base);
-	}
+	for (size_t e = 0; e < n; e++)
+		clip_ef_fire_entry(app_context, entries, e);
 
 	g_clip_ef_rebase_head = _ef_frame.prev;
 }
@@ -6285,9 +7753,38 @@ void dispatch_enterframe_clip_actions(SWFAppContext* app_context,
 	dispatch_enterframe_clip_actions_impl(app_context, dl, dl_max, parent_mc, 0);
 }
 
-// Per-tick ROOT dispatch: the root display_list plus (CI modes) every
-// attachMovie'd clip's standalone child list. Browser-WASM keeps its own
-// dispatch_attached_clip_enterframe pass, so there this is the plain root walk.
+#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
+// s27 w2-loaded-shell-land: clip-event enterFrame for every movie loaded into a
+// dynamic holder's shell (MovieClip.loaded_dl_shell), dispatched from the
+// loaded-movie driver (actionAdvancePlayingLevels) after the root's frame
+// script, instead of inside the root broadcast. Newest holder first (Flash
+// runs the loaded movies e1 d1 c1, highest/newest first).
+extern int actionLoadedMovieDeliveredThisTick(MovieClip* mc);
+void ng_dispatch_loaded_shell_enterframe(SWFAppContext* app_context)
+{
+	if (!g_any_clip_ef_placed) return;
+	size_t n = collect_attached_standalone(g_att_sa_d, g_att_sa_mc);
+	DisplayObject* sd[ATTACHED_STANDALONE_CAP];
+	MovieClip* sm[ATTACHED_STANDALONE_CAP];
+	size_t ns = 0;
+	for (size_t k = 0; k < n; k++) {
+		if (g_att_sa_mc[k]->display_obj != NULL
+		    || g_att_sa_mc[k]->loaded_dl_shell != (void*)g_att_sa_d[k]) continue;
+		sd[ns] = g_att_sa_d[k]; sm[ns] = g_att_sa_mc[k]; ns++;
+	}
+	for (size_t k = ns; k-- > 0;) {
+		MovieClip* mc = sm[k];
+		if (mc->depth == INT_MIN || mc->unloaded || mc->avm1_removed) continue;
+		if (actionLoadedMovieDeliveredThisTick(mc)) continue;
+		if (mc->loaded_dl_shell != (void*)sd[k] || sd[k]->sprite_display_list == NULL) continue;
+		dispatch_enterframe_clip_actions_impl(app_context, sd[k]->sprite_display_list,
+			sd[k]->sprite_max_depth, mc, 0);
+	}
+}
+#endif
+
+// Per-tick ROOT dispatch: the root display_list plus every attachMovie'd
+// clip's standalone child list (all builds since s30 browser-clip-event-order).
 void dispatch_root_enterframe_clip_actions(SWFAppContext* app_context)
 {
 	extern MovieClip root_movieclip;
@@ -6296,18 +7793,19 @@ void dispatch_root_enterframe_clip_actions(SWFAppContext* app_context)
 }
 
 #if !defined(NO_GRAPHICS) && !defined(OFFSCREEN_RENDER)
-// Browser-WASM: dispatch CLIP_EVENT_ENTER_FRAME for sprites nested inside
-// attachMovie'd clips. The root walk above (over display_list) cannot reach
-// these: ng_attachMovie copies a parent display-list entry that it never marks
-// sprite_initialized, so gather_clip_ef_entries skips it (< 2) and never
-// recurses into the attached clip's sub-list. Concrete case: Doodle Jump's
-// blue platform is charId 32 instance "aaa" placed inside the attached "cloud"
-// clip; its onEnterFrame clip action (clip_action_8) slides it left-right.
-//
-// Dispatch directly over each attached clip's AUTHORITATIVE standalone
-// sprite_display_list (the one advance_attached_clip_frames rebuilds), not the
-// stale parent copy. No double-fire with the root walk for the reasons above.
-void dispatch_attached_clip_enterframe(SWFAppContext* app_context)
+// Browser-WASM: link each named child of an attachMovie'd clip's standalone
+// list to its MovieClip. A clip action mutates the MC's spatial props by name
+// (Doodle Jump's blue platform "aaa" inside the attached "cloud": `this._x +=
+// ac` from its onClipEvent(enterFrame)), but that MC is created lazily with
+// display_obj == NULL, so compose_children's per-tick overlay (which matches
+// the MC to its entry by display_obj == obj) never finds it and the motion
+// never renders. Resolve the MC (name + this clip as parent) and point its
+// display_obj at the entry; only when NULL, never clobbering a linkage.
+// (Was the tail of the browser's separate dispatch_attached_clip_enterframe
+// pass, retired in s30 browser-clip-event-order: those clip events now join
+// the root pass's single exec-order list.)
+// Same clip filter as the retired pass (every tick, address-range test).
+static void ng_link_attached_named_children(SWFAppContext* app_context)
 {
 	extern MovieClip* child_mc_cache[];
 	extern int child_mc_count;
@@ -6319,27 +7817,8 @@ void dispatch_attached_clip_enterframe(SWFAppContext* app_context)
 		if (mc == NULL || mc->depth == INT_MIN || mc->display_obj == NULL) continue;
 		if (mc->avm1_removed || mc->pending_removal) continue;
 		DisplayObject* d = (DisplayObject*)mc->display_obj;
-		// Only standalone attachMovie'd clips — skip timeline-placed clips
-		// whose display_obj lives in the global display_list array (those are
-		// covered by the root walk).
 		if ((uintptr_t)d >= dl_lo && (uintptr_t)d < dl_hi) continue;
 		if (d->sprite_display_list == NULL || d->sprite_max_depth == 0) continue;
-
-		MovieClip* saved_ctx = g_current_context;
-		actionSetCurrentContext(mc);
-		dispatch_enterframe_clip_actions(app_context, d->sprite_display_list,
-			d->sprite_max_depth, mc);
-		actionSetCurrentContext(saved_ctx);
-
-		// Link each named nested clip's MovieClip to its display entry. The clip
-		// action above mutates the MC's spatial props (e.g. blue platform "aaa"
-		// `this._x += ac`), but the MC is created lazily by NAME during dispatch
-		// with display_obj == NULL, so compose_children's per-tick overlay (which
-		// matches the moving MC to its entry by display_obj == obj) can't find it
-		// and the motion never renders. Resolve the per-cloud MC (keyed by name +
-		// this cloud as parent) and point its display_obj at the entry so the
-		// overlay applies the AS transform. Only set when NULL — never clobber an
-		// existing linkage.
 		for (size_t dd = 1; dd <= d->sprite_max_depth; dd++) {
 			DisplayObject* co = &d->sprite_display_list[dd];
 			if (co->char_id == 0 || co->instance_name == NULL) continue;
@@ -6350,6 +7829,20 @@ void dispatch_attached_clip_enterframe(SWFAppContext* app_context)
 	}
 }
 #endif
+
+// s28 w2-test12-land: the per-tick root pass, interleaved with the onEnterFrame
+// method pass that MUST follow it (actionDispatchEnterFrameHandlers fires the
+// gathered entries via tagClipEFFireNewerOrEqual / tagClipEFFireRemaining).
+// s30 browser-clip-event-order: every build.
+void tagClipEFCollectRootPass(SWFAppContext* app_context)
+{
+#if !defined(NO_GRAPHICS) && !defined(OFFSCREEN_RENDER)
+	ng_link_attached_named_children(app_context);
+#endif
+	g_clip_ef_collect = 1;
+	dispatch_root_enterframe_clip_actions(app_context);
+	g_clip_ef_collect = 0;
+}
 
 // Recursively set enterframe_eligible=1 for all display entries with sprite_initialized >= 2.
 // Walks into sprite and button child display lists. This ensures button children get the flag
@@ -6404,31 +7897,43 @@ void tagFlushPendingEnterFrame(SWFAppContext* app_context)
 	actionDrainActionQueueByKind(app_context, AQ_KIND_CLIP_CONSTRUCT);
 	actionDrainActionQueueByKind(app_context, AQ_KIND_REGISTER_CTOR);
 
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
 	// Mark (but don't clear display_list) any MCs queued for finalize, so
 	// ENTER_FRAME skips MCs being removed by tag-stream tagRemoveObject2 in
 	// this frame. The clear (which frees sprite_display_list and would dangle
 	// other MCs' display_obj pointers) is deferred to actionDrainOnloadAndScript
 	// after queued onLoad handlers drain. Matches Flash's behavior:
 	// avm1/clip_events expects no onEnterFrame after RemoveObject2.
+	// Every build since s30 browser-pending-finalize.
 	extern void run_pending_finalize_mark_only(SWFAppContext* app_context);
 	run_pending_finalize_mark_only(app_context);
-#endif
 
 	// Set enterframe_eligible for all initialized sprites (recursive into buttons)
 	set_enterframe_eligible_recursive(display_list, max_depth);
 	// Dispatch clip event ENTER_FRAME (recursive, children before parents).
 	// Only fires for sprites with sprite_initialized >= 2 (init'd on a previous tick).
-	dispatch_root_enterframe_clip_actions(app_context);
-#if !defined(NO_GRAPHICS) && !defined(OFFSCREEN_RENDER)
-	// Browser-WASM: fire enterFrame for clip actions on sprites nested inside
-	// attachMovie'd clips (e.g. Doodle Jump blue platform charId 32 "aaa"),
-	// which the root walk above structurally can't reach.
-	dispatch_attached_clip_enterframe(app_context);
-#endif
-	// Dispatch AS2 mc.onEnterFrame property handlers
-	actionDispatchEnterFrameHandlers(app_context);
-	actionDispatchRootVarMapEnterFrame(app_context);
+	// s28 w2-test12-land: CI modes gather here and fire interleaved with the
+	// onEnterFrame methods in actionDispatchEnterFrameHandlers below.
+	// s30 browser-clip-event-order: the browser gathers attachMovie'd clips'
+	// children here too (its separate dispatch_attached_clip_enterframe pass,
+	// which fired after every root clip event, is gone).
+	tagClipEFCollectRootPass(app_context);
+	// Dispatch AS2 mc.onEnterFrame property handlers. s26 n-exec-order: the
+	// ROOT arms are deferred to after this tick's queued child frame scripts
+	// (action.c g_defer_root_enterframe / actionFireDeferredRootEnterFrame).
+	{
+		extern int g_defer_root_enterframe;
+		static int s_root_last = -1;
+		if (s_root_last < 0) {
+			const char* ev = getenv("SWF_EXEC_ORDER_ROOT_LAST");
+			// Default ON; SWF_EXEC_ORDER_ROOT_LAST=0 opts out. The deferred
+			// root arm also defers the _droptarget refresh (action.c bit 4).
+			s_root_last = !(ev && ev[0] == '0');
+		}
+		g_defer_root_enterframe = s_root_last;
+		actionDispatchEnterFrameHandlers(app_context);
+		actionDispatchRootVarMapEnterFrame(app_context);
+		g_defer_root_enterframe = 0;
+	}
 }
 
 // Flag to suppress tagShowFrame side effects during actionCall invocations.
@@ -6468,7 +7973,27 @@ static void tf_border_line_segment(float ax, float ay, float bx, float by,
 	// y-major -> 1 px along x; x-major (and the exact-45-degree tie) -> along y.
 	float wx = 0.0f, wy = dtw;
 	if (fabsf(dy) > fabsf(dx)) { wx = dtw; wy = 0.0f; }
-	const float half = dtw * 0.5f;
+	float half = dtw * 0.5f;
+#if MSAA_SAMPLES > 1
+	// s28 w2-glyph-quarter-snap: Flash Player 32's SLANTED hairline is heavier
+	// than Ruffle's and is not shifted by HALF_PX. Fitted on the Flash capture
+	// of regression/avm1_edittext_rotated_borders (boxes at 15/30/45/60 deg and
+	// shear c = 0.5): the ink summed across each edge along its MINOR axis is
+	// 1 + tan(theta)/2 px (theta = angle off the major axis): 15 deg 1.137
+	// (model 1.134), 26.6 deg (shear) 1.255 (1.250), 30 deg 1.293 (1.289), and
+	// exactly 1.0 at the 45-degree tie. Its centroid sits on the geometric line
+	// (mean +0.1 px; ours was +0.2..+0.8 from HALF_PX). A 1/16-px offset fitted
+	// best under 4x MSAA. Against that capture: L1 166744 -> 69309, ink mass
+	// 269568 -> 316227 (Flash 318104). Axis-aligned segments keep Ruffle's model
+	// (Flash agrees there: 1.0 px, on the pixel row below the line).
+	if (fabsf(dx) > 0.0f && fabsf(dy) > 0.0f) {
+		const float t = fminf(fabsf(dx), fabsf(dy)) / fmaxf(fabsf(dx), fabsf(dy));
+		const float k = (t < 0.999f) ? 1.0f + 0.5f * t : 1.0f;
+		wx *= k;
+		wy *= k;
+		half = dtw * 0.0625f;
+	}
+#endif
 	float xf[16] = {
 		dx,   dy,   0.0f, 0.0f,
 		wx,   wy,   0.0f, 0.0f,
@@ -6479,7 +8004,228 @@ static void tf_border_line_segment(float ax, float ay, float bx, float by,
 	renderer_draw_rect(context, 0.0f, 0.0f, 1.0f, 1.0f, r, g, b, 1.0f, slot, 0);
 }
 
-// s21 w2-px-b: Ruffle `draw_text_box` (edit_text.rs ~2939) border for an
+// s29 w2-text-coverage-land (from the w1-text-pixels prototype): Flash
+// Player 32's HIGH-quality coverage rule, fitted on the FP32 capture of
+// regression/avm1_edittext_rotated_glyphs: FOUR sub-scanlines per pixel row at
+// y + j/4 (j = 0..3), EXACT horizontal coverage on each, the total quantised
+// to n = round(16 * cov). It is not a 4x4 grid (best grid phase 825 px > 2 vs
+// this rule's 196), and 4x MSAA (one sample per sub-row) cannot express it:
+// our slanted hairline weight oscillated 1.00/1.25/1.50 along the shear edge
+// where Flash holds 20/16. Used only for SKEWED AVM1 text fields (rotated /
+// sheared world matrix), where the geometry is ours on the CPU.
+//
+// Colour (FP32 capture W1, text 0xCC3300, black border over a 0x808080 rect):
+// Flash writes  out = floor((dst * (16 - n) + c * n) / 16)  per channel, with
+// the EXACT colour byte (a covered glyph pixel is 204,51,0; Ruffle's Fixed8
+// colour multiply would draw 203). tf_cov_level_rgba encodes that for the GPU
+// blend (SrcAlpha, OneMinusSrcAlpha, round-to-nearest unorm8 store).
+//
+// Emit: polygons are scan-converted here into runs of equal n and APPENDED to
+// a per-field batch (g_tfcov_*); tf_cov_flush draws the whole batch as ONE
+// renderer_draw_cov_runs call (one draw, one colour slot per distinct
+// (colour, n)). Draw order inside the batch is the append order, so it is the
+// prototype's per-run order. Callers flush before any other draw.
+// SWF_TF_CPU_COV=0 opts out (the A/B leg = the old MSAA path).
+typedef struct { int n; float x[4], y[4]; } TfCovPoly;
+typedef struct { float a, b; } TfCovIv;
+static int tf_cov_iv_cmp(const void* p, const void* q)
+{
+	float d = ((const TfCovIv*)p)->a - ((const TfCovIv*)q)->a;
+	return (d > 0.0f) - (d < 0.0f);
+}
+// Per-field run batch (stage twips, transform slot 0).
+enum { TF_COV_MAXPAL = 256 };
+static float* g_tfcov_xywh = NULL;
+static u16* g_tfcov_pal_idx = NULL;
+static u32 g_tfcov_nruns = 0, g_tfcov_cap = 0;
+static float g_tfcov_pal[TF_COV_MAXPAL * 4];
+static u32 g_tfcov_pal_key[TF_COV_MAXPAL];
+static u32 g_tfcov_npal = 0;
+// Dropped/fallback accounting for the stress fixture (SWF_TF_CPU_COV_STATS=1).
+static u32 g_tfcov_stat_fallback = 0, g_tfcov_stat_drawn = 0, g_tfcov_stat_failed = 0;
+// Never let this path eat the dynamic pools other content of the frame needs:
+// leave at least this much behind (MAX_DYNAMIC_VERTICES 262144 / RECTS 4096).
+enum { TF_COV_RESERVE_VERTS = 65536, TF_COV_RESERVE_COLORS = 512 };
+
+static void tf_cov_report_stats(void)
+{
+	if ((g_tfcov_stat_drawn || g_tfcov_stat_fallback || g_tfcov_stat_failed))
+		fprintf(stderr, "[tf_cpu_cov] runs drawn %u, fallbacks %u, failed %u\n",
+		        g_tfcov_stat_drawn, g_tfcov_stat_fallback, g_tfcov_stat_failed);
+}
+static int tf_cpu_cov_enabled(void)
+{
+	static int e = -1;
+	if (e < 0) {
+		const char* v = getenv("SWF_TF_CPU_COV");
+		e = !(v && v[0] == '0');
+		const char* st = getenv("SWF_TF_CPU_COV_STATS");
+		if (e && st && st[0] == '1') atexit(tf_cov_report_stats);
+	}
+	return e;
+}
+
+// One palette entry: coverage n/16 of colour (cr, cg, cb) bytes, for the
+// unorm8 blend (SrcAlpha, OneMinusSrcAlpha). lavapipe quantises the source
+// colour and alpha to 8 bits before blending (a float-exact bias was measured
+// 1 off at n = 10..12 on W1), so the encoding is integer: alpha 16n/255 makes
+// the destination term dst * (255 - 16n) / 255, i.e. exactly 255 - 16n on
+// white (the prototype's black-on-white rule) and 128 - 8n on 0x808080, and
+// the source byte s = round(T * 255 / 16n) with T = floor(n * (c + 1) / 16)
+// makes round(s * 16n / 255) == T. Over white that sum is Flash's
+// floor((255 * (16 - n) + c * n) / 16) for every colour (offline check: 0 of
+// 3840 (c, n) pairs off); black over 0x808080 is exact too (128 - 8n); other
+// destinations are within 1.
+static void tf_cov_level_rgba(int cr, int cg, int cb, int n, float out[4])
+{
+	const int c[3] = { cr, cg, cb };
+	if (n >= 16) {   // fully covered: the colour itself
+		out[0] = cr / 255.0f; out[1] = cg / 255.0f; out[2] = cb / 255.0f; out[3] = 1.0f;
+		return;
+	}
+	for (int k = 0; k < 3; k++) {
+		const int T = (n * (c[k] + 1)) / 16;
+		int s8 = (int)floorf((float)(T * 255) / (float)(16 * n) + 0.5f);
+		if (s8 > 255) s8 = 255;
+		out[k] = (float)s8 / 255.0f;
+	}
+	out[3] = (float)(16 * n) / 255.0f;
+}
+
+static void tf_cov_flush(void)
+{
+	if (g_tfcov_nruns > 0) {
+		if (renderer_draw_cov_runs(context, g_tfcov_xywh, g_tfcov_pal_idx, g_tfcov_nruns,
+		                           g_tfcov_pal, g_tfcov_npal, 0, 0))
+			g_tfcov_stat_drawn += g_tfcov_nruns;
+		else
+			g_tfcov_stat_failed += g_tfcov_nruns;   // unreachable: room was checked per append
+	}
+	g_tfcov_nruns = 0;
+	g_tfcov_npal = 0;
+}
+
+static int tf_cov_push_run(float x, float y, float w, float h, u32 key)
+{
+	u32 pi = 0;
+	while (pi < g_tfcov_npal && g_tfcov_pal_key[pi] != key) pi++;
+	if (pi == g_tfcov_npal) {
+		if (g_tfcov_npal >= TF_COV_MAXPAL) return 0;
+		g_tfcov_pal_key[pi] = key;
+		tf_cov_level_rgba((int)((key >> 24) & 0xFF), (int)((key >> 16) & 0xFF),
+		                  (int)((key >> 8) & 0xFF), (int)(key & 0xFF), &g_tfcov_pal[4 * pi]);
+		g_tfcov_npal++;
+	}
+	if (g_tfcov_nruns >= g_tfcov_cap) {
+		u32 nc = g_tfcov_cap ? g_tfcov_cap * 2 : 4096;
+		float* nx = (float*)realloc(g_tfcov_xywh, (size_t)nc * 4 * sizeof(float));
+		if (nx == NULL) return 0;
+		g_tfcov_xywh = nx;
+		u16* np = (u16*)realloc(g_tfcov_pal_idx, (size_t)nc * sizeof(u16));
+		if (np == NULL) return 0;
+		g_tfcov_pal_idx = np;
+		g_tfcov_cap = nc;
+	}
+	float* q = &g_tfcov_xywh[4 * (size_t)g_tfcov_nruns];
+	q[0] = x; q[1] = y; q[2] = w; q[3] = h;
+	g_tfcov_pal_idx[g_tfcov_nruns++] = (u16)pi;
+	return 1;
+}
+
+// Polygons in DEVICE px (convex, 3 or 4 vertices), colour as bytes. Appends
+// the runs to the batch. Returns 0 with the batch UNCHANGED (caller falls
+// back to its MSAA draw) when the bbox is too wide for the row buffer or the
+// batch would not fit the renderer's remaining dynamic pools.
+static int tf_cpu_cov_fill(const TfCovPoly* polys, int np, float dscale,
+	int cr, int cg, int cb)
+{
+	enum { TF_COV_MAXW = 4096, TF_COV_MAXIV = 8192 };
+	static float cov[TF_COV_MAXW + 2];
+	static TfCovIv iv[TF_COV_MAXIV];
+	if (np <= 0) return 1;
+	float minx = 1e30f, maxx = -1e30f, miny = 1e30f, maxy = -1e30f;
+	for (int i = 0; i < np; i++)
+		for (int k = 0; k < polys[i].n; k++) {
+			minx = fminf(minx, polys[i].x[k]); maxx = fmaxf(maxx, polys[i].x[k]);
+			miny = fminf(miny, polys[i].y[k]); maxy = fmaxf(maxy, polys[i].y[k]);
+		}
+	if (!(maxx > minx) || !(maxy > miny)) return 1;
+	const int x0 = (int)floorf(minx), x1 = (int)floorf(maxx);
+	const int y0 = (int)floorf(miny), y1 = (int)ceilf(maxy);
+	const int W = x1 - x0 + 1;
+	if (W > TF_COV_MAXW || y1 - y0 > 8192) { g_tfcov_stat_fallback++; return 0; }
+	const float px2tw = 20.0f / dscale;
+	const u32 runs0 = g_tfcov_nruns, npal0 = g_tfcov_npal;
+	const u32 key0 = ((u32)(cr & 0xFF) << 24) | ((u32)(cg & 0xFF) << 16) | ((u32)(cb & 0xFF) << 8);
+	for (int y = y0; y < y1; y++) {
+		memset(cov, 0, sizeof(float) * (size_t)(W + 1));
+		int any = 0;
+		for (int j = 0; j < 4; j++) {
+			const float ys = (float)y + 0.25f * (float)j;
+			int ni = 0;
+			for (int i = 0; i < np && ni < TF_COV_MAXIV; i++) {
+				const TfCovPoly* p = &polys[i];
+				float lo = 1e30f, hi = -1e30f; int hits = 0;
+				for (int k = 0; k < p->n; k++) {
+					const float ax = p->x[k], ay = p->y[k];
+					const float bx = p->x[(k + 1) % p->n], by = p->y[(k + 1) % p->n];
+					if ((ay <= ys && ys < by) || (by <= ys && ys < ay)) {
+						const float xc = ax + (ys - ay) * (bx - ax) / (by - ay);
+						lo = fminf(lo, xc); hi = fmaxf(hi, xc); hits++;
+					}
+				}
+				if (hits >= 2 && hi > lo) { iv[ni].a = lo; iv[ni].b = hi; ni++; }
+			}
+			if (ni == 0) continue;
+			qsort(iv, (size_t)ni, sizeof(TfCovIv), tf_cov_iv_cmp);
+			float ca = iv[0].a, cb2 = iv[0].b;
+			for (int i = 1; i <= ni; i++) {
+				if (i < ni && iv[i].a <= cb2 + 1e-4f) { cb2 = fmaxf(cb2, iv[i].b); continue; }
+				// accumulate [ca, cb2) into the row, 1/4 weight per sub-scanline
+				int xa = (int)floorf(ca), xb = (int)floorf(cb2);
+				for (int x = xa; x <= xb; x++) {
+					const float o = fminf(cb2, (float)(x + 1)) - fmaxf(ca, (float)x);
+					if (o > 0.0f && x >= x0 && x <= x1) { cov[x - x0] += 0.25f * o; any = 1; }
+				}
+				if (i < ni) { ca = iv[i].a; cb2 = iv[i].b; }
+			}
+		}
+		if (!any) continue;
+		int run_n = 0, run_x = 0;
+		for (int x = 0; x <= W; x++) {
+			int n = 0;
+			if (x < W) {
+				n = (int)floorf(cov[x] * 16.0f + 0.5f);
+				if (n > 16) n = 16;
+				if (n < 0) n = 0;
+			}
+			if (n != run_n || x == W) {
+				if (run_n > 0
+				    && !tf_cov_push_run((float)(x0 + run_x) * px2tw, (float)y * px2tw,
+				                        (float)(x - run_x) * px2tw, px2tw, key0 | (u32)run_n))
+					goto tf_cov_undo;
+				run_n = n; run_x = x;
+			}
+		}
+	}
+	{
+		// The whole batch (pending runs of earlier glyphs included) must fit
+		// with the reserve left over, or this polygon set takes the MSAA path.
+		u32 vl = 0, cl = 0;
+		renderer_dyn_room(context, &vl, &cl);
+		const u64 need_v = 6ull * g_tfcov_nruns + TF_COV_RESERVE_VERTS;
+		const u64 need_c = (u64)g_tfcov_npal + TF_COV_RESERVE_COLORS;
+		if (need_v <= vl && need_c <= cl) return 1;
+	}
+tf_cov_undo:
+	g_tfcov_nruns = runs0;
+	g_tfcov_npal = npal0;
+	g_tfcov_stat_fallback++;
+	return 0;
+}
+
+
+// s21 w2-px-b: Ruffle `draw_text_box` (core/src/display_object/edit_text.rs ~2939) border for an
 // EMBEDDED-font field whose world matrix rotates or shears it. The old path
 // drew four locally-thickened rects through the field's transform slot, so the
 // border's thickness was rotated/sheared with the box and its diagonals landed
@@ -6508,6 +8254,54 @@ static int tf_border_skewed_line_rect(const TextFieldRenderInfo* info,
 	// Twips::new(2) is 0.1 px; trunc_to_pixel truncates toward zero.
 	TX = truncf(TX + 0.1f);
 	TY = truncf(TY + 0.1f);
+#if MSAA_SAMPLES > 1
+	// s29 w2-text-coverage-land (tf_cpu_cov_fill): Flash keeps the skewed
+	// box UNSIZE-SNAPPED (the shear edge's 2-row period = slope 0.5 exactly,
+	// not Ruffle's rint(27.5 - 0.35) = 27 / 55) and rounds its corners to
+	// 1/4 device px (rot30 border model error 413 -> 83 sixteenths). Slanted
+	// edges ink 1 + tan/2 px along the minor axis centred on the line; axis
+	// edges keep the pixel row/column below/right of the line.
+	if (tf_cpu_cov_enabled()) {
+		float qx[4] = { TX, TX + A, TX + A + C, TX + C };
+		float qy[4] = { TY, TY + B, TY + B + D, TY + D };
+		for (int i = 0; i < 4; i++) {
+			qx[i] = rintf(qx[i] * 4.0f) * 0.25f;
+			qy[i] = rintf(qy[i] * 4.0f) * 0.25f;
+		}
+		TfCovPoly pp[4];
+		for (int i = 0; i < 4; i++) {
+			const int j = (i + 1) & 3;
+			const float ax = qx[i], ay = qy[i], bx = qx[j], by = qy[j];
+			const float dx = bx - ax, dy = by - ay;
+			TfCovPoly* p = &pp[i];
+			p->n = 4;
+			if (fabsf(dy) < 1e-4f) {
+				const float lx = fminf(ax, bx), hx = fmaxf(ax, bx) + 1.0f;
+				p->x[0] = lx; p->y[0] = ay; p->x[1] = hx; p->y[1] = ay;
+				p->x[2] = hx; p->y[2] = ay + 1.0f; p->x[3] = lx; p->y[3] = ay + 1.0f;
+			} else if (fabsf(dx) < 1e-4f) {
+				const float ly = fminf(ay, by), hy = fmaxf(ay, by) + 1.0f;
+				p->x[0] = ax; p->y[0] = ly; p->x[1] = ax + 1.0f; p->y[1] = ly;
+				p->x[2] = ax + 1.0f; p->y[2] = hy; p->x[3] = ax; p->y[3] = hy;
+			} else {
+				const float t = fminf(fabsf(dx), fabsf(dy)) / fmaxf(fabsf(dx), fabsf(dy));
+				const float k = (t < 0.999f) ? 1.0f + 0.5f * t : 1.0f;
+				const float wx = (fabsf(dy) > fabsf(dx)) ? k : 0.0f;
+				const float wy = (fabsf(dy) > fabsf(dx)) ? 0.0f : k;
+				p->x[0] = ax - wx * 0.5f; p->y[0] = ay - wy * 0.5f;
+				p->x[1] = bx - wx * 0.5f; p->y[1] = by - wy * 0.5f;
+				p->x[2] = bx + wx * 0.5f; p->y[2] = by + wy * 0.5f;
+				p->x[3] = ax + wx * 0.5f; p->y[3] = ay + wy * 0.5f;
+			}
+		}
+		tf_cov_flush();   // nothing pending outside a glyph pass; keep order anyway
+		if (tf_cpu_cov_fill(pp, 4, dscale, (int)rintf(r * 255.0f), (int)rintf(g * 255.0f),
+		                    (int)rintf(b * 255.0f))) {
+			tf_cov_flush();
+			return 1;
+		}
+	}
+#endif
 	int x_snap = fabsf(C) < 0.001f || fabsf(D) < 0.001f;
 	int y_snap = fabsf(A) < 0.001f || fabsf(B) < 0.001f;
 	if (x_snap) {
@@ -6535,6 +8329,44 @@ static int tf_border_skewed_line_rect(const TextFieldRenderInfo* info,
 static void textfield_render_cb(const TextFieldRenderInfo* info, void* user_data)
 {
 	(void)user_data;
+
+	// s27 w2-avm1-text-layout: Ruffle's EditTextPixelSnapping (core/src/display_object/edit_text.rs,
+	// quality >= medium) for an EMBEDDED-font box under an axis-aligned,
+	// positive, non-unit scale: box = W * create_box(w, h, x_min, y_min)
+	// (translation rounded to whole twips by Matrix*Matrix), then tx/ty =
+	// trunc_to_pixel(t + 2 twips) and each scale = round_ties_even(s - 0.35)
+	// in pixels. Flash draws the same whole-pixel box (s27 Flash oracle of
+	// regression/avm1_edittext_scaled_glyphs: the 0.5x field's 27.5 px tall
+	// box puts its bottom border solid on row 37, where the unsnapped box
+	// straddled rows 37/38 at half coverage). The snapped box is a stage-
+	// twip box, so it continues below as an identity-matrix field.
+	TextFieldRenderInfo tf_snapped;
+	if (info->has_matrix && !info->device_font
+	    && info->m_b == 0.0f && info->m_c == 0.0f
+	    && info->m_a > 0.0f && info->m_d > 0.0f) {
+		// s27 n-levels-5plus: UNIT scale too. Flash Player 32 oracle
+		// (regression/avm1_edittext_border_subpixel): an unscaled box
+		// 0/5/10/15 twips past a pixel draws on that pixel, 19 twips on the
+		// next = the same trunc(t + 2 twips). Ruffle snaps only non-unit
+		// scales, so its box straddles two rows at half coverage (N's
+		// "loading level..." console box at 43.5, 239.5 px). The size is
+		// left alone at unit scale (not oracle-pinned for fractional sizes).
+		int unit = (info->m_a == 1.0f && info->m_d == 1.0f);
+		float stx = info->m_tx + rintf(info->m_a * info->x * 20.0f);
+		float sty = info->m_ty + rintf(info->m_d * info->y * 20.0f);
+		stx = truncf((stx + 2.0f) / 20.0f) * 20.0f;
+		sty = truncf((sty + 2.0f) / 20.0f) * 20.0f;
+		tf_snapped = *info;
+		tf_snapped.x = stx / 20.0f;
+		tf_snapped.y = sty / 20.0f;
+		if (!unit) {
+			tf_snapped.w = rintf(info->m_a * info->w - 0.35f);
+			tf_snapped.h = rintf(info->m_d * info->h - 0.35f);
+		}
+		tf_snapped.m_a = 1.0f; tf_snapped.m_d = 1.0f;
+		tf_snapped.m_tx = 0.0f; tf_snapped.m_ty = 0.0f;
+		info = &tf_snapped;
+	}
 
 	// Convert pixel coordinates to twips.
 	float x = info->x * 20.0f;
@@ -6564,7 +8396,7 @@ static void textfield_render_cb(const TextFieldRenderInfo* info, void* user_data
 	int line_rect = 0;  // draw the border as Ruffle's open line-rect polyline
 	int device_box = (info->has_matrix && info->device_font);
 	if (device_box) {
-		// DEVICE fonts take Ruffle's `draw_device_text_box` (edit_text.rs
+		// DEVICE fonts take Ruffle's `draw_device_text_box` (core/src/display_object/edit_text.rs
 		// ~2845): the bounds are transformed, then their axis-aligned SCREEN
 		// box is pixel-snapped and drawn upright — a device-font box never
 		// rotates or shears with the matrix, not even for the small rotations
@@ -6764,7 +8596,7 @@ static void textfield_render_cb(const TextFieldRenderInfo* info, void* user_data
 	}
 }
 
-// One glyph's pen advance in TWIPS, as Ruffle lays it out (font_like.rs
+// One glyph's pen advance in TWIPS, as Ruffle lays it out (core/src/font/font_like.rs
 // FontLike::evaluate): `Twips::new((advance as f32 * scale) as i32)`, i.e.
 // truncated to a whole twip PER GLYPH, where scale = height / em. Summing the
 // unrounded product instead drifts right by up to ~1 twip per glyph: three
@@ -6776,20 +8608,259 @@ static void textfield_render_cb(const TextFieldRenderInfo* info, void* user_data
 // each advance rounded to a whole pixel (`round_to_pixel`, f64::round = half
 // away from zero, which roundf matches): visual/cache_as_bitmap/edittext_scroll
 // and the device-font labels of visual/filters/bevel* need it.
+// s30 w2-lowq-land: > 0 (one device px, in twips) while
+// textfield_glyph_render_cb lays out a LOW, plain, embedded DefineFont/
+// DefineFont2 (em 1024) field: Flash Player 32 then advances each glyph by
+// its advance rounded UP to a whole device px (regression/lowq_glyph_probe_df2,
+// FP32 LOW: 12 px "aceosgb@&S 2369" steps 8,7,8,8,7,8,8,12,10,8,4,8,8,8 =
+// ceil(7.35, 6.60, 7.38, ...)). DefineFont3 (em 20480) keeps the fractional
+// advance (lowq_glyph_probe_df3: 'W' 59.5 px). s30 w2b-lowq-text: gated on
+// the SWF version (>= 7), see textfield_glyph_render_cb_impl: FP32's
+// from_gnash morph_test1 (SWF 6) keeps the fractional advance although its
+// xtrace field and font are byte-identical to BeginBitmapFill's (SWF 8, ceils).
+static float g_tf_low_adv_ceil_q = 0.0f;
 static inline float tf_glyph_advance_twips(s32 adv, float scale, int device_font)
 {
 	float t = (float)(s32)((float)adv * scale);
 	if (device_font) t = roundf(t / 20.0f) * 20.0f;
+	else if (g_tf_low_adv_ceil_q > 0.0f) t = ceilf(t / g_tf_low_adv_ceil_q) * g_tf_low_adv_ceil_q;
 	return t;
 }
 
-// Ruffle html/layout.rs newline(): the line pitch is max_ascent + max_descent
-// + leading, each metric truncated to whole twips (font.rs FontMetrics).
+// s25 w2-acid-text-kerning: DefineFont2/3 kerning term for the glyph `cp`
+// whose UTF-8 bytes end at `next_pos`, in EM units (added to the advance
+// BEFORE scaling, Ruffle core/src/font/font_like.rs FontLike::evaluate). Applies only when
+// the covering run has TextFormat.kerning set and the next character lies in
+// the SAME Ruffle text fragment: same span, no \n/\r/\t or paragraph
+// sentinel in between (lay_out_span splits on those), and not across a word
+// boundary in a justified paragraph (append_text splits per word). `run_idx`
+// < 0 looks the run up by byte offset.
+static s32 tf_kern_units(const TextFieldGlyphInfo* info, int run_idx, int kfont_idx,
+                         u16 cp, size_t next_pos)
+{
+	if (info->runs == NULL || info->run_count <= 0) return 0;
+	if (run_idx < 0) {
+		size_t cpos = next_pos > 0 ? next_pos - 1 : 0;
+		for (run_idx = 0; run_idx < info->run_count; run_idx++) {
+			const TextFieldGlyphRun* r = &info->runs[run_idx];
+			if (cpos >= (size_t)r->byte_start && cpos < (size_t)(r->byte_start + r->byte_length)) break;
+		}
+	}
+	if (run_idx >= info->run_count) return 0;
+	const TextFieldGlyphRun* run = &info->runs[run_idx];
+	if (!run->kerning) return 0;
+	if (cp == '\t' || (run->align == 3 && cp == ' ')) return 0;
+	if (next_pos >= info->text_len || next_pos >= (size_t)(run->byte_start + run->byte_length)) return 0;
+	const unsigned char* t = (const unsigned char*)info->text_utf8;
+	unsigned char c0 = t[next_pos];
+	u16 ncp;
+	if (c0 == 0xFE || c0 == 0xFF) return 0;
+	if (c0 >= 0xC0 && c0 < 0xE0 && next_pos + 1 < info->text_len)
+		ncp = ((c0 & 0x1F) << 6) | (t[next_pos + 1] & 0x3F);
+	else if (c0 >= 0xE0 && c0 < 0xF0 && next_pos + 2 < info->text_len)
+		ncp = ((c0 & 0x0F) << 12) | ((t[next_pos + 1] & 0x3F) << 6) | (t[next_pos + 2] & 0x3F);
+	else
+		ncp = c0;
+	if (ncp == '\n' || ncp == '\r' || ncp == '\t') return 0;
+	return ng_font_kerning_by_idx(kfont_idx, cp, ncp);
+}
+
+// Ruffle core/src/html/layout.rs newline(): the line pitch is max_ascent + max_descent
+// + leading, each metric truncated to whole twips (core/src/font.rs FontMetrics).
 static inline float tf_line_pitch_twips(s16 ascent, s16 descent, int em_square,
                                         u16 font_height, s32 leading_twips)
 {
 	float s = (float)font_height / (float)em_square;
 	return (float)((s32)((float)ascent * s) + (s32)((float)descent * s)) + (float)leading_twips;
+}
+
+// ---------------------------------------------------------------------------
+// s27 w1-text-wordwrap (landed s27 w2-avm1-text-layout): soft line breaks for a wordWrap field.
+//
+// The painter below lays text out one line per HARD paragraph (\n, \r and the
+// 0xFE/0xFF sentinels) and never soft-wrapped, so a word-wrapped field drew
+// each paragraph as one clipped line. This helper computes the byte offsets
+// at which Ruffle starts a new SOFT line, so the measure and draw passes can
+// treat them exactly like a newline that consumes no character.
+//
+// Port of Ruffle core/src/html/layout.rs `lay_out_span` (the is_word_wrap loop and
+// `wrap_dimensions`) over core/src/html/line_wrapping.rs `wrap_line` /
+// `find_allowed_breaks`, with the painter's own per-glyph advance
+// (tf_glyph_advance_twips + kerning, per-run face and size) as `measure`, so
+// a line that wraps is measured with the advances that draw it.
+//  * width  = field width - 2*GUTTER - right margin (max_bounds - right_margin)
+//  * offset = left margin (+ indent on a paragraph's first line, + 36 px for a
+//             bullet) + the pen x already used on this line
+//  * spans  = runs of the field's run table (Ruffle wraps per span, so a span
+//             start is a break opportunity mid-word)
+// Not ported: the CJK break rule (swf_is_cjk_like), tab stops inside a line.
+// Returns the break count; *out is malloc'd (caller frees) or NULL.
+// ---------------------------------------------------------------------------
+static float tf_ww_sum(const float* adv, int a, int b)
+{
+	float w = 0.0f;
+	for (int i = a; i < b; i++) w += adv[i];
+	return w;
+}
+
+// Ruffle core/src/html/line_wrapping.rs wrap_line over chars [0, n): -1 = None (no break).
+static int tf_ww_wrap_line(const u16* cp, const float* adv, int n,
+                           float width, float offset, int is_start, int swf8)
+{
+	if (n <= 0) return -1;
+	float remaining = width - offset;
+	// SWF8+: if even the first char does not fit, write one anyway; SWF7-:
+	// give up wrapping (Ruffle wrap_line).
+	if (remaining < 0.0f) return swf8 ? 1 : -1;
+	int line_end = 0, last_stop = 0;
+	for (int k = 1; k <= n; k++) {
+		if (k < n) {
+			u16 prev = cp[k - 1], curr = cp[k];
+			int brk;
+			if (swf8 && curr == ' ') brk = 0;
+			else if (prev == ' ') brk = 1;
+			else if (prev == '-' || (!swf8 && curr == '-')) brk = 1;
+			else brk = 0;
+			if (!brk) continue;
+		}
+		int word_start = last_stop, word_end = k, te = k;
+		if (swf8) { while (te > word_start && cp[te - 1] == ' ') te--; }
+		else if (te > word_start && cp[te - 1] == ' ') te--;
+		last_stop = te;
+		float m = tf_ww_sum(adv, word_start, te);
+		if (m <= remaining) {
+			line_end = word_end;
+			is_start = 0;
+			remaining -= m;
+		} else {
+			if (is_start) {
+				// Failsafe: a word wider than the field, break on the last
+				// fitting char (char_indices: prefixes [..0] .. [..len-1]).
+				int lfe = 0;
+				for (int f = 0; f < te - word_start; f++) {
+					if (tf_ww_sum(adv, word_start, word_start + f) > remaining) break;
+					lfe = f;
+				}
+				line_end = lfe;
+				if (swf8) { if (line_end < 1) line_end = 1; }
+				else if (line_end <= 1) return -1;
+			}
+			return line_end;
+		}
+	}
+	return -1;
+}
+
+static int tf_soft_wrap_breaks(const TextFieldGlyphInfo* info, size_t** out)
+{
+	*out = NULL;
+	if (!info->word_wrap || info->text_len == 0) return 0;
+	extern int g_swf_version;
+	const int swf8 = g_swf_version >= 8;
+	const unsigned char* t = (const unsigned char*)info->text_utf8;
+	size_t len = info->text_len;
+	u16* cps = (u16*)malloc(len * sizeof(u16));
+	float* adv = (float*)malloc(len * sizeof(float));
+	size_t* boff = (size_t*)malloc(len * sizeof(size_t));
+	short* rix = (short*)malloc(len * sizeof(short));
+	size_t* brk = (size_t*)malloc(len * sizeof(size_t));
+	if (!cps || !adv || !boff || !rix || !brk) {
+		free(cps); free(adv); free(boff); free(rix); free(brk); return 0;
+	}
+	int base_fi = ng_find_font_with_metrics(info->font_id);
+	// Decode + per-char advance (same arithmetic as the draw pass).
+	int n = 0, run_idx = 0;
+	size_t pos = 0;
+	while (pos < len) {
+		u16 fh = info->font_height, fid = 0;
+		int ri = -1;
+		if (info->runs && info->run_count > 0) {
+			while (run_idx < info->run_count &&
+			       pos >= (size_t)(info->runs[run_idx].byte_start + info->runs[run_idx].byte_length))
+				run_idx++;
+			if (run_idx < info->run_count && pos >= (size_t)info->runs[run_idx].byte_start) {
+				ri = run_idx;
+				if (info->runs[run_idx].font_height > 0) fh = info->runs[run_idx].font_height;
+				fid = info->runs[run_idx].font_id;
+			}
+		}
+		size_t start = pos;
+		unsigned char c0 = t[pos];
+		u16 cp;
+		if (c0 == 0xFE || c0 == 0xFF) { cp = '\n'; pos += 1; }
+		else if (c0 >= 0xC0 && c0 < 0xE0 && pos + 1 < len) {
+			cp = ((c0 & 0x1F) << 6) | (t[pos + 1] & 0x3F); pos += 2;
+		} else if (c0 >= 0xE0 && c0 < 0xF0 && pos + 2 < len) {
+			cp = ((c0 & 0x0F) << 12) | ((t[pos + 1] & 0x3F) << 6) | (t[pos + 2] & 0x3F); pos += 3;
+		} else { cp = c0; pos += 1; }
+		float a = 0.0f;
+		if (cp != '\n' && cp != '\r') {
+			int fi = base_fi;
+			if (fid) { int f2 = ng_find_font_with_metrics(fid); if (f2 >= 0) fi = f2; }
+			s16 asc, dsc; int em = 1024;
+			if (fi >= 0 && ng_font_get_metrics(fi, &asc, &dsc, &em) && em) {
+				int gi = ng_font_find_glyph(fi, cp);
+				if (gi >= 0) {
+					s32 ad = ng_font_glyph_advance_by_idx(fi, gi);
+					if (ad >= 0) {
+						ad += tf_kern_units(info, run_idx, fi, cp, pos);
+						a = tf_glyph_advance_twips(ad, (float)fh / (float)em, info->device_font);
+					}
+				}
+			}
+		}
+		cps[n] = cp; adv[n] = a; boff[n] = start; rix[n] = (short)ri;
+		n++;
+	}
+	const float max_bounds = info->w * 20.0f - 80.0f;   // content width (2*GUTTER)
+	const float width = max_bounds - (float)(info->right_margin_twips > 0 ? info->right_margin_twips : 0);
+	int nb = 0;
+	int i = 0;
+	while (i < n) {
+		// One hard line [i, he).
+		int he = i;
+		while (he < n && cps[he] != '\n' && cps[he] != '\r') he++;
+		float cursor = 0.0f;
+		int first = 1, start_of_line = 1;
+		int ss = i;
+		while (ss < he) {
+			int se = ss + 1;
+			while (se < he && rix[se] == rix[ss]) se++;
+			int bullet = (rix[ss] >= 0 && info->runs[rix[ss]].bullet) ? 1 : 0;
+#define TF_WW_OFFSET() ((float)(((first ? info->left_margin_twips + info->indent_twips \
+		: info->left_margin_twips) > 0) ? (first ? info->left_margin_twips + info->indent_twips \
+		: info->left_margin_twips) : 0) + (bullet ? 720.0f : 0.0f) + cursor)
+			int seg_n = se - ss, last = 0;
+			for (;;) {
+				int bp = tf_ww_wrap_line(cps + ss + last, adv + ss + last, seg_n - last,
+				                         width, TF_WW_OFFSET(), start_of_line, swf8);
+				if (bp < 0) break;
+				if (bp == 0) {
+					brk[nb++] = boff[ss + last];
+					cursor = 0.0f; first = 0; start_of_line = 1;
+					if (last >= seg_n) break;
+					continue;
+				}
+				cursor += tf_ww_sum(adv, ss + last, ss + last + bp);
+				start_of_line = 0;
+				last += bp;
+				if (last >= seg_n) break;
+				brk[nb++] = boff[ss + last];
+				cursor = 0.0f; first = 0; start_of_line = 1;
+			}
+#undef TF_WW_OFFSET
+			if (last < seg_n) {
+				cursor += tf_ww_sum(adv, ss + last, se);
+				start_of_line = 0;
+			}
+			ss = se;
+		}
+		i = he + 1;
+	}
+	free(cps); free(adv); free(boff); free(rix);
+	if (nb == 0) { free(brk); return 0; }
+	*out = brk;
+	return nb;
 }
 
 // Callback for actionIterateTextFieldGlyphs: render text field glyph shapes.
@@ -6802,7 +8873,200 @@ static inline float tf_line_pitch_twips(s16 ascent, s16 descent, int em_square,
 // Ruffle's `EditText::render_self` which pushes a mask at
 // `bounds.grow_x(-GUTTER)` — gutter-inset horizontally, full height
 // vertically. Without this, long text overflows into neighboring fields.
-static void textfield_glyph_render_cb(const TextFieldGlyphInfo* info, void* user_data)
+// Paragraph record for textfield_glyph_render_cb's measure pass.
+typedef struct {
+	size_t start_byte;
+	size_t end_byte;
+	float width;     // in twips, sum of glyph advances
+	u8 align;        // 0=left, 1=right, 2=center, 3=justify
+	u8 bullet;
+	u16 first_fh;    // font_height of first run covering this paragraph
+	u8 cont;         // s27 w1-text-wordwrap: a soft-wrapped continuation line (no indent)
+	u8 soft_end;     // s27 w1-text-wordwrap: the line ends at a soft break
+	float trail_w;   // width of the trailing spaces (twips)
+} TfParagraph;
+#define TF_PARS_INLINE 32
+
+// Make pars[idx] / par_x[idx] addressable, moving the tables from the caller's
+// inline arrays to the heap (then doubling) as needed. 0 only on OOM, where
+// the caller drops the paragraph exactly as the old fixed cap did.
+static int tf_pars_room(TfParagraph** pars, float** par_x, int* cap,
+                        TfParagraph* pars_inline, float* par_x_inline, int idx)
+{
+	if (idx < *cap) return 1;
+	int ncap = *cap * 2;
+	while (ncap <= idx) ncap *= 2;
+	TfParagraph* np = (TfParagraph*) malloc((size_t) ncap * sizeof(TfParagraph));
+	float* nx = (float*) malloc((size_t) ncap * sizeof(float));
+	if (np == NULL || nx == NULL) { free(np); free(nx); return 0; }
+	memcpy(np, *pars, (size_t) *cap * sizeof(TfParagraph));
+	memcpy(nx, *par_x, (size_t) *cap * sizeof(float));
+	if (*pars != pars_inline) free(*pars);
+	if (*par_x != par_x_inline) free(*par_x);
+	*pars = np; *par_x = nx; *cap = ncap;
+	return 1;
+}
+
+// s27 w2-avm1-text-layout: write a dynamic transform slot holding the 2x3
+// matrix m (a, b, c, d, tx, ty; tx/ty in stage twips). Returns 0 (the
+// identity slot) when the pool is exhausted.
+static u32 tf_glyph_xform_slot(const float m[6])
+{
+	u32 slot = g_next_dynamic_xform_slot;
+	if (slot >= g_xform_slot_capacity) return 0;
+	g_next_dynamic_xform_slot++;
+	float xf[16] = {
+		m[0], m[1], 0.0f, 0.0f,
+		m[2], m[3], 0.0f, 0.0f,
+		0.0f, 0.0f, 1.0f, 0.0f,
+		m[4], m[5], 0.0f, 1.0f,
+	};
+	renderer_write_transform(context, slot, xf);
+	return slot;
+}
+
+// s27 n-l2l4-pixel-pass: a TAB with no TextFormat.tabStops moves the pen to the
+// next DEFAULT stop. Flash Player 32 oracle (regression/avm1_edittext_tab_render):
+// the stops are multiples of T = 2 * (ascent + descent), each truncated to whole
+// twips at the run's size, counted from the field's left EDGE (the line's
+// layout x + the 2 px gutter); the line is then aligned as a whole. Ruffle's
+// layout.rs tab() uses 2.7 * size from the text origin instead; Flash wins.
+// `line_x` is the pen offset from the line's layout start, in twips. Explicit
+// tabStops: tf_tab_stop below.
+static float tf_default_tab_stop(float line_x, s16 ascent, s16 descent, int em, u16 fh, float gutter)
+{
+	if (em <= 0) return line_x;
+	float t = 2.0f * (floorf((float)ascent * (float)fh / (float)em)
+	                  + floorf((float)descent * (float)fh / (float)em));
+	if (!(t > 0.0f)) return line_x;
+	float fx = line_x + gutter;
+	return (floorf(fx / t) + 1.0f) * t - gutter;
+}
+
+// s27 n-levels-5plus: TAB with explicit TextFormat.tabStops (twips). Flash:
+// stops count from the TEXT origin (not the field edge) and a tab past the last
+// stop does not advance the pen. No stops -> the default rule above.
+static float tf_tab_stop(float line_x, s16 ascent, s16 descent, int em, u16 fh, float gutter,
+                         const int* stops, int n_stops)
+{
+	if (n_stops <= 0) return tf_default_tab_stop(line_x, ascent, descent, em, fh, gutter);
+	for (int i = 0; i < n_stops; i++)
+		if ((float)stops[i] > line_x) return (float)stops[i];
+	return line_x;
+}
+
+// s28 w2-glyph-quarter-snap: Flash Player 32's 1/4-px glyph outline snap.
+// Flash snaps the SCALED glyph outline, glyph-local (before the pen/baseline
+// translate), to a 1/4-device-px grid (5 twips at stage scale 1), and places
+// it at the pen rounded to the same grid. Fitted on five Flash goldens (s28
+// w1-text-glyph-aa: a 117.19-twip square glyph draws 115 twips tall at 10 px,
+// 235 at 20 px); px > 2 vs Flash: avm1_edittext_wordwrap_render 199 -> 23,
+// avm1_edittext_tab_render 113 -> 66, avm1_edittext_tabstops_metric 153 -> 86,
+// avm1_edittext_border_subpixel 151 -> 102, text/br_at_start 782 -> 598,
+// avm1_long_text_layout 30 -> 16. Rewrites `xy` (the identity arm's xy_buf,
+// already holding the unsnapped vertices) in place. Scope, each limit measured:
+//  * EMBEDDED fonts only. A device-font field is drawn by the OS font engine
+//    in Flash, not from these outlines; snapping our stand-in face moved 11
+//    Ruffle-golden comparisons (visual/filters/*, edittext_scroll,
+//    String_path_variable_button) with no Flash basis.
+//  * The 1/4-px grid is the antialiased-build (MSAA_SAMPLES > 1) rule. At
+//    quality = "low" (MSAA_SAMPLES == 1) the rule is different: pen -> whole
+//    device px, outline unsnapped, FlashType fields untouched (s29, fit on
+//    FP32 LOW goldens; the older "no LOW rule fits" note was measured on
+//    old-stub captures that were really HIGH).
+//  * Identity-matrix arm only: no Flash capture pins the grid for a scaled or
+//    rotated field (a device-space snap measured slightly AWAY from Flash on
+//    regression/avm1_edittext_rotated_glyphs).
+// -DTF_GLYPH_NO_QSNAP compiles it out for A/B.
+// s30 w2b-lowq-text: the em square of the glyph run being snapped (the
+// caller's run_em), read by the LOW field-local pen arm.
+static int g_tf_low_pen_run_em = 1024;
+static void tf_glyph_quarter_snap(float* xy, const TextFieldGlyphInfo* info,
+	const u32 (*sd)[4], size_t g_offset, size_t g_size, float scale,
+	float x_pos, float y_pos)
+{
+#if !defined(TF_GLYPH_NO_QSNAP) && defined(MSAA_SAMPLES) && MSAA_SAMPLES > 1
+	if (info->device_font) return;
+	const float dscale = (context != NULL && context->stage_scale > 0.0f)
+	                   ? context->stage_scale : 1.0f;
+	const float q = 5.0f / dscale;   // 1/4 device px, in stage twips
+	const float px = rintf(x_pos / q) * q;
+	const float py = rintf(y_pos / q) * q;
+	for (size_t v = 0; v < g_size; v++) {
+		union { u32 u; float f; } vx, vy;
+		vx.u = sd[g_offset + v][0];
+		vy.u = sd[g_offset + v][1];
+		xy[2 * v]     = rintf(vx.f * scale / q) * q + px;
+		xy[2 * v + 1] = rintf(vy.f * scale / q) * q + py;
+	}
+#elif !defined(TF_GLYPH_NO_QSNAP) && !defined(TF_GLYPH_NO_LOW_PEN) \
+      && defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+	// s29 w2-pixel-gaps-land (w1-pixel-flash-gaps prototype A): Flash Player 32
+	// at quality = LOW draws a plain ("normal" antiAliasType) embedded-font
+	// field aliased with its pen rounded to a WHOLE device px, the outline
+	// unsnapped. Fit on the FP32 LOW goldens gnash place_object_test /
+	// shape_test (text channels 5073 -> 2604 and 1128 -> 543; morph_test1
+	// frames 2-6 -129 each) and visual/simple_shapes/text_field_mask (FP32 LOW
+	// capture, flash_fixes). FlashType fields (CSMTextSettings antiAliasType
+	// advanced) stay anti-aliased in Flash even at LOW (acid-color-0 FP32 LOW
+	// capture), so they are left alone. Kill switch: SWF_TF_LOW_PEN_SNAP=0
+	// (or -DTF_GLYPH_NO_LOW_PEN).
+	(void)sd; (void)g_offset; (void)scale;
+	static int low_pen_on = -1;
+	if (low_pen_on < 0) {
+		const char* e = getenv("SWF_TF_LOW_PEN_SNAP");
+		low_pen_on = !(e != NULL && e[0] == '0');
+	}
+	if (!low_pen_on || info->device_font || info->csm_advanced) return;
+	const float dscale = (context != NULL && context->stage_scale > 0.0f)
+	                   ? context->stage_scale : 1.0f;
+	const float q = 20.0f / dscale;   // 1 device px, in stage twips
+	float dx = rintf(x_pos / q) * q - x_pos;
+	float dy = rintf(y_pos / q) * q - y_pos;
+	// s30 w2-lowq-land: the field's own translation snaps first (half-even),
+	// then the pen rounds half-even on its FIELD-LOCAL offset (the TSNAP
+	// local-tie rule, one level down). regression/lowq_glyph_probe_df3 (FP32
+	// LOW): fields at x 2 / 2.25 / 2.5 draw identically, 2.75 as 3; 'W' pens
+	// at local 61.5 / 180.5 / 299.5 / 418.5 go to 62 / 180 / 300 / 418 under
+	// either origin (the world rule put 64.5 -> 64 and 183.5 -> 184 at 2.75).
+	// Kill switch SWF_TF_LOW_PEN_LOCAL=0.
+	static int pen_local_on = -1;
+	if (pen_local_on < 0) {
+		const char* e = getenv("SWF_TF_LOW_PEN_LOCAL");
+		pen_local_on = !(e != NULL && e[0] == '0');
+	}
+	// s30 w2b-lowq-text: the y half is DefineFont/DefineFont2 (em 1024) only.
+	// FP32 LOW text/style_changes_in_html (DefineFont3 + alignment zones, HTML,
+	// field y 68.5, local baseline 29.16) draws its baseline at 98 = the
+	// world rounding (97.66), where the local rule put it at 68 + 29 = 97;
+	// x matches FP32 under either rule there. The DF2 rows of
+	// lowq_glyph_probe_df2 at field y 108.5 / 140.5 keep the local y (132 /
+	// 175, world 133 / 176). Which property splits them (font kind vs HTML)
+	// REQ 2 answer: DF3 rows (plain/HTML/no zones) keep the LOCAL y; =0 em-only.
+	// DEFAULT local y for every font: FP32 REFUTED the em gate (coordinator).
+	static int pen_local_y_all = -1;
+	if (pen_local_y_all < 0) {
+		const char* e = getenv("SWF_TF_LOW_PEN_LOCAL_Y");
+		pen_local_y_all = !(e != NULL && e[0] == '0');
+	}
+	if (pen_local_on && !info->has_matrix) {
+		const float ox = info->x * 20.0f, oy = info->y * 20.0f;
+		const float sox = rintf(ox / q) * q, soy = rintf(oy / q) * q;
+		dx = sox + rintf((x_pos - ox) / q) * q - x_pos;
+		if (pen_local_y_all || g_tf_low_pen_run_em == 1024)
+			dy = soy + rintf((y_pos - oy) / q) * q - y_pos;
+	}
+	for (size_t v = 0; v < g_size; v++) {
+		xy[2 * v]     += dx;
+		xy[2 * v + 1] += dy;
+	}
+#else
+	(void)xy; (void)info; (void)sd; (void)g_offset; (void)g_size; (void)scale;
+	(void)x_pos; (void)y_pos;
+#endif
+}
+
+static void textfield_glyph_render_cb_impl(const TextFieldGlyphInfo* info, void* user_data)
 {
 	GEN_EXTERN_SHAPE_DATA;
 	GEN_EXTERN_GLYPH_DATA;
@@ -6832,6 +9096,32 @@ static void textfield_glyph_render_cb(const TextFieldGlyphInfo* info, void* user
 	int em_square = 1024;
 	if (!ng_font_get_metrics(font_idx, &ascent, &descent, &em_square)) return;
 	if (em_square == 0) return;
+#if !defined(TF_GLYPH_NO_LOW_PEN) && defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+	{   // s30 w2-lowq-land: LOW DefineFont/DefineFont2 whole-px advance (see g_tf_low_adv_ceil_q)
+		// s30 w2b-lowq-text: the switch is the SWF VERSION. FP32 ceils in
+		// every SWF 7/8 case seen (lowq_glyph_probe_df2 + the 8-row
+		// lowq_adv_flags_probe, SWF 8; BeginBitmapFill, SWF 8; the
+		// EmbeddedFontTest textWidth sums, SWF 7) and keeps the fractional
+		// advance in morph_test1 (SWF 6), whose xtrace DefineEditText + font
+		// are byte-identical to BeginBitmapFill's. Default: on for
+		// g_swf_version >= 7 (SWF_TF_LOW_ADV_CEIL_MINVER overrides; the 7-vs-8
+		// edge is unproven, w2b-lowq-text LOCAL ORACLE REQUEST 1).
+		// SWF_TF_LOW_ADV_CEIL=0 kills it, =1 forces it at every version.
+		static int adv_ceil_on = -1;
+		if (adv_ceil_on < 0) {
+			const char* e = getenv("SWF_TF_LOW_ADV_CEIL");
+			const char* mv = getenv("SWF_TF_LOW_ADV_CEIL_MINVER");
+			extern int g_swf_version;
+			if (e != NULL && e[0] == '0') adv_ceil_on = 0;
+			else if (e != NULL && e[0] == '1') adv_ceil_on = 1;
+			else adv_ceil_on = g_swf_version >= ((mv != NULL && mv[0]) ? atoi(mv) : 7);
+		}
+		if (adv_ceil_on && em_square == 1024 && !info->device_font && !info->csm_advanced) {
+			const float dsc = (context != NULL && context->stage_scale > 0.0f) ? context->stage_scale : 1.0f;
+			g_tf_low_adv_ceil_q = 20.0f / dsc;
+		}
+	}
+#endif
 
 	size_t glyph_base = ng_font_get_glyph_base(font_idx);
 	// s24 w2-text-pitch: per-run EMBEDDED face (runs[].font_id, 0 = the
@@ -6851,6 +9141,13 @@ static void textfield_glyph_render_cb(const TextFieldGlyphInfo* info, void* user
 
 	// 2px gutter on each side (Flash text field internal padding)
 	float gutter_twips = 40.0f;
+	int tab_stops[64];
+	int tab_stop_count = info->mc ? actionTextFieldTabStopsTwips(info->mc, tab_stops, 64) : 0;
+	// Default stops count from the field edge: gutter + the line's left offset
+	// (leftMargin/blockIndent, + indent on a paragraph's first line, + bullet).
+	// Flash oracle regression/avm1_edittext_tabstops_metric (margin/indent rows).
+#define TF_TAB_REF(par) (gutter_twips + (float)({ s32 _lo = (par).cont ? info->left_margin_twips \
+		: info->left_margin_twips + info->indent_twips; _lo > 0 ? _lo : 0; }) + ((par).bullet ? 720.0f : 0.0f))
 
 	// Field clipping mask (stencil): gutter-inset horizontally, full height
 	// vertically. Matches Ruffle EditText::render_self mask.
@@ -6870,10 +9167,35 @@ static void textfield_glyph_render_cb(const TextFieldGlyphInfo* info, void* user
 	// would be cut off at the field's right edge (~x=192 in text_field_mask)
 	// instead of running the full width of the text.
 	int has_clip = (mask_w > 0.0f && mask_h > 0.0f) && !g_clip_mask_capture;
+
+	// s27 w2-avm1-text-layout: a scaled / rotated field (has_matrix) is laid
+	// out in FIELD-LOCAL twips and composed through its world matrix W, the
+	// way Ruffle's render_self does: the mask is `W * bounds` (local), the
+	// text is `W * layout_to_local * lbox origin * glyph`. Device-font text
+	// keeps its aspect ratio: layout_to_local gains scale(d/a, 1)
+	// (device_font_scale_x) and the layout width shrinks by the same factor
+	// (local_width_to_layout_width). Otherwise (identity linear part)
+	// everything below is the historical stage-twip path, unchanged.
+	const int tf_mm = info->has_matrix;
+	float tf_w[6] = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+	float tf_sx = 1.0f;
+	TextFieldGlyphInfo tf_layout_info;
+	if (tf_mm) {
+		tf_w[0] = info->m_a; tf_w[1] = info->m_b; tf_w[2] = info->m_c; tf_w[3] = info->m_d;
+		tf_w[4] = info->m_tx; tf_w[5] = info->m_ty;
+		if (info->device_xform && info->m_a != 0.0f) tf_sx = info->m_d / info->m_a;
+		if (!(tf_sx > 0.0f) || !isfinite(tf_sx)) tf_sx = 1.0f;
+	}
 	if (has_clip) {
+		u32 mslot = tf_mm ? tf_glyph_xform_slot(tf_w) : 0;
 		renderer_begin_clip_mask(context);
-		renderer_draw_rect(context, mask_x, mask_y, mask_w, mask_h, 1.0f, 1.0f, 1.0f, 1.0f, 0, 0);
+		renderer_draw_rect(context, mask_x, mask_y, mask_w, mask_h, 1.0f, 1.0f, 1.0f, 1.0f, mslot, 0);
 		renderer_end_clip_mask(context);
+	}
+	if (tf_mm && tf_sx != 1.0f) {
+		tf_layout_info = *info;
+		tf_layout_info.w = info->w / tf_sx;
+		info = &tf_layout_info;
 	}
 
 	// Baseline = ascent at the largest font_height present (Flash text layout
@@ -6909,6 +9231,10 @@ static void textfield_glyph_render_cb(const TextFieldGlyphInfo* info, void* user
 			y_pos -= (float)hidden_lines * tf_line_pitch_twips(ascent, descent, em_square,
 			                                                   info->font_height, info->leading_twips);
 	}
+	// s27 w2-avm1-text-layout: line 0's baseline and its ascent, so a glyph's
+	// pen position splits into Ruffle's three composed translations.
+	const float tf_y0_base = y_pos;
+	const float tf_asc0 = (float)(s32)((float)ascent * baseline_scale);
 
 	// Per-glyph vertex buffer. SWF glyphs are stored as triangulated fills in
 	// shape_data, and complex glyphs can hold many vertices (e.g. Bitstream
@@ -6926,15 +9252,18 @@ static void textfield_glyph_render_cb(const TextFieldGlyphInfo* info, void* user
 	// or the SENTINEL 0xFE/0xFF bytes. Each paragraph inherits align/bullet
 	// from the run that covers its first byte. Mirrors Ruffle's
 	// per-paragraph layout in core/src/html/layout.rs.
-	#define MAX_TF_PARAGRAPHS 32
-	struct {
-		size_t start_byte;
-		size_t end_byte;
-		float width;     // in twips, sum of glyph advances
-		u8 align;        // 0=left, 1=right, 2=center, 3=justify
-		u8 bullet;
-		u16 first_fh;    // font_height of first run covering this paragraph
-	} pars[MAX_TF_PARAGRAPHS];
+	// Paragraph table: 32 inline, growing onto the heap past that (s26
+	// w2-robustness-land; it was a fixed 32, so paragraph 33+ of a long field
+	// lost its align / bullet / indent offset and drew left-aligned). Local,
+	// not static, so a nested render of another field cannot clobber it.
+	size_t* sb = NULL;
+	int sb_n = tf_soft_wrap_breaks(info, &sb);   // s27 w1-text-wordwrap
+	TfParagraph pars_inline[TF_PARS_INLINE];
+	float par_x_inline[TF_PARS_INLINE];
+	TfParagraph* pars = pars_inline;
+	float* par_x_offset = par_x_inline;
+	int pars_cap = TF_PARS_INLINE;
+	#define MAX_TF_PARAGRAPHS_ROOM(i) tf_pars_room(&pars, &par_x_offset, &pars_cap, pars_inline, par_x_inline, (i))
 	int par_count = 0;
 	{
 		size_t pos = 0;
@@ -6945,9 +9274,35 @@ static void textfield_glyph_render_cb(const TextFieldGlyphInfo* info, void* user
 		pars[0].align = 0;
 		pars[0].bullet = 0;
 		pars[0].first_fh = info->font_height;
+		pars[0].cont = 0; pars[0].soft_end = 0; pars[0].trail_w = 0.0f;
 		int par_has_run = 0;
+		int sb_mi = 0;
+		float trail = 0.0f;
 
 		while (pos < text_len) {
+			// s27 w1-text-wordwrap: a soft break closes the line here without
+			// consuming a character; the next line is a continuation line.
+			if (sb_mi < sb_n && pos == sb[sb_mi]) {
+				sb_mi++;
+				if (MAX_TF_PARAGRAPHS_ROOM(cur_par)) {
+					pars[cur_par].end_byte = pos;
+					pars[cur_par].soft_end = 1;
+					pars[cur_par].trail_w = trail;
+					u8 a = pars[cur_par].align, b = pars[cur_par].bullet; u16 f = pars[cur_par].first_fh;
+					cur_par++;
+					if (MAX_TF_PARAGRAPHS_ROOM(cur_par)) {
+						pars[cur_par].start_byte = pos;
+						pars[cur_par].width = 0.0f;
+						pars[cur_par].align = a;
+						pars[cur_par].bullet = b;
+						pars[cur_par].first_fh = f;
+						pars[cur_par].cont = 1; pars[cur_par].soft_end = 0; pars[cur_par].trail_w = 0.0f;
+					}
+				}
+				trail = 0.0f;
+				par_has_run = 0;
+				continue;
+			}
 			u16 cur_fh = info->font_height;
 			u8 cur_align = 0;
 			u8 cur_bullet = 0;
@@ -6966,7 +9321,7 @@ static void textfield_glyph_render_cb(const TextFieldGlyphInfo* info, void* user
 				}
 			}
 
-			if (!par_has_run && cur_par < MAX_TF_PARAGRAPHS) {
+			if (!par_has_run && MAX_TF_PARAGRAPHS_ROOM(cur_par)) {
 				pars[cur_par].align = cur_align;
 				pars[cur_par].bullet = cur_bullet;
 				pars[cur_par].first_fh = cur_fh;
@@ -6991,18 +9346,28 @@ static void textfield_glyph_render_cb(const TextFieldGlyphInfo* info, void* user
 			}
 
 			if (cp == '\n' || cp == '\r') {
-				if (cur_par < MAX_TF_PARAGRAPHS) {
+				if (MAX_TF_PARAGRAPHS_ROOM(cur_par)) {
 					pars[cur_par].end_byte = pos;
 					cur_par++;
 				}
-				if (cur_par < MAX_TF_PARAGRAPHS) {
+				if (MAX_TF_PARAGRAPHS_ROOM(cur_par)) {
 					pars[cur_par].start_byte = pos;
 					pars[cur_par].width = 0.0f;
 					pars[cur_par].align = 0;
 					pars[cur_par].bullet = 0;
 					pars[cur_par].first_fh = info->font_height;
+					pars[cur_par].cont = 0; pars[cur_par].soft_end = 0; pars[cur_par].trail_w = 0.0f;
 				}
+				trail = 0.0f;
 				par_has_run = 0;
+				continue;
+			}
+			if (cp == '\t') {
+				if (MAX_TF_PARAGRAPHS_ROOM(cur_par))
+					pars[cur_par].width = tf_tab_stop(pars[cur_par].width, ascent, descent,
+					                                  em_square, cur_fh, TF_TAB_REF(pars[cur_par]),
+					                                  tab_stops, tab_stop_count);
+				trail = 0.0f;
 				continue;
 			}
 
@@ -7010,12 +9375,15 @@ static void textfield_glyph_render_cb(const TextFieldGlyphInfo* info, void* user
 			int glyph_idx = ng_font_find_glyph(run_font_idx, cp);
 			if (glyph_idx < 0) continue;
 			s32 adv = ng_font_glyph_advance_by_idx(run_font_idx, glyph_idx);
-			if (adv >= 0 && cur_par < MAX_TF_PARAGRAPHS) {
+			if (adv >= 0 && MAX_TF_PARAGRAPHS_ROOM(cur_par)) {
 				float scale = (float)cur_fh / (float)run_em;
-				pars[cur_par].width += tf_glyph_advance_twips(adv, scale, info->device_font);
+				adv += tf_kern_units(info, run_idx, run_font_idx, cp, pos);
+				float _aw = tf_glyph_advance_twips(adv, scale, info->device_font);
+				pars[cur_par].width += _aw;
+				trail = (cp == ' ') ? trail + _aw : 0.0f;
 			}
 		}
-		if (par_has_run && cur_par < MAX_TF_PARAGRAPHS) {
+		if (par_has_run && MAX_TF_PARAGRAPHS_ROOM(cur_par)) {
 			pars[cur_par].end_byte = text_len;
 			cur_par++;
 		}
@@ -7033,6 +9401,7 @@ static void textfield_glyph_render_cb(const TextFieldGlyphInfo* info, void* user
 			pars[0].align = (info->runs && info->run_count > 0) ? info->runs[0].align : 0;
 			pars[0].bullet = 0;
 			pars[0].first_fh = info->font_height;
+			pars[0].cont = 0; pars[0].soft_end = 0; pars[0].trail_w = 0.0f;
 			par_count = 1;
 		}
 	}
@@ -7056,16 +9425,34 @@ static void textfield_glyph_render_cb(const TextFieldGlyphInfo* info, void* user
 	float right_off = (float)(info->right_margin_twips > 0 ? info->right_margin_twips : 0);
 	float usable_line_width = line_width - (float)first_line_left_off - right_off;
 	if (usable_line_width < 0.0f) usable_line_width = 0.0f;
-	float par_x_offset[MAX_TF_PARAGRAPHS] = {0};
+	memset(par_x_offset, 0, (size_t) pars_cap * sizeof(float));
+	s32 cont_left_off = info->left_margin_twips > 0 ? info->left_margin_twips : 0;
 	for (int p = 0; p < par_count; p++) {
 		float bul = pars[p].bullet ? 720.0f : 0.0f;
-		float remaining = usable_line_width - bul - pars[p].width;
+		// s27 w1-text-wordwrap: a continuation line has no first-line indent
+		// (Ruffle left_alignment_offset, is_first_line = false), and from
+		// SWF8 a non-left line is aligned without its trailing spaces
+		// (fixup_line `text.trim_end()`); applied to soft-ended lines only.
+		s32 lo = pars[p].cont ? cont_left_off : first_line_left_off;
+		float ulw = pars[p].cont ? (line_width - (float)lo - right_off) : usable_line_width;
+		if (ulw < 0.0f) ulw = 0.0f;
+		float pw = pars[p].width;
+		{ extern int g_swf_version;
+		  if (pars[p].soft_end && g_swf_version >= 8 && pars[p].align != 0) pw -= pars[p].trail_w; }
+		float remaining = ulw - bul - pw;
 		float offset = 0.0f;
 		if (pars[p].align == 1) offset = remaining;            // right
-		else if (pars[p].align == 2) offset = remaining * 0.5f;// center
+		else if (pars[p].align == 2) {                          // center
+			// s26 w2-edittext-border-cx (acid-color-0 chain step 4): Ruffle
+			// centres in whole TWIPS — `misalignment / 2` on the i32 Twips
+			// newtype (html/layout.rs ~325), truncating toward zero — not
+			// half a float twip. A half-twip remainder moved the glyph
+			// edges of acid-color-0's centred "Hello" field.
+			offset = (float)(((s32)lrintf(remaining)) / 2);
+		}
 		// justify: fall back to left for single-glyph paragraphs
 		if (offset < 0.0f) offset = 0.0f;
-		par_x_offset[p] = (float)first_line_left_off + bul + offset;
+		par_x_offset[p] = (float)lo + bul + offset;
 	}
 
 	// Draw pass: same walk as measure, but pull per-paragraph x_offset at
@@ -7094,7 +9481,8 @@ static void textfield_glyph_render_cb(const TextFieldGlyphInfo* info, void* user
 			unsigned char c = (unsigned char)text[i];
 			if (c == '\n' || c == '\r' || c == 0xFE || c == 0xFF) { multiline = 1; break; }
 		}
-		if (!multiline) {
+		// s27 w1-text-wordwrap: a soft-wrapped field is multi-line too.
+		if (!multiline && sb_n == 0) {
 			// Caret pixel offset from the text origin (paragraph offset + the
 			// glyph advances up to the caret).
 			float caret_off = (par_count > 0 ? par_x_offset[0] : 0.0f);
@@ -7111,6 +9499,7 @@ static void textfield_glyph_render_cb(const TextFieldGlyphInfo* info, void* user
 				int gi = ng_font_find_glyph(font_idx, cp);
 				if (gi >= 0) {
 					s32 a = ng_font_glyph_advance_by_idx(font_idx, gi);
+					if (a >= 0) a += tf_kern_units(info, -1, font_idx, cp, p);
 					if (a >= 0)
 						caret_off += tf_glyph_advance_twips(a,
 							(float)info->font_height / (float)em_square,
@@ -7141,6 +9530,26 @@ static void textfield_glyph_render_cb(const TextFieldGlyphInfo* info, void* user
 	int at_par_start = 1;
 	(void)at_par_start;
 
+	// s27 w2-avm1-text-layout: matrix mode. tf_l = layout_to_local's
+	// translation (bounds min + GUTTER - scroll, local twips); M1 = W * T(L)
+	// with Ruffle's whole-twip rounding of the pushed translation, M2 = M1 *
+	// scale(sx, 1). Rects in LAYOUT space (selection, caret) are drawn
+	// relative to L through a slot holding M2.
+	float tf_lx = 0.0f, tf_ly = 0.0f;
+	float tf_m2[6] = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+	u32 tf_rect_slot = 0;
+	float tf_rdx = 0.0f, tf_rdy = 0.0f;
+	if (tf_mm) {
+		tf_lx = base_x;
+		tf_ly = tf_y0_base - tf_asc0;
+		tf_m2[0] = tf_w[0] * tf_sx; tf_m2[1] = tf_w[1] * tf_sx;
+		tf_m2[2] = tf_w[2];         tf_m2[3] = tf_w[3];
+		tf_m2[4] = tf_w[4] + rintf(tf_w[0] * tf_lx + tf_w[2] * tf_ly);
+		tf_m2[5] = tf_w[5] + rintf(tf_w[1] * tf_lx + tf_w[3] * tf_ly);
+		tf_rdx = tf_lx; tf_rdy = tf_ly;
+	}
+#define TF_RECT_SLOT() (tf_mm ? (tf_rect_slot ? tf_rect_slot : (tf_rect_slot = tf_glyph_xform_slot(tf_m2))) : 0u)
+
 	// Selection highlight (single-line, focused field): Ruffle edit_text.rs
 	// render_selection_background_for_line draws a BLACK box (GRAY when the
 	// field is unfocused but alwaysShowSelection — our producer only reports a
@@ -7165,7 +9574,7 @@ static void textfield_glyph_render_cb(const TextFieldGlyphInfo* info, void* user
 			unsigned char c = (unsigned char)text[i];
 			if (c == '\n' || c == '\r' || c == 0xFE || c == 0xFF) { sel_multiline = 1; break; }
 		}
-		if (!sel_multiline) {
+		if (!sel_multiline && sb_n == 0) {   // s27 w1-text-wordwrap
 			float sscale = (float)info->font_height / (float)em_square;
 			float xx = base_x + (par_count > 0 ? par_x_offset[0] : 0.0f);
 			float x_lo = -1.0f, x_hi = -1.0f;
@@ -7185,7 +9594,8 @@ static void textfield_glyph_render_cb(const TextFieldGlyphInfo* info, void* user
 				int gi = ng_font_find_glyph(font_idx, cp);
 				if (gi >= 0) {
 					s32 a = ng_font_glyph_advance_by_idx(font_idx, gi);
-					if (a >= 0) xx += tf_glyph_advance_twips(a, sscale, info->device_font);
+					if (a >= 0) xx += tf_glyph_advance_twips(a + tf_kern_units(info, -1, font_idx, cp, p),
+					                                         sscale, info->device_font);
 				}
 				cc++;
 			}
@@ -7193,8 +9603,9 @@ static void textfield_glyph_render_cb(const TextFieldGlyphInfo* info, void* user
 				float sb_scale = (float)baseline_fh / (float)em_square;
 				float sel_top = y_pos - (float)(s32)((float)ascent * sb_scale);
 				float sel_h = (float)(ascent + descent) * sb_scale;
-				renderer_draw_rect(context, x_lo, sel_top, x_hi - x_lo, sel_h,
-					0.0f, 0.0f, 0.0f, 1.0f, 0, 0);
+				tf_cov_flush();   // s29: coverage runs drawn so far stay under the box
+				renderer_draw_rect(context, x_lo - tf_rdx, sel_top - tf_rdy, x_hi - x_lo, sel_h,
+					0.0f, 0.0f, 0.0f, 1.0f, TF_RECT_SLOT(), 0);
 				sel_invert_lo = sel_lo;
 				sel_invert_hi = sel_hi;
 			}
@@ -7223,7 +9634,36 @@ static void textfield_glyph_render_cb(const TextFieldGlyphInfo* info, void* user
 	float caret_baseline = y_pos;
 #endif
 
+	int sb_di = 0;
+	// s27 w1-text-wordwrap: Flash whole-line culling. Ruffle edit_text.rs
+	// render_layout_box documents it ("[KJ] FP always displays the first
+	// visible line ..., culls any other line which is not fully visible";
+	// Ruffle itself only culls lines whose TOP is below the box, which is why
+	// avm1/edittext_tag_indent is known_failure there). A line other than the
+	// first visible one is drawn only when its bottom (top + ascent +
+	// descent) is inside height - 2*GUTTER. SCOPE: soft-wrapped
+	// fields only (sb_n > 0), so hard-line-only fields keep today's render.
+	int cull_from = INT_MAX;
+	if (sb_n > 0) {
+		float pitch = tf_line_pitch_twips(ascent, descent, em_square, info->font_height, info->leading_twips);
+		float s_fh = (float)info->font_height / (float)em_square;
+		float asc_desc = (float)((s32)((float)ascent * s_fh) + (s32)((float)descent * s_fh));
+		float target = info->h * 20.0f - 2.0f * gutter_twips;
+		for (int k = 1; pitch > 0.0f && k < 100000; k++) {
+			if ((float)k * pitch + asc_desc > target) { cull_from = hidden_lines + k; break; }
+		}
+	}
 	while (pos < text_len) {
+		// s27 w1-text-wordwrap: soft line break (consumes no character).
+		if (sb_di < sb_n && pos == sb[sb_di]) {
+			sb_di++;
+			par_idx++;
+			x_pos = base_x + (par_idx < par_count ? par_x_offset[par_idx] : 0.0f);
+			y_pos += tf_line_pitch_twips(ascent, descent, em_square,
+			                             info->font_height, info->leading_twips);
+			line_no++;
+			continue;
+		}
 		// Resolve run covering this byte position (runs are in order, monotonic).
 		u32 cur_color = info->text_color;
 		u16 cur_fh = info->font_height;
@@ -7286,6 +9726,14 @@ static void textfield_glyph_render_cb(const TextFieldGlyphInfo* info, void* user
 			line_no++;
 			continue;
 		}
+		if (cp == '\t') {
+			float line_start = base_x + (par_idx < par_count ? par_x_offset[par_idx] : 0.0f);
+			x_pos = line_start + tf_tab_stop(x_pos - line_start, ascent, descent,
+			                                 em_square, cur_fh,
+			                                 par_idx < par_count ? TF_TAB_REF(pars[par_idx]) : gutter_twips,
+			                                 tab_stops, tab_stop_count);
+			continue;
+		}
 
 		TF_RESOLVE_RUN_FONT(cur_fid);
 		int glyph_idx = ng_font_find_glyph(run_font_idx, cp);
@@ -7316,7 +9764,7 @@ static void textfield_glyph_render_cb(const TextFieldGlyphInfo* info, void* user
 		//    global (the OFFSCREEN_RENDER layout turns that OOB into a SIGABRT).
 		// Bound-check against the actual glyph_data length (4 u32 per glyph).
 		// The pen still advances below for layout either way.
-		if (line_no >= hidden_lines
+		if (line_no >= hidden_lines && line_no < cull_from
 		    && !ng_font_is_builtin(run_font_idx) && (4 * global_idx + 1) < glyph_data_entries) {
 		// glyph_base is already a COMBINED glyph index (tagDefineFontGlyphBase
 		// re-bases it), and the generated `glyph_data` / `shape_data` symbols
@@ -7333,6 +9781,7 @@ static void textfield_glyph_render_cb(const TextFieldGlyphInfo* info, void* user
 
 		if (g_size > 0 && g_size <= TF_GLYPH_MAX_VERTS) {
 			// Transform glyph vertices: scale from EM space + translate to position
+			if (!tf_mm) {
 			for (size_t v = 0; v < g_size; v++) {
 				union { u32 u; float f; } vx, vy;
 				vx.u = _sd[g_offset + v][0];
@@ -7340,18 +9789,91 @@ static void textfield_glyph_render_cb(const TextFieldGlyphInfo* info, void* user
 				xy_buf[2 * v]     = vx.f * scale + x_pos;
 				xy_buf[2 * v + 1] = vy.f * scale + y_pos;
 			}
-			renderer_draw_tris(context, xy_buf, (u32)g_size, r, g, b, 1.0f, 0, 0);
+			g_tf_low_pen_run_em = run_em;
+			tf_glyph_quarter_snap(xy_buf, info, _sd, g_offset, g_size, scale, x_pos, y_pos);
+			} else {
+				// s27 w2-avm1-text-layout: stage = M2 * T(lbox origin) *
+				// glyph{a=d=scale, tx=pen, ty=ascent}; each push rounds its
+				// translation to whole twips (render/src/matrix.rs `Mul`,
+				// f32 round-ties-even), the tag_text_glyph_compose rule.
+				float ox = (par_idx < par_count) ? par_x_offset[par_idx] : 0.0f;
+				float oy = y_pos - tf_y0_base;
+				float gx = x_pos - tf_lx - ox;
+				float gy = tf_asc0;
+				const float* m = tf_m2;
+				float gtx = m[4] + rintf(m[0] * ox + m[2] * oy) + rintf(m[0] * gx + m[2] * gy);
+				float gty = m[5] + rintf(m[1] * ox + m[3] * oy) + rintf(m[1] * gx + m[3] * gy);
+				float ga = m[0] * scale, gb = m[1] * scale, gc = m[2] * scale, gd = m[3] * scale;
+				for (size_t v = 0; v < g_size; v++) {
+					union { u32 u; float f; } vx, vy;
+					vx.u = _sd[g_offset + v][0];
+					vy.u = _sd[g_offset + v][1];
+					xy_buf[2 * v]     = ga * vx.f + gc * vy.f + gtx;
+					xy_buf[2 * v + 1] = gb * vx.f + gd * vy.f + gty;
+				}
+#if MSAA_SAMPLES > 1
+				// s29 w2-text-coverage-land: a SKEWED (rotated/sheared)
+				// glyph run takes Flash's coverage rule (tf_cpu_cov_fill), its
+				// transformed vertices rounded to 1/4 device px (rot30 glyphs
+				// 396 -> 37 sixteenths vs FP32; shear 140 -> 0).
+				const int tf_skew = !((fabsf(m[1]) < 1e-6f && fabsf(m[2]) < 1e-6f)
+				                   || (fabsf(m[0]) < 1e-6f && fabsf(m[3]) < 1e-6f));
+				if (tf_skew && tf_cpu_cov_enabled() && (g_size % 3) == 0) {
+					static TfCovPoly gpolys[TF_GLYPH_MAX_VERTS / 3];
+					const float dsc = (context != NULL && context->stage_scale > 0.0f)
+					                ? context->stage_scale : 1.0f;
+					const float tw2px = dsc / 20.0f;
+					const int nt = (int)(g_size / 3);
+					// Flash composes the glyph translation WITHOUT Ruffle's
+					// per-push whole-twip rounding (matrix.rs Mul): the rot30
+					// glyph bottom sits at 69.75 px (FP32), the rounded
+					// composition gives 70.0.
+					const float etx = tf_w[4] + tf_w[0] * tf_lx + tf_w[2] * tf_ly
+					                + m[0] * (ox + gx) + m[2] * (oy + gy);
+					const float ety = tf_w[5] + tf_w[1] * tf_lx + tf_w[3] * tf_ly
+					                + m[1] * (ox + gx) + m[3] * (oy + gy);
+					for (int t = 0; t < nt; t++) {
+						gpolys[t].n = 3;
+						for (int k = 0; k < 3; k++) {
+							union { u32 u; float f; } vx, vy;
+							vx.u = _sd[g_offset + 3 * t + k][0];
+							vy.u = _sd[g_offset + 3 * t + k][1];
+							const float sx = ga * vx.f + gc * vy.f + etx;
+							const float sy = gb * vx.f + gd * vy.f + ety;
+							gpolys[t].x[k] = rintf(sx * tw2px * 4.0f) * 0.25f;
+							gpolys[t].y[k] = rintf(sy * tw2px * 4.0f) * 0.25f;
+						}
+					}
+					// Flash's EXACT colour byte (W1: 0xCC draws 204), not the
+					// Fixed8 multiply above; selected glyphs draw white.
+					const int tf_sel = (r == 1.0f && g == 1.0f && b == 1.0f);
+					const int cr8 = tf_sel ? 255 : (int)((cur_color >> 16) & 0xFF);
+					const int cg8 = tf_sel ? 255 : (int)((cur_color >> 8) & 0xFF);
+					const int cb8 = tf_sel ? 255 : (int)(cur_color & 0xFF);
+					if (g_tfcov_npal + 16 > TF_COV_MAXPAL) tf_cov_flush();
+					if (tf_cpu_cov_fill(gpolys, nt, dsc, cr8, cg8, cb8)) goto tf_glyph_drawn;
+				}
+#endif
+			}
+			tf_cov_flush();   // keep draw order: pending coverage runs first
+			renderer_draw_text_tris(context, xy_buf, (u32)g_size, r, g, b, 1.0f, 0, 0);
+#if MSAA_SAMPLES > 1
+			tf_glyph_drawn:;
+#endif
 		}
 		} // end glyph-outline-available guard
 
 		// Advance x by glyph advance width
 		s32 adv = ng_font_glyph_advance_by_idx(run_font_idx, glyph_idx);
 		if (adv >= 0) {
+			adv += tf_kern_units(info, run_idx, run_font_idx, cp, pos);
 			x_pos += tf_glyph_advance_twips(adv, scale, info->device_font);
 		}
 	}
-	#undef MAX_TF_PARAGRAPHS
+	tf_cov_flush();   // s29 w2-text-coverage-land: the field's batched coverage runs
+	#undef MAX_TF_PARAGRAPHS_ROOM
 #undef TF_RESOLVE_RUN_FONT
+#undef TF_TAB_REF
 
 	// Caret at (or past) the end of the text — pen is at its final position.
 	// (Empty field: the draw loop never ran, so x_pos is still the synthesised
@@ -7390,15 +9912,36 @@ static void textfield_glyph_render_cb(const TextFieldGlyphInfo* info, void* user
 		float caret_top = caret_baseline - (float)(s32)((float)ascent * scale_b);
 		float caret_h = (float)(ascent + descent) * scale_b;
 		float caret_w = 20.0f; // 1px, independent of zoom (Ruffle draws a line)
-		caret_x   = floorf((caret_x + 2.0f) / 20.0f) * 20.0f;
-		caret_top = floorf((caret_top + 2.0f) / 20.0f) * 20.0f;
 		float cr = ((info->text_color >> 16) & 0xFF) / 255.0f;
 		float cg = ((info->text_color >> 8) & 0xFF) / 255.0f;
 		float cb = (info->text_color & 0xFF) / 255.0f;
+		if (!tf_mm) {
+		caret_x   = floorf((caret_x + 2.0f) / 20.0f) * 20.0f;
+		caret_top = floorf((caret_top + 2.0f) / 20.0f) * 20.0f;
 		renderer_draw_rect(context, caret_x, caret_top, caret_w, caret_h,
 			cr, cg, cb, 1.0f, 0, 0);
+		} else {
+			// s27 w2-avm1-text-layout: through the layout matrix, 1 device
+			// pixel wide along x (no pixel snap under a rotation).
+			float ax = sqrtf(tf_m2[0] * tf_m2[0] + tf_m2[1] * tf_m2[1]);
+			if (ax > 0.0f) caret_w = 20.0f / ax;
+			renderer_draw_rect(context, caret_x - tf_rdx, caret_top - tf_rdy, caret_w, caret_h,
+				cr, cg, cb, 1.0f, TF_RECT_SLOT(), 0);
+		}
 	}
 #endif
+#undef TF_RECT_SLOT
+	if (pars != pars_inline) free(pars);
+	if (par_x_offset != par_x_inline) free(par_x_offset);
+	free(sb);
+}
+
+// s30 w2-lowq-land: g_tf_low_adv_ceil_q lives for one field's layout only.
+static void textfield_glyph_render_cb(const TextFieldGlyphInfo* info, void* user_data)
+{
+	g_tf_low_adv_ceil_q = 0.0f;
+	textfield_glyph_render_cb_impl(info, user_data);
+	g_tf_low_adv_ceil_q = 0.0f;
 }
 
 // Helper: render a single drawing path (fill + stroke), handling gradients
@@ -7422,13 +9965,33 @@ static void render_drawing_path(const DrawingRenderInfo* info)
 		}
 	}
 	if (info->line_count > 0) {
+		// s28 n-drawapi-stroke-snap: Flash's device-space stroke rule
+		// (stroke_snap.h); NULL keeps the stroke as built.
+		const float* lv = info->line_verts;
+		u32 ln = info->line_count;
+		if (info->line_soup != NULL) {
+			StrokeSnapSrc src;
+			memset(&src, 0, sizeof(src));
+			src.xy = info->line_soup;
+			src.cen = info->line_soup_cen;
+			src.sf = info->line_soup_sf;
+			src.n = info->line_soup_n;
+			src.decl_twips = info->line_decl_twips;
+			src.emitted_twips = info->line_emitted_twips;
+			src.flags = info->line_snap_flags;
+			src.gen = info->line_soup_gen;
+			src.post = info->line_translucent ? actionDrawingUnionTris : NULL;
+			u32 sn = 0;
+			const float* sv = renderer_stroke_snap(context, &src, info->transform_id, &sn);
+			if (sv != NULL && sn > 0) { lv = sv; ln = sn; }
+		}
 		if (info->has_line_gradient && info->line_gradient_ramp && info->line_gradient_matrix) {
-			renderer_draw_gradient_tris(context, info->line_verts, info->line_count,
+			renderer_draw_gradient_tris(context, lv, ln,
 				info->line_gradient_type, info->line_spread_mode, info->line_interpolation, info->line_focal_ratio,
 				info->line_gradient_ramp, info->line_gradient_matrix,
 				info->transform_id, info->cxform_id);
 		} else {
-			renderer_draw_tris(context, info->line_verts, info->line_count,
+			renderer_draw_tris(context, lv, ln,
 				info->line_r, info->line_g, info->line_b, info->line_a,
 				info->transform_id, info->cxform_id);
 		}
@@ -7447,10 +10010,14 @@ static void drawing_render_cb(const DrawingRenderInfo* info, void* user_data)
 // subtree into the filter layer (render_filtered_core with a FilteredSource)
 // and blits the result at the root's group alpha. Installed only around the
 // two root-loop actionIterateDrawings calls.
+static void attached_bitmap_render_cb(const AttachedBitmapInfo* info, void* user_data);
 static void dyn_filter_root_draw(SWFAppContext* app_context, void* mc)
 {
 	(void)app_context;
 	actionIterateDynamicSubtreeDrawings(mc, drawing_render_cb, NULL);
+	// The subtree's attachBitmap bitmaps join the filter layer
+	// (drawn after its vector content, the same order as the global passes).
+	actionIterateDynamicSubtreeBitmaps(mc, attached_bitmap_render_cb, NULL);
 }
 
 static void dyn_filter_root_cb(void* mc, const void* filter_list, void* user_data)
@@ -7462,6 +10029,7 @@ static void dyn_filter_root_cb(void* mc, const void* filter_list, void* user_dat
 	src.ctx = mc;
 	src.group_alpha = actionDynamicFilterGroupAlpha(mc);
 	if (!(src.group_alpha > 0.0f)) return;
+	src.have_cx = dyn_mc_world_cxform(src.cx, (const MovieClip*) mc, 1);
 	// Inside another capture / a mask: no nested filter layer (the same rule
 	// as compose_children's nested PlaceObject3 filters).
 	if (g_filter_capture_depth != 0 || g_clip_mask_capture)
@@ -7515,8 +10083,7 @@ static void draw_mc_mask_geometry(SWFAppContext* app_context, MovieClip* masker)
 			renderer_draw_shape(context, mch->shape_offset, mch->size,
 				md->transform_id, md->cxform_id);
 		} else if (mch->type == CHAR_TYPE_MORPH_SHAPE) {
-			renderer_draw_shape(context, mch->morph_start_offset, mch->morph_start_size,
-				md->transform_id, md->cxform_id);
+			draw_morph_instance(app_context, mch, md->ratio, md->transform_id, md->cxform_id);
 		} else if ((mch->type == CHAR_TYPE_SPRITE || mch->type == CHAR_TYPE_BUTTON)
 		           && md->sprite_display_list != NULL) {
 			render_display_list(app_context, md->sprite_display_list, md->sprite_max_depth);
@@ -7578,8 +10145,11 @@ static void attached_bitmap_render_cb(const AttachedBitmapInfo* info, void* user
 	// (it handles negative scale correctly); route through it, drawing at the
 	// local origin because the slot bakes _x/_y in. MCs with no AS-set
 	// transform get slot 0 and keep the old stage-space path unchanged.
+	// s25 w2-dynclip-cxform: the MC's dynamic colour slot (alpha mult 1),
+	// with the bitmap's own _alpha folded on top when both apply.
+	u32 dyn_cx_slot = (info->cxform != NULL) ? info->cxform_slot : 0;
 	if (info->xform_slot != 0) {
-		u32 cx_slot = 0;
+		u32 cx_slot = dyn_cx_slot;
 		if (info->alpha < 99.99f) {
 			u32 slot = g_next_dynamic_cxform_slot;
 			if (slot < g_cxform_slot_capacity) {
@@ -7589,6 +10159,11 @@ static void attached_bitmap_render_cb(const AttachedBitmapInfo* info, void* user
 				cx[0] = cx[5] = cx[10] = 1.0f;
 				cx[15] = info->alpha / 100.0f;
 				if (cx[15] < 0.0f) cx[15] = 0.0f;
+				if (dyn_cx_slot != 0) {
+					float a = cx[15];
+					memcpy(cx, info->cxform, sizeof(cx));
+					for (int k = 3; k < 20; k += 4) cx[k] *= a;   // output-alpha row + add
+				}
 				renderer_write_cxform(context, slot, cx);
 				cx_slot = slot;
 			}
@@ -7598,7 +10173,7 @@ static void attached_bitmap_render_cb(const AttachedBitmapInfo* info, void* user
 		return;
 	}
 	renderer_draw_bitmap_quad(context, info->pixels, info->width, info->height,
-		info->x_twips, info->y_twips, 0, 0);
+		info->x_twips, info->y_twips, 0, dyn_cx_slot);
 }
 
 // Paint the EditText box + glyphs of the root-timeline fields sitting at
@@ -7617,6 +10192,20 @@ static void tf_draw_at_root_depth(SWFAppContext* app_context, int depth,
 	actionSetTextFieldDepthWindow(TF_WINDOW_ALL, 0, 0);
 }
 
+// s27 w2-holder-drawing-full: paint the text fields anchored to one clip of
+// the post-loop attached pass right after that clip (Ruffle paints an EditText
+// from render_self, inside its parent's child walk), instead of in the REST
+// pass after every attached clip and every script drawing. The anchor set is
+// the pass's render list (actionTextFieldAnchorsBuild).
+static void tf_draw_for_attached_unit(SWFAppContext* app_context, MovieClip* mc)
+{
+	if (!actionTextFieldAnchorHas(mc)) return;
+	actionSetTextFieldAnchorWindow(mc);
+	actionIterateTextFields(textfield_render_cb, NULL);
+	actionIterateTextFieldGlyphs(textfield_glyph_render_cb, app_context);
+	actionSetTextFieldDepthWindow(TF_WINDOW_ALL, 0, 0);
+}
+
 // 1 when root display-list entry `obj` is an EditText that the root loops send
 // through render_filtered_object (see g_tf_filter_obj). The root loops then
 // skip tf_draw_at_root_depth at its depth and the orphan walk skips it, so the
@@ -7625,7 +10214,7 @@ static void tf_draw_at_root_depth(SWFAppContext* app_context, int depth,
 // entries never reach render_filtered_object.
 int tag_root_edittext_is_filtered(const DisplayObject* obj)
 {
-	if (obj == NULL || obj->char_id == 0 || obj->filter_type == 0) return 0;
+	if (obj == NULL || obj->char_id == 0 || !obj_filter_routed(obj)) return 0;
 	if (obj->clip_depth > 0) return 0;
 	if (obj->blend_mode == 11 || obj->blend_mode == 12) return 0;
 	// No dictionary-type test: an EditText with empty initial text is never
@@ -7656,7 +10245,10 @@ static void render_filtered_root_entry(SWFAppContext* app_context,
 		g_tf_filter_max_depth = max_depth_i;
 	}
 	g_filter_root_entry = 1;
+	// s25 w2: a filtered LAYER entry's filter offscreen IS its group.
+	if (obj->blend_mode == 2) g_layer_group_depth++;
 	render_filtered_object(app_context, obj);
+	if (obj->blend_mode == 2) g_layer_group_depth--;
 	g_filter_root_entry = 0;
 	if (tf) {
 		g_tf_filter_obj = NULL;
@@ -7726,9 +10318,183 @@ static void compose_root_text_instance(SWFAppContext* app_context,
 	}
 	for (size_t j = 0; j < ch->text_size; j++) {
 		float gc[16];
-		hit_test_mat4_multiply(gc, place_m, tf_all + (ch->transform_start + (u32)j) * 16);
+		tag_text_glyph_compose(gc, place_m, tf_all + (ch->transform_start + (u32)j) * 16);
 		renderer_write_transform(context, tgbase + (u32)j, gc);
 	}
+}
+#endif
+
+#ifndef NO_GRAPHICS
+// An attachMovie'd / dynamic clip's colour transform as values, from its AS
+// state: Color.setRGB / setTransform / transform.colorTransform keep mc->cx_*
+// (setLocalCTRaw mirrors them there whether or not a display entry resolves),
+// `_alpha` keeps mc->alpha. The clip's STANDALONE display_obj is a container
+// that is never drawn itself, so nothing ever read the tint: N's ~900
+// `new Color(tileMC).setRGB(0x797A88)` tiles rendered the raw #333
+// (n-tile-color-hud slice). Returns 1 when non-identity.
+static int attached_mc_local_cxform(float out[20], const MovieClip* mc)
+{
+	memset(out, 0, 20 * sizeof(float));
+	// Parentless clips (_root, _levelN roots) never take this route, and
+	// getOrCreateLevel's HCALLOC leaves their cx_* / alpha at 0 (= black).
+	if (mc->parent == NULL) { cx_set_identity(out); return 0; }
+	out[0]  = mc->cx_ra / 100.0f;
+	out[5]  = mc->cx_ga / 100.0f;
+	out[10] = mc->cx_ba / 100.0f;
+	out[15] = mc->alpha / 100.0f;
+	if (out[15] < 0.0f) out[15] = 0.0f;
+	out[16] = mc->cx_rb / 255.0f;
+	out[17] = mc->cx_gb / 255.0f;
+	out[18] = mc->cx_bb / 255.0f;
+	out[19] = mc->cx_ab / 255.0f;
+	return !cx_is_identity(out);
+}
+
+// World colour of attached clip `mc` (its own, composed under every
+// non-root ancestor's AS-set one: a standalone nested attach is drawn by its
+// own render_attached_child call, not through the parent's compose), minted
+// into a dynamic cxform slot for compose_children's `parent_cx` /
+// `parent_cxform_id`. Slots are deduplicated per frame: there are only 256
+// and a tile map tints hundreds of clips with ONE colour.
+#define ATTACHED_CX_CACHE 8
+static float g_attached_cx_cache[ATTACHED_CX_CACHE][20];
+static u32 g_attached_cx_cache_slot[ATTACHED_CX_CACHE];
+static int attached_mc_world_cxform(const MovieClip* mc, float out[20], u32* slot)
+{
+	extern MovieClip root_movieclip;
+	int any = attached_mc_local_cxform(out, mc);
+	int guard = 0;
+	for (const MovieClip* p = mc->parent; p != NULL && p != &root_movieclip && guard < 64;
+	     p = p->parent, guard++)
+	{
+		float P[20], t[20];
+		if (!attached_mc_local_cxform(P, p)) continue;
+		compose_cxform20(t, P, out);
+		memcpy(out, t, sizeof(t));
+		any = 1;
+	}
+	if (!any || cx_is_identity(out)) return 0;
+	for (int k = 0; k < g_attached_cx_cache_n; k++) {
+		if (memcmp(g_attached_cx_cache[k], out, 20 * sizeof(float)) == 0) {
+			*slot = g_attached_cx_cache_slot[k];
+			return 1;
+		}
+	}
+	if (g_next_dynamic_cxform_slot >= g_cxform_slot_capacity) return 0;
+	u32 s = g_next_dynamic_cxform_slot++;
+	renderer_write_cxform(context, s, out);
+	if (g_attached_cx_cache_n < ATTACHED_CX_CACHE) {
+		memcpy(g_attached_cx_cache[g_attached_cx_cache_n], out, 20 * sizeof(float));
+		g_attached_cx_cache_slot[g_attached_cx_cache_n++] = s;
+	}
+	*slot = s;
+	return 1;
+}
+#endif
+
+#ifndef NO_GRAPHICS
+// Flash render order for the attached (child_mc_cache) post-loop passes:
+// _root's children by depth, each subtree in depth order under its parent.
+// child_mc_cache is CREATION order, so a clip made early in a high buffer
+// drew UNDER clips attached later into lower buffers. N builds its GUI layer
+// (spritebuffer2100: time bar, level name) at startup and its tiles
+// (spritebuffer1700) at level load, so the wall tiles painted over the whole
+// HUD (n-tile-color-hud slice). Key = the depth path from the top of the
+// chain (shorter path = ancestor = drawn first), prefixed with the level so
+// _levelN content stays above _level0. Ties (impossible for live siblings)
+// fall back to cache order, keeping the sort deterministic.
+#define ATTACHED_ORDER_KEY 12
+typedef struct { MovieClip* mc; int idx; int n; int key[ATTACHED_ORDER_KEY + 1]; } AttachedOrderEnt;
+static AttachedOrderEnt* g_attached_order;
+static int g_attached_order_cap;
+static int attached_order_cmp(const void* a, const void* b)
+{
+	const AttachedOrderEnt* x = (const AttachedOrderEnt*) a;
+	const AttachedOrderEnt* y = (const AttachedOrderEnt*) b;
+	int n = x->n < y->n ? x->n : y->n;
+	for (int k = 0; k < n; k++)
+		if (x->key[k] != y->key[k]) return x->key[k] < y->key[k] ? -1 : 1;
+	if (x->n != y->n) return x->n < y->n ? -1 : 1;
+	return x->idx - y->idx;
+}
+// Sorts `list` (n clips, cache order) in place into render order.
+static void attached_sort_render_order(MovieClip** list, int n)
+{
+	extern MovieClip root_movieclip;
+	if (n < 2) return;
+	if (n > g_attached_order_cap) {
+		int cap = n + 256;
+		AttachedOrderEnt* g = (AttachedOrderEnt*) realloc(g_attached_order, (size_t) cap * sizeof(AttachedOrderEnt));
+		if (g == NULL) return;   // keep cache order
+		g_attached_order = g;
+		g_attached_order_cap = cap;
+	}
+	for (int i = 0; i < n; i++) {
+		AttachedOrderEnt* e = &g_attached_order[i];
+		e->mc = list[i];
+		e->idx = i;
+		int path[64];
+		int len = 0;
+		const MovieClip* c = list[i];
+		while (c != NULL && c != &root_movieclip && len < 64) {
+			path[len++] = c->depth;
+			if (c->parent == NULL) break;   // a _levelN root
+			c = c->parent;
+		}
+		// Level prefix: 0 under _root, 1 + level depth for _levelN chains.
+		e->key[0] = (c == &root_movieclip || c == NULL) ? 0 : 1 + (c->depth + 16384);
+		if (c != NULL && c != &root_movieclip && len > 0) len--;   // the level root itself
+		int m = len < ATTACHED_ORDER_KEY ? len : ATTACHED_ORDER_KEY;
+		for (int k = 0; k < m; k++) e->key[1 + k] = path[len - 1 - k];
+		e->n = 1 + m;
+	}
+	qsort(g_attached_order, (size_t) n, sizeof(AttachedOrderEnt), attached_order_cmp);
+	for (int i = 0; i < n; i++) list[i] = g_attached_order[i].mc;
+}
+static MovieClip** g_attached_pass_list;
+static int g_attached_pass_cap;
+static MovieClip** attached_pass_list(int need)
+{
+	if (need > g_attached_pass_cap) {
+		int cap = need + 256;
+		MovieClip** l = (MovieClip**) realloc(g_attached_pass_list, (size_t) cap * sizeof(MovieClip*));
+		if (l == NULL) return NULL;
+		g_attached_pass_list = l;
+		g_attached_pass_cap = cap;
+	}
+	return g_attached_pass_list;
+}
+#endif
+
+#ifdef OFFSCREEN_RENDER
+static void compute_mc_world_xform(SWFAppContext* app_context, MovieClip* mc, float out[16]);
+// s26 w2-attached-holder-render: OFFSCREEN membership of the post-loop
+// attached pass. Root-attached clips always. A NON-root attached clip is
+// normally drawn through ng_attachMovie's attach_registration alias in its
+// parent's sprite_display_list (tag_stubs.c, CI modes), so the pass must skip
+// it (else it draws twice). But that alias is written only when the parent has
+// a display_obj WITH a sprite_display_list. A clip attached under a holder
+// that has neither (e.g. `h = createEmptyMovieClip(); h.attachMovie(...)`) had
+// no render route at all in OFFSCREEN (white where Flash/Ruffle draw it). Admit
+// exactly that unaliased set; the chain must be live and reach _root (levels
+// are not rendered by this pass for root-attached clips either).
+static int offscreen_attached_pass_member(MovieClip* mc)
+{
+	extern MovieClip root_movieclip;
+	// s28 w2-occupied-depth: a SWF-5 keep-both entry is drawn by its
+	// occupant's walk (ng_under), never as a standalone attached clip.
+	if (mc->display_obj != NULL && ((DisplayObject*)mc->display_obj)->ng_is_under)
+		return 0;
+	if (mc->parent == &root_movieclip) return 1;
+	MovieClip* p = mc->parent;
+	if (p == NULL) return 0;
+	if (p->display_obj != NULL
+	    && ((DisplayObject*)p->display_obj)->sprite_display_list != NULL)
+		return 0;                                  // aliased: drawn by the parent
+	for (MovieClip* a = p; a != &root_movieclip; a = a->parent) {
+		if (a == NULL || a->depth == INT_MIN) return 0;
+	}
+	return 1;
 }
 #endif
 
@@ -7801,9 +10567,9 @@ void tagRerenderFrame(SWFAppContext* app_context)
 		for (size_t i = 1; i <= max_depth; ++i)
 		{
 			DisplayObject* obj = &display_list[i];
-			if (obj->char_id == 0 || !obj->cx_overridden) continue;
+			if (obj->char_id == 0) continue;
 			float cx[20];
-			build_cxform_from_obj(cx, obj);
+			if (!root_entry_runtime_cxform(app_context, obj, cx)) continue;
 			u32 new_slot = g_next_dynamic_cxform_slot;
 			if (new_slot < g_cxform_slot_capacity) {
 				g_next_dynamic_cxform_slot++;
@@ -7831,6 +10597,8 @@ void tagRerenderFrame(SWFAppContext* app_context)
 	{
 		DisplayObject* obj = &display_list[i];
 		if (obj->char_id == 0) continue;
+		LOWQ_TSNAP_SEED_CLEAR();   // s29 w2-lowq-tsnap
+		if (obj->ng_under != NULL) ng_compose_root_under(app_context, obj);   // s28 SWF-5 keep-both
 		Character* ch = &dictionary[obj->char_id];
 		// cacheAsBitmap PixelSnapping::Always for a ROOT LEAF entry. Sprites
 		// and buttons snap through cab_snap_world in their own arms below
@@ -7841,6 +10609,8 @@ void tagRerenderFrame(SWFAppContext* app_context)
 		if (cab_snaps(obj) && ch->type != CHAR_TYPE_SPRITE
 		    && ch->type != CHAR_TYPE_BUTTON && ch->type != CHAR_TYPE_TEXT)
 			cab_snap_root_leaf(app_context, obj);
+		else if (!cab_snaps(obj))
+			LOWQ_TSNAP_ROOT_LEAF(app_context, obj);   // s29 w2-lowq-tsnap
 		if (ch->type == CHAR_TYPE_SPRITE)
 		{
 			if (obj->sprite_display_list != NULL)
@@ -7862,12 +10632,21 @@ void tagRerenderFrame(SWFAppContext* app_context)
 				// matrix has to be the one compose_children sees as the parent.
 				float cab_sprite_buf[16];
 				sprite_xform = cab_snap_world(obj, sprite_xform, cab_sprite_buf);
+				float tsnap_sprite_buf[16]; (void) tsnap_sprite_buf;
+				sprite_xform = LOWQ_TSNAP_WORLD(obj, sprite_xform, tsnap_sprite_buf);   // s29 w2-lowq-tsnap (no-op when cab snapped)
 				float seed_cx[20];
 				const float* seed = root_seed_cxform(app_context, obj, seed_cx)
 					? seed_cx : NULL;
+				// s27: a root LAYER sprite's alpha moves to its group composite.
+				const float* sub_cx = seed;
+				u32 sub_slot = obj->cxform_id;
+				float lga_cx[20];
+				lga_split_entry(obj, seed, lga_cx, &sub_cx, &sub_slot);
+				lga_enter(obj);
 				compose_children(app_context,
 					obj->sprite_display_list, obj->sprite_max_depth,
-					sprite_xform, seed, obj->cxform_id);
+					sprite_xform, sub_cx, sub_slot);
+				lga_leave(obj);
 			}
 		}
 		else if (ch->type == CHAR_TYPE_BUTTON)
@@ -7897,17 +10676,31 @@ void tagRerenderFrame(SWFAppContext* app_context)
 				}
 				float cab_btn_buf[16];
 				btn_xform = cab_snap_world(obj, btn_xform, cab_btn_buf);
+				float tsnap_btn_buf[16]; (void) tsnap_btn_buf;
+				btn_xform = LOWQ_TSNAP_WORLD(obj, btn_xform, tsnap_btn_buf);   // s29 w2-lowq-tsnap (no-op when cab snapped)
 				float seed_cx[20];
 				const float* seed = root_seed_cxform(app_context, obj, seed_cx)
 					? seed_cx : NULL;
+				lga_enter(obj);
 				compose_children(app_context,
 					obj->sprite_display_list, obj->sprite_max_depth,
 					btn_xform, seed, obj->cxform_id);
+				lga_leave(obj);
 			}
 		}
 		else if (ch->type == CHAR_TYPE_TEXT)
 		{
 			compose_root_text_instance(app_context, obj, ch);
+		}
+		else if ((ch->type == CHAR_TYPE_SHAPE || ch->type == CHAR_TYPE_MORPH_SHAPE)
+		         && obj_filter_routed(obj))
+		{
+			// s27 w2b: a root FILTERED shape's alpha row moves to its filter
+			// composite (lga_split_entry; the render arm reads the side table).
+			float seed_cx[20], lcx[20];
+			const float* lsub; u32 lslot;
+			if (root_seed_cxform(app_context, obj, seed_cx))
+				lga_split_entry(obj, seed_cx, lcx, &lsub, &lslot);
 		}
 	}
 	}
@@ -7949,6 +10742,8 @@ void tagRerenderFrame(SWFAppContext* app_context)
 	// loop below never visits, so it is flushed first.
 	actionBeginTextFieldDepthPass((int) max_depth);
 	tf_draw_at_root_depth(app_context, 0, (int) max_depth);
+	actionDrawingInlineReset();
+	actionRenderMCDrawingsInline(actionGetRootMC(), drawing_render_cb, NULL);
 	for (size_t i = 1; i <= max_depth; ++i)
 	{
 		// End an active clip BEFORE the empty-depth skip, matching
@@ -7964,6 +10759,7 @@ void tagRerenderFrame(SWFAppContext* app_context)
 			tf_draw_at_root_depth(app_context, (int) i, (int) max_depth);
 		DisplayObject* obj = &display_list[i];
 		if (obj->char_id == 0) continue;
+		if (obj->ng_under != NULL) render_display_list(app_context, obj->ng_under, 0);   // s28 SWF-5 keep-both (behind)
 		// AVM1 setMask pairing (mask defect B) — see render_display_list.
 		MovieClip* avm1_masker = NULL;
 		if (actionAvm1MaskPairCount() != 0) {
@@ -8012,12 +10808,13 @@ void tagRerenderFrame(SWFAppContext* app_context)
 		// "An Alpha or Erase with no Layer above it should be ignored"). We have no
 		// layer groups yet, so "no layer above" is unconditionally true. When layer
 		// groups land, this condition becomes a layer-stack query.
-		int blend_skip = (obj->blend_mode == 11 || obj->blend_mode == 12);
+		int blend_skip = (obj->blend_mode == 11 || obj->blend_mode == 12)
+			&& g_layer_group_depth == 0;
 		// Non-trivial blend modes render the object's whole subtree into a layer
 		// and composite it once. Filter+blend on the same object both want
 		// filter_tex_a, so blend keeps the legacy per-draw pipeline there.
-		int blend_layered = !blend_skip && obj->filter_type == 0
-			&& renderer_blend_mode_is_layered(context, obj->blend_mode);
+		int blend_layered = !blend_skip && !obj_filter_routed(obj)
+			&& renderer_blend_mode_is_layered(context, lga_group_mode(obj));   // s27 w2b
 		// setMask maskee: the masker's geometry becomes the stencil for this
 		// entry's paint, restored (not ended) afterwards.
 		// opaqueBackground: painted under this entry and OUTSIDE its own
@@ -8034,12 +10831,15 @@ void tagRerenderFrame(SWFAppContext* app_context)
 			renderer_suspend_pass(context);
 			renderer_capture_backdrop(context, obj->blend_mode);
 			renderer_begin_offscreen_pass(context);
+			if (obj->blend_mode == 2) g_layer_group_depth++;
 			render_single_object(app_context, obj);
+			if (obj->blend_mode == 2) g_layer_group_depth--;
 			renderer_end_offscreen_pass(context);
 			renderer_resume_pass(context);
-			renderer_composite_blend(context, obj->blend_mode,
+			lga_set_for_entry(obj);   // s27 transparency group (w2b: every mode)
+			renderer_composite_blend(context, lga_group_mode(obj),
 				active_clip_depth > 0 ? 1 : 0);
-		} else if (obj->filter_type != 0) {
+		} else if (obj_filter_routed(obj)) {
 			render_filtered_root_entry(app_context, obj, (int) i, (int) max_depth);
 			if (obj->blend_mode > 1 && !blend_layered)
 				renderer_set_blend_mode(context, obj->blend_mode);
@@ -8053,6 +10853,9 @@ void tagRerenderFrame(SWFAppContext* app_context)
 	}
 	if (active_clip_depth > 0)
 		renderer_end_clip(context);
+	// s27 w2-holder-drawing-full: fields nested in the LAST root-depth sprite
+	// (tf_nested_anchor_depth's post-walk window), under all attached content.
+	tf_draw_at_root_depth(app_context, (int) max_depth + 1, (int) max_depth);
 
 	// Root-attached MovieClips (see comment in tagShowFrame for rationale —
 	// these live in child_mc_cache, not display_list, and need their own
@@ -8060,18 +10863,44 @@ void tagRerenderFrame(SWFAppContext* app_context)
 	{
 		extern MovieClip* child_mc_cache[];
 		extern int child_mc_count;
+		// Depth order, as tagShowFrame's pass (attached_sort_render_order).
+		MovieClip** order = attached_pass_list(child_mc_count);
+		int order_n = 0;
 		for (int i = 0; i < child_mc_count; i++) {
 			MovieClip* mc = child_mc_cache[i];
 			if (mc == NULL) continue;
 			if (mc->depth == INT_MIN) continue;
-			if (mc->parent != &root_movieclip) continue;
-			if (mc->display_obj == NULL) continue;
+			if (!offscreen_attached_pass_member(mc)) continue;
+			if (order != NULL) order[order_n++] = mc;
+		}
+		if (order != NULL) attached_sort_render_order(order, order_n);
+		if (order != NULL) actionTextFieldAnchorsBuild((void**) order, order_n);
+		int pass_n = (order != NULL) ? order_n : child_mc_count;
+		for (int i = 0; i < pass_n; i++) {
+			MovieClip* mc = (order != NULL) ? order[i] : child_mc_cache[i];
+			if (mc == NULL) continue;
+			if (mc->depth == INT_MIN) continue;
+			if (!offscreen_attached_pass_member(mc)) continue;
+			// s27 w2-holder-drawing-full: the clip's body runs inside a
+			// do/while(0) so each `continue` below ends the body only, and the
+			// clip's anchored text fields are flushed after it either way.
+			do {
+			if (mc->display_obj == NULL && mc->loaded_dl_shell == NULL) {
+				// s27 prototype: drawing-only holder, as render_attached_child.
+				actionRenderHolderDrawingsInline(mc, drawing_render_cb, NULL);
+				continue;
+			}
+			// AS-set _visible=false: tagShowFrame's pass skips it inside
+			// render_attached_child; this capture pass drew it anyway, so a
+			// hidden root-attached clip showed up in every captured image.
+			if (!mc->visible) continue;
 			uintptr_t dl_lo = (uintptr_t)display_list;
 			uintptr_t dl_hi = dl_lo + display_list_capacity * sizeof(DisplayObject);
-			uintptr_t dobj = (uintptr_t)mc->display_obj;
+			DisplayObject* d = mc->display_obj ? (DisplayObject*)mc->display_obj
+			                                   : (DisplayObject*)mc->loaded_dl_shell;
+			uintptr_t dobj = (uintptr_t)d;
 			if (dobj >= dl_lo && dobj < dl_hi) continue;
 
-			DisplayObject* d = (DisplayObject*)mc->display_obj;
 			if (d->sprite_display_list == NULL || d->sprite_max_depth == 0)
 				continue;
 			float mc_xform[16] = {
@@ -8080,13 +10909,37 @@ void tagRerenderFrame(SWFAppContext* app_context)
 				0.0f, 0.0f, 1.0f, 0.0f,
 				0.0f, 0.0f, 0.0f, 1.0f,
 			};
-			if (mc->as_set_flags != 0) {
+			if (mc->parent != &root_movieclip) {
+				// Unaliased nested attach (offscreen_attached_pass_member):
+				// world = parent chain x own AS transform, as
+				// render_attached_child; hidden ancestors hide it.
+				int hidden = 0;
+				for (MovieClip* a = mc->parent; a != &root_movieclip; a = a->parent)
+					if (!a->visible) { hidden = 1; break; }
+				if (hidden) continue;
+				float pw[16];
+				compute_mc_world_xform(app_context, mc->parent, pw);
+				float loc[16];
+				memcpy(loc, mc_xform, sizeof(loc));
+				apply_as_transform(loc, mc, (u8)(1|2|4|8|16));
+				hit_test_mat4_multiply(mc_xform, pw, loc);
+			} else if (mc->as_set_flags != 0) {
 				apply_as_transform(mc_xform, mc, (u8)(1|2|4|8|16));
 			}
+			float att_cx[20];
+			u32 att_cx_slot = 0;
+			int att_has_cx = attached_mc_world_cxform(mc, att_cx, &att_cx_slot);
+			lga_enter(d);
 			compose_children(app_context, d->sprite_display_list,
-				d->sprite_max_depth, mc_xform, NULL, 0);
+				d->sprite_max_depth, mc_xform,
+				att_has_cx ? att_cx : NULL, att_cx_slot);
+			lga_leave(d);
+			actionRenderMCDrawingsInlineEntryCx(mc, drawing_render_cb, NULL,
+				att_has_cx ? att_cx_slot : 0);
 			render_display_list(app_context, d->sprite_display_list,
 				d->sprite_max_depth);
+			} while (0);
+			tf_draw_for_attached_unit(app_context, mc);
 		}
 	}
 
@@ -8128,53 +10981,6 @@ void tagRerenderFrame(SWFAppContext* app_context)
 }
 #endif
 
-#if !defined(NO_GRAPHICS) && !defined(OFFSCREEN_RENDER)
-// Browser-WASM: recursively finalize tagRemoveObject(2)'d entries that weren't
-// reclaimed by a same-tick Place. tagRemoveObject2 only marks pending_remove=1;
-// the finalize walk used to scan the ROOT display list only, so a remove inside
-// a NESTED sprite that advanced this tick (and had no replacement placement at
-// that depth) was never cleared and kept rendering. Pong's "2 Player" advances
-// the unnamed sprite_26 frame 0→1, whose frame_1 removes the depth-1 label and
-// the depth-4 "1 Player" button with no replacement — they ghosted on top of
-// the Enter Names form. Recurse into sprite children (operating on the global
-// display_list so clear_display_entry/invalidate target the right list) so
-// those nested removals are finalized before render. Buttons are skipped:
-// their state display lists are rebuilt by ng_update_button_states.
-static void finalize_pending_removes_recursive(SWFAppContext* app_context)
-{
-	for (size_t d = 1; d <= max_depth; d++)
-	{
-		DisplayObject* obj = &display_list[d];
-		if (obj->char_id != 0 && dictionary[obj->char_id].type == CHAR_TYPE_SPRITE
-		    && obj->sprite_display_list != NULL && obj->sprite_max_depth > 0)
-		{
-			DisplayObject* saved_dl = display_list;
-			size_t saved_max = max_depth;
-			size_t saved_cap = display_list_capacity;
-			display_list = obj->sprite_display_list;
-			max_depth = obj->sprite_max_depth;
-			display_list_capacity = obj->sprite_dl_capacity;
-			finalize_pending_removes_recursive(app_context);
-			obj->sprite_display_list = display_list;
-			obj->sprite_max_depth = max_depth;
-			obj->sprite_dl_capacity = display_list_capacity;
-			display_list = saved_dl;
-			max_depth = saved_max;
-			display_list_capacity = saved_cap;
-			obj = &display_list[d];
-		}
-		if (obj->pending_remove)
-		{
-			obj->pending_remove = 0;
-			if (obj->char_id != 0)
-			{
-				invalidate_mc_for_dl_entry(app_context, obj);
-				clear_display_entry(app_context, d);
-			}
-		}
-	}
-}
-#endif
 
 #ifndef NO_GRAPHICS
 // Compute an MC's local-to-world (stage-space) transform by walking its parent
@@ -8249,10 +11055,24 @@ static int attached_parent_dl_index(MovieClip* mc)
 // post-loop root-attached pass in tagShowFrame. No-op when the clip has no
 // sprite content, is hidden, has a hidden ancestor, or is a timeline-placed
 // root child already drawn by the main display loop.
+// s26 per-movie display list: a dynamic holder's loaded movie lives in the
+// holder's shell (MovieClip.loaded_dl_shell), not in display_obj.
+static DisplayObject* mc_content_dobj(MovieClip* mc)
+{
+	if (mc->display_obj != NULL) return (DisplayObject*)mc->display_obj;
+	return (DisplayObject*)mc->loaded_dl_shell;
+}
+
 static void render_attached_child(SWFAppContext* app_context, MovieClip* mc)
 {
 	extern MovieClip root_movieclip;
-	if (mc->display_obj == NULL) return;            // no sprite content
+	DisplayObject* _content = mc_content_dobj(mc);
+	if (_content == NULL) {                         // no sprite content
+		// s27 prototype: a drawing-only holder paints its Graphics here, at
+		// its sorted attached position (beneath its children).
+		actionRenderHolderDrawingsInline(mc, drawing_render_cb, NULL);
+		return;
+	}
 	if (!mc->visible) return;                       // AS-set _visible=false
 	// A live setMask masker is stencil-only, never ordinary content
 	// (mask defect B).
@@ -8261,10 +11081,11 @@ static void render_attached_child(SWFAppContext* app_context, MovieClip* mc)
 	// already drawn by the main render loop.
 	uintptr_t dl_lo = (uintptr_t)display_list;
 	uintptr_t dl_hi = dl_lo + (uintptr_t)display_list_capacity * sizeof(DisplayObject);
-	uintptr_t dobj = (uintptr_t)mc->display_obj;
+	uintptr_t dobj = (uintptr_t)_content;
 	if (dobj >= dl_lo && dobj < dl_hi) return;
+	if (_content->ng_is_under) return;   // s28 keep-both: drawn via its occupant
 
-	DisplayObject* d = (DisplayObject*)mc->display_obj;
+	DisplayObject* d = _content;
 	if (d->sprite_display_list == NULL || d->sprite_max_depth == 0) return;
 	// Skip timeline-placed NESTED children. The global-display_list guard above
 	// only catches ROOT timeline children; a sprite nested inside another sprite
@@ -8301,21 +11122,50 @@ static void render_attached_child(SWFAppContext* app_context, MovieClip* mc)
 	apply_as_transform(mc_local, mc, (u8)(1|2|4|8|16));
 	float mc_xform[16];
 	hit_test_mat4_multiply(mc_xform, parent_world, mc_local);
+	LOWQ_TSNAP_ATTACHED(d, mc_xform);   // s29 w2-lowq-tsnap
+	float att_cx[20];
+	u32 att_cx_slot = 0;
+	int att_has_cx = attached_mc_world_cxform(mc, att_cx, &att_cx_slot);
+	lga_enter(d);
 	compose_children(app_context, d->sprite_display_list,
-		d->sprite_max_depth, mc_xform, NULL, 0);
+		d->sprite_max_depth, mc_xform,
+		att_has_cx ? att_cx : NULL, att_cx_slot);
+	lga_leave(d);
 	// setMask maskee: dynamic clips with display-list content get the same
 	// stencil push/restore as timeline entries (mask defect B).
 	MovieClip* avm1_masker = (MovieClip*)actionAvm1MaskerForMC(mc);
 	u32 avm1_mask_saved_clip = 0;
 	if (avm1_masker != NULL)
 		avm1_mask_saved_clip = avm1_mask_push(app_context, avm1_masker);
+	actionRenderMCDrawingsInlineEntryCx(mc, drawing_render_cb, NULL,
+		att_has_cx ? att_cx_slot : 0);
 	render_display_list(app_context, d->sprite_display_list,
 		d->sprite_max_depth);
 	if (avm1_masker != NULL)
 		renderer_restore_clip(context, avm1_mask_saved_clip);
 }
 
-#if !defined(NO_GRAPHICS)
+#endif // !NO_GRAPHICS (compute_mc_world_xform / render_attached_child)
+
+// Stage-space matrix of an attached clip for the attached-button walk.
+// Graphics builds (browser + OFFSCREEN) share render_attached_child's
+// composition; NO_GRAPHICS has no compose pass, so it uses action.c's
+// MovieClip-property chain (the same one mc_get_local_mouse/hitTest use).
+static void btn_attached_world_xform(SWFAppContext* app_context, MovieClip* mc, float out[16])
+{
+#ifndef NO_GRAPHICS
+	float parent_world[16];
+	compute_mc_world_xform(app_context, mc->parent, parent_world);
+	float mc_local[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+	apply_as_transform(mc_local, mc, (u8)(1|2|4|8|16));
+	hit_test_mat4_multiply(out, parent_world, mc_local);
+#else
+	(void)app_context;
+	extern void actionMCStageMatrix16(MovieClip* mc, float out[16]);
+	actionMCStageMatrix16(mc, out);
+#endif
+}
+
 // Update DefineButton2 hover/press/release state for buttons that live inside
 // attachMovie'd / createEmptyMovieClip'd clips (child_mc_cache), which are NOT
 // in the root display_list and so are missed by ng_update_button_states' root
@@ -8327,6 +11177,26 @@ static void render_attached_child(SWFAppContext* app_context, MovieClip* mc)
 // topmost-button semantics stay consistent. (N's main menu — menuMC built via
 // gfx.CreateSprite = buffer.attachMovie — was entirely unreachable before this,
 // so its H/S/Q/N menu clicks were dead while keyboard worked.)
+// PICK key prefix of an attached clip: level prefix (0 = under _root, as
+// attached_sort_render_order), then the AS depth of every clip from the top of
+// the chain down to `mc` itself.
+static void btn_path_set_mc_chain(MovieClip* mc)
+{
+	int chain[BTN_PICK_PATH_MAX];
+	int len = 0;
+	const MovieClip* c = mc;
+	while (c != NULL && c != &root_movieclip && len < BTN_PICK_PATH_MAX - 1) {
+		chain[len++] = c->depth;
+		if (c->parent == NULL) break;   // a _levelN root
+		c = c->parent;
+	}
+	int level = (c == &root_movieclip || c == NULL) ? 0 : 1 + (c->depth + 16384);
+	if (level != 0 && len > 0) len--;  // the level root itself
+	g_btn_path_n = 0;
+	btn_path_push(level);
+	for (int k = len - 1; k >= 0; k--) btn_path_push(chain[k]);
+}
+
 static void ng_update_button_states_attached(SWFAppContext* app_context, int* found_hover)
 {
 	extern MovieClip* child_mc_cache[];
@@ -8357,23 +11227,34 @@ static void ng_update_button_states_attached(SWFAppContext* app_context, int* fo
 			if (!a->visible) { hidden_anc = 1; break; }
 		if (hidden_anc) continue;
 		// World transform of this attached clip (mirror render_attached_child).
-		float parent_world[16];
-		compute_mc_world_xform(app_context, mc->parent, parent_world);
-		float mc_local[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
-		apply_as_transform(mc_local, mc, (u8)(1|2|4|8|16));
 		float mc_xform[16];
-		hit_test_mat4_multiply(mc_xform, parent_world, mc_local);
+		btn_attached_world_xform(app_context, mc, mc_xform);
+		// The state-graphics repopulation skip (g_btn_attached_walk) works
+		// around browser-WASM's render_attached_child compose pass only; the
+		// CI modes repopulate like any other button.
+#if !defined(NO_GRAPHICS) && !defined(OFFSCREEN_RENDER)
 		g_btn_attached_walk = 1;
+#endif
+		// Two-phase pick: each attached clip is its own PICK unit (first hit
+		// in its top-down walk), keyed under the clip's depth chain.
+		int unit_hover = 0;
+		int* hover = (g_btn_phase == BTN_PHASE_PICK) ? &unit_hover : found_hover;
+		if (g_btn_phase == BTN_PHASE_PICK) btn_path_set_mc_chain(mc);
 		ng_update_button_states_in_dl(app_context, d->sprite_display_list,
-			d->sprite_max_depth, mc_xform, mc, d, found_hover);
+			d->sprite_max_depth, mc_xform, mc, d, hover);
+		g_btn_path_n = 0;
 		g_btn_attached_walk = 0;
 	}
 }
-#endif // !NO_GRAPHICS
-#endif
 
+size_t g_s27_root_frames_shown = 0; // s27 w1-timers-robustness prototype (tagDoInitActionFrameLate)
 void tagShowFrame(SWFAppContext* app_context)
 {
+	{
+		extern size_t current_frame;
+		if (g_current_movie_id == 0 && current_frame + 1 > g_s27_root_frames_shown)
+			g_s27_root_frames_shown = current_frame + 1;
+	}
 #if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
 	if (g_tag_skip_mode) return;
 	if (g_in_action_call) return;
@@ -8533,32 +11414,46 @@ void tagShowFrame(SWFAppContext* app_context)
 	// advance / draining LOAD while nested inside a CLIP_RELEASE handler
 	// corrupts global state used by getDisplayListJSON and other consumers.
 	if (catch_up_mode) return;
-	// Browser-WASM: tagShowFrame is the only sprite-advance pump in this
-	// build (unlike OFFSCREEN_RENDER, where swf.c's main tick loop runs
-	// the same defer+nested pattern). Without the nested pass, sprites
-	// parented to 1-frame containers never advance: advance_sprite_frames
-	// short-circuits at the 1-frame !just_allocated check and the inline
-	// recursion is skipped along with it. Key symptom: Pong stuck at
-	// preloader (sprite_9 inside 1-frame sprite_10). See
-	// SWFRecompDocs/status/2026-05-25-pong-browser-diagnosis.md.
-	{
-		extern int g_advance_defer_nested;
-		extern void advance_nested_sprite_frames(SWFAppContext* app_context);
-		g_advance_defer_nested = 1;
-		advance_sprite_frames(app_context);
-		g_advance_defer_nested = 0;
-		advance_nested_sprite_frames(app_context);
-		// Apply deferred gotoAndStop/Play navs on attachMovie'd clips (e.g.
-		// Doodle Jump platforms) and build their nested sprite sub-lists.
-		advance_attached_clip_frames(app_context);
-		// Play EXPLICITLY gotoAndPlay'd standalone attached clips forward one frame
-		// (coins' COLLECTED disappear, drones' prefire). Placement-tags-only +
-		// flag-gated + count-snapshot → safe (see advance_attached_clip_natural).
-		{
-			extern void advance_attached_clip_natural(SWFAppContext* app_context);
-			advance_attached_clip_natural(app_context);
-		}
+	// The scripts-only target replay of an inline root goto
+	// (ng_executeGotoCatchUp, g_tag_skip_mode=1) is no ShowFrame either: the
+	// calling tick's own tagShowFrame runs the per-tick tail once. The CI arm
+	// above returns the same way. s28 browser-root-goto.
+	if (g_tag_skip_mode) return;
+	// Browser-WASM eager placement init (s27 browser-eager-init). tagPlaceObject2
+	// now runs the CI placement path in this build too: ng_on_place_object2,
+	// the INIT/CONSTRUCT/REGISTER_CTOR/LOAD queue and the frame-0 eager build
+	// (catch_up_mode=1), so a frame-N script sees a frame-N sprite's children.
+	// This is the Phase-2 half the CI arm above runs: drain the clip-event
+	// queues, then process_sprite_needs_init (registerClass ctors, deferred
+	// goto-catch-up frame-0 scripts, sprite_initialized=1), then the late
+	// SCRIPT drain and the duplicateMovieClip onLoad drain, in the CI order.
+	// The sprites it built first advance next tick (swf.c's pre-frame-func
+	// advance), as in CI.
+	if (!g_goto_catchup_active) {
+		actionDrainActionQueueByKind(app_context, AQ_KIND_CLIP_INIT);
+		actionDrainActionQueueByKind(app_context, AQ_KIND_CLIP_CONSTRUCT);
+		actionDrainActionQueueByKind(app_context, AQ_KIND_REGISTER_CTOR);
 	}
+	if (!g_defer_sprite_init)
+	{
+		extern void ng_sync_root_display_obj(void);
+		ng_sync_root_display_obj();
+		MovieClip* _si_parent = (g_current_context != NULL) ? g_current_context : &root_movieclip;
+		process_sprite_needs_init(app_context, _si_parent);
+		actionDrainActionQueueByKind(app_context, AQ_KIND_SCRIPT);
+		ng_fire_pending_loads(app_context);
+		actionFlushPendingOnLoads(app_context);
+	}
+	// Timeline sprites are NOT advanced here (s27 browser-advance-order):
+	// swf.c's tick loop advances them before the root frame func, with the
+	// nested pass (Phase 3) after it, in every swf.c build -- the CI order.
+	// This used to be the browser's only sprite pump, so it ran after the root
+	// DoAction and root scripts read stale playheads from tick 2 on. The
+	// nested pass is still what advances sprites in 1-frame containers
+	// (Pong's sprite_9 inside sprite_10, 2026-05-25-pong-browser-diagnosis).
+	// (s28 browser-attached-goto: the deferred attached-clip goto pass that ran
+	// here is gone. An attachMovie'd clip's gotos run inline through
+	// ng_gotoFrameByMC, or in swf.c's ng_apply_pending_sprite_self_gotos, as in CI.)
 	// Upgrade sprite_initialized 1→2 so dispatch_enterframe_clip_actions
 	// fires from the next tick. tagPlaceObject2 in browser-WASM marks
 	// freshly-placed sprites as 1; this bump is the per-tick promotion
@@ -8574,21 +11469,6 @@ void tagShowFrame(SWFAppContext* app_context)
 		upgrade_attached_clip_initialized(app_context);
 	}
 #endif
-	// Browser-WASM: finalize any tagRemoveObject(2)'d entries that weren't
-	// reclaimed by a same-tick tagPlaceObject2(Ratio) BEFORE the AQ_KIND_LOAD
-	// drain. pending_remove was deferred at tagRemoveObject2 time to give
-	// Remove+Place pairs in re-running frame_funcs a chance to skip the
-	// invalidate+recreate churn. Anything still flagged here is a genuine
-	// removal — fire the invalidate + clear now so LOAD handlers don't bind
-	// to stale cached MCs. Concrete case: Doodle Jump gameplay frame_1 places
-	// a fresh "hero" at depth 4 (queues LOAD on AQ_KIND_LOAD) and removes the
-	// menu's "hero" at depth 9 (sets pending_remove). When LOAD drains,
-	// findOrCreateMovieClip("hero", root) would otherwise pick up the menu
-	// hero MC still in the cache, store `var score = 0` on it, and then
-	// (post-drain) the finalize walk would invalidate it — so the next
-	// tick's ENTER_FRAME dispatch creates a fresh hero MC with no score
-	// property, and `_root.score_txt.text = "" + score` produces "undefined".
-	finalize_pending_removes_recursive(app_context);
 	// Browser-WASM: drain deferred LOAD clip-actions queued onto
 	// AQ_KIND_LOAD at placement time. By now advance_sprite_frames has
 	// populated sprite children (e.g. button_txt inside Doodle Jump's
@@ -8609,6 +11489,25 @@ void tagShowFrame(SWFAppContext* app_context)
 	// (after event delivery), and per-mouse-event from input_events_deliver().
 #ifndef NO_GRAPHICS
 	{
+#ifndef OFFSCREEN_RENDER
+		// A press AND its release inside one tick (s27 browser-parked-frame,
+		// goal 3): the state machine below samples mouse.button_down, which
+		// already reads 0, so the button never saw a down state and
+		// on(press)/on(release) never fired (Pacman PLAY GAME on an instant
+		// click). Replay the tap as a down pass, then the normal (up) pass.
+		// swf.c latches the edges before it clears them; consumed here once.
+		extern int g_tick_mouse_clicked, g_tick_mouse_released;
+		const int _tick_tap = g_tick_mouse_clicked && g_tick_mouse_released
+		                      && !app_context->mouse.button_down;
+		const int _tick_edge = g_tick_mouse_clicked || g_tick_mouse_released;
+		g_tick_mouse_clicked = 0;
+		g_tick_mouse_released = 0;
+		if (_tick_tap) {
+			app_context->mouse.button_down = 1;
+			ng_update_button_states(app_context);
+			app_context->mouse.button_down = 0;
+		}
+#endif
 #ifdef __EMSCRIPTEN__
 		// Browser-WASM perf gate. The button-state hover walk
 		// (ng_update_button_states + _attached) recursively hit-tests interactive
@@ -8630,7 +11529,7 @@ void tagShowFrame(SWFAppContext* app_context)
 		int _cbtn = app_context->mouse.button_down;
 		int _mouse_changed = !s_pm_init || _cmx != s_pm_x || _cmy != s_pm_y ||
 		                     _cbtn != s_pm_btn || app_context->mouse.clicked ||
-		                     app_context->mouse.released;
+		                     app_context->mouse.released || _tick_edge;
 		s_pm_init = 1; s_pm_x = _cmx; s_pm_y = _cmy; s_pm_btn = _cbtn;
 		if (_mouse_changed) {
 			int any_hover = ng_update_button_states(app_context);
@@ -8742,11 +11641,10 @@ void tagShowFrame(SWFAppContext* app_context)
 		{
 			DisplayObject* obj = &display_list[i];
 			if (obj->char_id == 0) continue;
-			if (!obj->cx_overridden) continue;
 
 			// Build cxform from the runtime cx_* values and allocate a dynamic slot
 			float cx[20];
-			build_cxform_from_obj(cx, obj);
+			if (!root_entry_runtime_cxform(app_context, obj, cx)) continue;
 
 			u32 new_slot = g_next_dynamic_cxform_slot;
 			if (new_slot < g_cxform_slot_capacity) {
@@ -8769,6 +11667,8 @@ void tagShowFrame(SWFAppContext* app_context)
 	{
 		DisplayObject* obj = &display_list[i];
 		if (obj->char_id == 0) continue;
+		LOWQ_TSNAP_SEED_CLEAR();   // s29 w2-lowq-tsnap
+		if (obj->ng_under != NULL) ng_compose_root_under(app_context, obj);   // s28 SWF-5 keep-both
 
 		Character* ch = &dictionary[obj->char_id];
 		// cacheAsBitmap PixelSnapping::Always for a ROOT LEAF entry. Sprites
@@ -8780,6 +11680,8 @@ void tagShowFrame(SWFAppContext* app_context)
 		if (cab_snaps(obj) && ch->type != CHAR_TYPE_SPRITE
 		    && ch->type != CHAR_TYPE_BUTTON && ch->type != CHAR_TYPE_TEXT)
 			cab_snap_root_leaf(app_context, obj);
+		else if (!cab_snaps(obj))
+			LOWQ_TSNAP_ROOT_LEAF(app_context, obj);   // s29 w2-lowq-tsnap
 		if (ch->type == CHAR_TYPE_SPRITE)
 		{
 			if (obj->sprite_display_list != NULL)
@@ -8805,12 +11707,21 @@ void tagShowFrame(SWFAppContext* app_context)
 				// matrix has to be the one compose_children sees as the parent.
 				float cab_sprite_buf[16];
 				sprite_xform = cab_snap_world(obj, sprite_xform, cab_sprite_buf);
+				float tsnap_sprite_buf[16]; (void) tsnap_sprite_buf;
+				sprite_xform = LOWQ_TSNAP_WORLD(obj, sprite_xform, tsnap_sprite_buf);   // s29 w2-lowq-tsnap (no-op when cab snapped)
 				float seed_cx[20];
 				const float* seed = root_seed_cxform(app_context, obj, seed_cx)
 					? seed_cx : NULL;
+				// s27: a root LAYER sprite's alpha moves to its group composite.
+				const float* sub_cx = seed;
+				u32 sub_slot = obj->cxform_id;
+				float lga_cx[20];
+				lga_split_entry(obj, seed, lga_cx, &sub_cx, &sub_slot);
+				lga_enter(obj);
 				compose_children(app_context,
 					obj->sprite_display_list, obj->sprite_max_depth,
-					sprite_xform, seed, obj->cxform_id);
+					sprite_xform, sub_cx, sub_slot);
+				lga_leave(obj);
 			}
 		}
 		else if (ch->type == CHAR_TYPE_BUTTON)
@@ -8863,58 +11774,34 @@ void tagShowFrame(SWFAppContext* app_context)
 				}
 				float cab_btn_buf[16];
 				btn_xform = cab_snap_world(obj, btn_xform, cab_btn_buf);
+				float tsnap_btn_buf[16]; (void) tsnap_btn_buf;
+				btn_xform = LOWQ_TSNAP_WORLD(obj, btn_xform, tsnap_btn_buf);   // s29 w2-lowq-tsnap (no-op when cab snapped)
 				float seed_cx[20];
 				const float* seed = root_seed_cxform(app_context, obj, seed_cx)
 					? seed_cx : NULL;
+				lga_enter(obj);
 				compose_children(app_context,
 					obj->sprite_display_list, obj->sprite_max_depth,
 					btn_xform, seed, obj->cxform_id);
+				lga_leave(obj);
 			}
 		}
 		else if (ch->type == CHAR_TYPE_TEXT)
 		{
 			compose_root_text_instance(app_context, obj, ch);
 		}
-		else if (ch->type == CHAR_TYPE_MORPH_SHAPE)
+		else if ((ch->type == CHAR_TYPE_SHAPE || ch->type == CHAR_TYPE_MORPH_SHAPE)
+		         && obj_filter_routed(obj))
 		{
-			float t = (float)obj->ratio / 65535.0f;
-			size_t num_verts = ch->morph_start_size;
-
-			u32* start = (u32*)(app_context->shape_data + ch->morph_start_offset * 4 * sizeof(u32));
-			float* end = (float*)(app_context->morph_end_shape_data + ch->morph_end_offset * 2 * sizeof(float));
-			u32* scratch = (u32*)malloc(num_verts * 4 * sizeof(u32));
-
-			for (size_t v = 0; v < num_verts; v++)
-			{
-				float sx = *(float*)&start[v*4 + 0];
-				float sy = *(float*)&start[v*4 + 1];
-				float ex = end[v*2 + 0];
-				float ey = end[v*2 + 1];
-				float ix = sx + t * (ex - sx);
-				float iy = sy + t * (ey - sy);
-				scratch[v*4 + 0] = *(u32*)&ix;
-				scratch[v*4 + 1] = *(u32*)&iy;
-				scratch[v*4 + 2] = start[v*4 + 2];
-				scratch[v*4 + 3] = start[v*4 + 3];
-			}
-
-			renderer_update_vertices(context,
-				ch->morph_start_offset * 4 * sizeof(u32),
-				scratch, num_verts * 4 * sizeof(u32));
-			free(scratch);
-
-			for (size_t c = 0; c < ch->morph_color_count; c++)
-			{
-				float* sc = (float*)(app_context->color_data) + (ch->morph_color_start + c) * 4;
-				float* ec = (float*)(app_context->morph_end_color_data) + (ch->morph_end_color_start + c) * 4;
-				float interp[4];
-				for (int k = 0; k < 4; k++)
-					interp[k] = morph_lerp_color_u8(sc[k], ec[k], t);
-				renderer_update_colors(context,
-					(ch->morph_color_start + c) * 4 * sizeof(float),
-					interp, 4 * sizeof(float));
-			}
+			// s27 w2b: a root FILTERED shape's alpha row moves to its filter
+			// composite (lga_split_entry; the render arm reads the side table).
+			float seed_cx[20], lcx[20];
+			const float* lsub; u32 lslot;
+			if (root_seed_cxform(app_context, obj, seed_cx))
+				lga_split_entry(obj, seed_cx, lcx, &lsub, &lslot);
 		}
+		// CHAR_TYPE_MORPH_SHAPE: lerped per instance at draw time
+		// (draw_morph_instance), not into the shared vertex region here.
 	}
 
 	renderer_open_pass(context);
@@ -8944,6 +11831,8 @@ void tagShowFrame(SWFAppContext* app_context)
 	// loop below never visits, so it is flushed first.
 	actionBeginTextFieldDepthPass((int) max_depth);
 	tf_draw_at_root_depth(app_context, 0, (int) max_depth);
+	actionDrawingInlineReset();
+	actionRenderMCDrawingsInline(actionGetRootMC(), drawing_render_cb, NULL);
 
 	for (size_t i = 1; i <= max_depth; ++i)
 	{
@@ -8963,6 +11852,7 @@ void tagShowFrame(SWFAppContext* app_context)
 		{
 			continue;
 		}
+		if (obj->ng_under != NULL) render_display_list(app_context, obj->ng_under, 0);   // s28 SWF-5 keep-both (behind)
 
 		// AVM1 setMask pairing (mask defect B) — see render_display_list.
 		MovieClip* avm1_masker = NULL;
@@ -9028,10 +11918,11 @@ void tagShowFrame(SWFAppContext* app_context)
 
 		// Alpha (11) / Erase (12) with no Layer above them are IGNORED by Flash;
 		// see the matching comment in the stage display loop.
-		int blend_skip = (obj->blend_mode == 11 || obj->blend_mode == 12);
+		int blend_skip = (obj->blend_mode == 11 || obj->blend_mode == 12)
+			&& g_layer_group_depth == 0;
 		// Non-trivial blend modes render into their own layer and composite once.
-		int blend_layered = !blend_skip && obj->filter_type == 0
-			&& renderer_blend_mode_is_layered(context, obj->blend_mode);
+		int blend_layered = !blend_skip && !obj_filter_routed(obj)
+			&& renderer_blend_mode_is_layered(context, lga_group_mode(obj));   // s27 w2b
 
 		// setMask maskee: push the masker's geometry as this entry's stencil.
 		// opaqueBackground: painted under this entry and OUTSIDE its own
@@ -9054,14 +11945,17 @@ void tagShowFrame(SWFAppContext* app_context)
 			renderer_suspend_pass(context);
 			renderer_capture_backdrop(context, obj->blend_mode);
 			renderer_begin_offscreen_pass(context);
+			if (obj->blend_mode == 2) g_layer_group_depth++;
 			render_single_object(app_context, obj);
+			if (obj->blend_mode == 2) g_layer_group_depth--;
 			renderer_end_offscreen_pass(context);
 			renderer_resume_pass(context);
-			renderer_composite_blend(context, obj->blend_mode,
+			lga_set_for_entry(obj);   // s27 transparency group (w2b: every mode)
+			renderer_composite_blend(context, lga_group_mode(obj),
 				active_clip_depth > 0 ? 1 : 0);
 		}
 		// Check if this object has a visual filter
-		else if (obj->filter_type != 0)
+		else if (obj_filter_routed(obj))
 		{
 			render_filtered_root_entry(app_context, obj, (int) i, (int) max_depth);
 
@@ -9109,6 +12003,9 @@ void tagShowFrame(SWFAppContext* app_context)
 	{
 		renderer_end_clip(context);
 	}
+	// s27 w2-holder-drawing-full: fields nested in the LAST root-depth sprite
+	// (tf_nested_anchor_depth's post-walk window), under all attached content.
+	tf_draw_at_root_depth(app_context, (int) max_depth + 1, (int) max_depth);
 
 	// --- Render root-attached MovieClips (attachMovie with parent=_root) ---
 	// These live in child_mc_cache, not display_list — the dense, pointer-
@@ -9119,16 +12016,20 @@ void tagShowFrame(SWFAppContext* app_context)
 	{
 		extern MovieClip* child_mc_cache[];
 		extern int child_mc_count;
+		// Gather in cache order, then draw in depth order
+		// (attached_sort_render_order). Falls back to cache order on OOM.
+		MovieClip** order = attached_pass_list(child_mc_count);
+		int order_n = 0;
 		for (int i = 0; i < child_mc_count; i++) {
 			MovieClip* mc = child_mc_cache[i];
 			if (mc == NULL) continue;
 			if (mc->depth == INT_MIN) continue;            // removed
 #ifdef OFFSCREEN_RENDER
-			// Graphics-native / headless keep the original root-only behavior
-			// (trace-based suites; rendering non-root attaches here is a
-			// browser-WASM-only feature, kept out of these modes to stay
-			// byte-identical). Browser-WASM falls through to the general path.
-			if (mc->parent != &root_movieclip) continue;
+			// Graphics-native: root-attached clips, plus nested attaches that
+			// have no attach_registration alias in a parent sprite_display_list
+			// (offscreen_attached_pass_member; aliased ones are drawn by their
+			// parent's recursion). Browser-WASM falls through to the general path.
+			if (!offscreen_attached_pass_member(mc)) continue;
 #else
 			// Clips parented to a timeline object were already drawn at their
 			// parent's depth by the interleave in the main render loop above.
@@ -9137,7 +12038,18 @@ void tagShowFrame(SWFAppContext* app_context)
 			// correctly layer above all timeline content.
 			if (attached_parent_dl_index(mc) >= 0) continue;
 #endif
-			render_attached_child(app_context, mc);
+			if (order != NULL) order[order_n++] = mc;
+			else render_attached_child(app_context, mc);
+		}
+		if (order != NULL) {
+			attached_sort_render_order(order, order_n);
+			// s27 w2-holder-drawing-full: each clip's anchored text fields
+			// follow it (tf_draw_for_attached_unit).
+			actionTextFieldAnchorsBuild((void**) order, order_n);
+			for (int i = 0; i < order_n; i++) {
+				render_attached_child(app_context, order[i]);
+				tf_draw_for_attached_unit(app_context, order[i]);
+			}
 		}
 	}
 
@@ -10069,7 +12981,6 @@ static void fire_eager_constructors(SWFAppContext* app_context, DisplayObject* d
 	}
 }
 
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
 // Phase 4 of ACTION_QUEUE_PLAN: CLIP_EVENT_INITIALIZE handlers are routed
 // through the unified ActionQueue at AQ_PRIORITY_INITIALIZE / AQ_KIND_CLIP_INIT.
 //
@@ -10286,7 +13197,6 @@ static void queue_register_ctor(SWFAppContext* app_context, size_t depth, size_t
 	                      AQ_KIND_REGISTER_CTOR);
 }
 
-#endif // close NO_GRAPHICS||OFFSCREEN_RENDER gate around queue_register_ctor
 
 // Phase 7a: CLIP_EVENT_LOAD clip-action enqueue. Queued at placement time in
 // tagPlaceObject2 / tagPlaceObject2Ratio (before eager init so this sprite's
@@ -10330,6 +13240,7 @@ static void aq_dispatch_clip_load(SWFAppContext* app_context, void* user)
 		MovieClip* mc = actionFindOrCreateMovieClip(
 			app_context, pcl->obj->instance_name, parent);
 		if (mc) actionSetCurrentContext(mc);
+		sync_sprite_counters_pre_init(pcl->obj, mc);
 	}
 	pcl->action(app_context);
 	actionSetCurrentContext(saved_ctx);
@@ -10418,10 +13329,16 @@ void ng_queue_placement_clip_events(SWFAppContext* app_context, size_t depth)
 	actionDrainActionQueueByKind(app_context, AQ_KIND_CLIP_CONSTRUCT);
 }
 
+#endif
+
 // Public wrapper: queue UNLOAD clip-action callbacks for a slot, mirroring
 // the tagRemoveObject2 path. Used by AS-side removeMovieClip / actionRemoveSprite
 // on clones so clip-action UNLOAD fires the same as a tag-stream RemoveObject2
 // would. Caller is responsible for clearing the display_list slot afterward.
+// Every build since s30 browser-pending-finalize (the browser had a no-op stub
+// in graphics_stubs.c, so a swapDepths'd + removeMovieClip'd timeline clip
+// never ran its onClipEvent(unload); regression/
+// avm1_swapdepths_remove_clipevent_unload).
 void ng_queue_slot_unload_events(SWFAppContext* app_context, size_t depth, MovieClip* mc)
 {
 	if (depth > max_depth) return;
@@ -10439,7 +13356,6 @@ void ng_queue_slot_unload_events(SWFAppContext* app_context, size_t depth, Movie
 				display_list[depth].clip_actions[a].action, mc);
 	}
 }
-#endif
 
 #if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
 // Script-only (Phase 2) PlaceObject: placement already happened in Phase 1, so
@@ -10474,74 +13390,138 @@ static void ng_script_only_place(SWFAppContext* app_context, size_t depth, size_
 }
 #endif
 
-void tagPlaceObject2(SWFAppContext* app_context, size_t depth, size_t char_id, u32 transform_id, u32 cxform_id, u16 clip_depth, u8 is_replace)
+// s28 w2-occupied-depth: Flash's SWF <= 5 keep-both rule for a PlaceObject
+// (Move=0, HasCharacter=1) onto an occupied depth.
+//
+// Measured on FP32 (direct pinned) with gnash misc-ming place_object_test
+// (SWF 5): both objects stay, the NEWCOMER goes BEHIND the occupant, both are
+// addressable by name and report the same getDepth() (`#passed: 7`). The same
+// SWF with only the header version byte patched to 6/7/8/10 refuses the
+// newcomer (`#passed: 3 #failed: 4`), which is the Ruffle/our SWF6+ path
+// below. Flash never prints Ruffle's "Failed to place object" log line.
+//
+// Mechanism (an "under chain", not a sub-depth key): display_list is a dense
+// array keyed by depth, which every walk (render, advance, name lookup,
+// remove, swapDepths) indexes directly, so a fractional sub-depth would have
+// to be taught to all of them. Instead the newcomer is built by the ORDINARY
+// fresh-place path (so naming, MC creation, eager sprite init and the
+// child list all come from the code every other placement uses) with the
+// occupant parked aside, then moved into a standalone heap DisplayObject
+// chained off the occupant's `ng_under` and the occupant is restored. The
+// render walks (render_display_list + the two root loops) draw the chain
+// behind the occupant, and compose_children / ng_compose_root_under compose
+// it as a sibling under the same parent. Semantics on the pair:
+//   - the occupant keeps the depth slot: getInstanceAtDepth / swapDepths /
+//     a later Move=1 modify / RemoveObject act on it; removing it drops the
+//     whole depth (clear_display_entry clears the chain);
+//   - the newcomer's MovieClip keeps its name and AS depth (getDepth() ==
+//     the occupant's) and points at the heap entry (this loop).
+// Not modelled (no corpus row exercises them; Flash unpinned): hit-testing
+// the under entry, advancing a multi-frame under sprite's timeline, and
+// depth-keyed queued events (clip LOAD / registerClass ctor) for the
+// newcomer, which resolve through display_list[depth] to the occupant.
+static int ng_keep_both_applies(void)
 {
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
-	if (g_tag_skip_mode) return;
-#endif
-	ng_ensureDisplayListSize(app_context, depth);
+	extern int g_swf_version;
+	return g_swf_version > 0 && g_swf_version <= 5;
+}
 
-#if !defined(NO_GRAPHICS) && !defined(OFFSCREEN_RENDER)
-	// Browser-WASM: consume any deferred pending_remove from a same-tick
-	// tagRemoveObject(2) at this depth.
-	//  * Same char_id  -> reclaim the cached MC by running a modify-style
-	//    update inline (mirrors line ~5528's modify-detect for sprites,
-	//    extended to textfields/buttons which the existing gate skips via
-	//    its `sprite_display_list != NULL` requirement). Also refresh any
-	//    textfield variable binding so a bound TF re-reads its AS variable
-	//    on every same-(char, depth) re-placement — without this the TF
-	//    would stick on whatever value was set the first time it was
-	//    placed.
-	//  * Different char_id -> fire the deferred invalidate + clear now, then
-	//    fall through to the fresh-place path so a new MC is constructed.
-	if (display_list[depth].pending_remove)
+static void ng_place_under_park(size_t depth, DisplayObject* parked)
+{
+	*parked = display_list[depth];
+	memset(&display_list[depth], 0, sizeof(DisplayObject));
+}
+
+static void ng_place_under_restore(SWFAppContext* app_context, size_t depth,
+                                   const DisplayObject* parked)
+{
+	extern MovieClip root_movieclip;
+	DisplayObject* slot = &display_list[depth];
+	DisplayObject* under = NULL;
+	if (slot->char_id != 0)
 	{
-		display_list[depth].pending_remove = 0;
-		if (display_list[depth].char_id != 0
-		    && display_list[depth].char_id == char_id)
+		// Finish the newcomer's init now, while it still owns the slot: the
+		// ShowFrame init pass walks display_list and would never reach the
+		// heap entry.
+		if (slot->sprite_needs_init)
 		{
-			// transform_id==0 = no matrix in this move tag (recompiler sentinel,
-			// swf.cpp:3611) → keep the existing matrix (Flash semantics).
-			if (transform_id != 0 && !display_list[depth].transformed_by_script) {
-				display_list[depth].transform_id = transform_id;
-				ng_cache_transform(&display_list[depth], transform_id);
-			}
-			if (!display_list[depth].cx_overridden && !display_list[depth].transformed_by_script) {
-				display_list[depth].cxform_id = ng_rebaseCxformId(cxform_id);
-				display_list[depth].has_cxform = (cxform_id != 0) ? 1 : 0;
-				init_cx_fields(&display_list[depth]);
-			}
-			if (clip_depth != 0) display_list[depth].clip_depth = clip_depth;
-			display_list[depth].placed_at_frame = current_frame;
-			display_list[depth].place_gen = g_place_gen;
-			if (depth > max_depth) max_depth = depth;
-			// Modify-path discards any pending instance_name / clip_actions
-			// (Ruffle apply_place_object behaviour).
-			g_pending_clip_actions = NULL;
-			g_pending_clip_action_count = 0;
-			g_pending_instance_name = NULL;
-			// Refresh textfield variable binding so bound TFs re-read their
-			// AS variable on every same-(char, depth) re-placement.
+			MovieClip* parent = g_current_context ? g_current_context : &root_movieclip;
+			process_sprite_init_at_depth(app_context, parent, depth);
+			slot = &display_list[depth];
+		}
+		under = (DisplayObject*) malloc(sizeof(DisplayObject));
+		if (under != NULL)
+		{
+			*under = *slot;
+			under->ng_under = NULL;
+			under->ng_is_under = 1;
+			// An unnamed newcomer's MC is keyed "__anon_depth_N__", the same
+			// key as an unnamed occupant's; rebinding that would steal the
+			// occupant's MC, so only a distinctly named newcomer is rebound.
+			if (under->instance_name != NULL
+			    && (parked->instance_name == NULL
+			        || strcmp(under->instance_name, parked->instance_name) != 0))
 			{
-				int _tf_idx = ng_find_textfield(char_id);
-				if (_tf_idx >= 0 && display_list[depth].instance_name != NULL)
-				{
-					extern MovieClip root_movieclip;
-					MovieClip* _tf_mc = actionFindOrCreateMovieClip(app_context,
-						display_list[depth].instance_name, &root_movieclip);
-					if (_tf_mc != NULL)
-						actionTryBindTextFieldVariable(app_context, _tf_mc, /*set_initial_value=*/1);
+				extern MovieClip* child_mc_cache[];
+				extern int child_mc_count;
+				for (int ci = 0; ci < child_mc_count; ci++) {
+					MovieClip* m = child_mc_cache[ci];
+					if (m == NULL || m->depth == INT_MIN) continue;
+					if (m->display_obj != (void*) slot) continue;
+					if (strcmp(m->name, under->instance_name) != 0) continue;
+					m->display_obj = (void*) under;
 				}
 			}
-			return;
-		}
-		if (display_list[depth].char_id != 0)
-		{
-			invalidate_mc_for_dl_entry(app_context, &display_list[depth]);
-			clear_display_entry(app_context, depth);
 		}
 	}
-#endif
+	display_list[depth] = *parked;
+	if (under != NULL)
+	{
+		DisplayObject** tail = &display_list[depth].ng_under;
+		while (*tail != NULL) tail = &(*tail)->ng_under;
+		*tail = under;
+	}
+}
+
+// Name lookup into the current list's SWF-5 keep-both chains (the
+// display_list slot scans never see them). Returns the lowest-depth match;
+// *out_scriptable mirrors ng_isScriptableAtDepth for the entry (sprite, button,
+// edit text, video), else the name aliases the parent like a named shape.
+DisplayObject* ng_findUnderEntryByName(const char* name, int* out_scriptable)
+{
+	extern int ng_find_button(size_t char_id);
+	extern int ng_find_textfield(size_t char_id);
+	extern int ng_find_video(size_t char_id);
+	if (out_scriptable != NULL) *out_scriptable = 0;
+	if (name == NULL || display_list == NULL) return NULL;
+	for (size_t d = 0; d <= max_depth; d++)
+	{
+		if (display_list[d].char_id == 0) continue;
+		for (DisplayObject* u = display_list[d].ng_under; u != NULL; u = u->ng_under)
+		{
+			if (u->char_id == 0 || u->instance_name == NULL) continue;
+			if (!swf_name_match(u->instance_name, name)) continue;
+			if (out_scriptable != NULL)
+				*out_scriptable = (dictionary[u->char_id].type == CHAR_TYPE_SPRITE)
+					|| ng_find_button(u->char_id)
+					|| (ng_find_textfield(u->char_id) >= 0)
+					|| ng_find_video(u->char_id);
+			return u;
+		}
+	}
+	return NULL;
+}
+
+void tagPlaceObject2(SWFAppContext* app_context, size_t depth, size_t char_id, u32 transform_id, u32 cxform_id, u16 clip_depth, u8 is_replace)
+{
+	// g_tag_skip_mode (a goto's scripts-only target replay): every build since s28
+	// browser-root-goto (the browser root gotos run ng_executeGotoCatchUp).
+	if (g_tag_skip_mode) {
+		ng_goto_inline_place_hook(app_context, depth);
+		return;
+	}
+	ng_ensureDisplayListSize(app_context, depth);
+
 
 #if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
 	// In script_only_mode (Phase 2), placement is already done from Phase 1 — skip entirely.
@@ -10679,12 +13659,38 @@ void tagPlaceObject2(SWFAppContext* app_context, size_t depth, size_t char_id, u
 	    && !g_loopback_replay
 	    && !catch_up_backward)
 	{
-		// Match Ruffle's avm_warning on a refused Place (and the existing
-		// same-frame check at ~line 5362, which this earlier-firing gate would
-		// otherwise mask — e.g. avm1/placeobject_occupied_depth expects two
-		// such lines on stdout).
-		if (!g_nested_loopback_quiet)
+		// Browser-WASM natural sprite wrap (advance_sprite_frames raises
+		// g_nested_loopback_quiet around the frame-0 replay; the CI builds use
+		// g_loopback_replay, which skips this gate): refusing frame 0's same-char
+		// re-place of a surviving child IS the survives_rewind outcome, not
+		// Ruffle's/Flash's occupied-depth warning — refuse silently, and never
+		// keep-both (that would stack a duplicate every loop). The guard was
+		// lost in 613c0f100's restructure (s30 browser-attach-child-early).
+		if (g_nested_loopback_quiet)
+		{
+			g_pending_clip_actions = NULL;
+			g_pending_clip_action_count = 0;
+			g_pending_instance_name = NULL;
+			return;
+		}
+		// SWF <= 5: Flash keeps both (newcomer behind). See
+		// ng_place_under_restore.
+		if (ng_keep_both_applies())
+		{
+			// SWF <= 5 keeps both, but FP32 (ErrorReporting) still prints
+			// the warning (s28 coordinator capture, place_object_test.logwarn).
 			printf("Warning: Failed to place object at depth %zu.\n", depth);
+			DisplayObject parked;
+			ng_place_under_park(depth, &parked);
+			tagPlaceObject2(app_context, depth, char_id, transform_id, cxform_id, clip_depth, is_replace);
+			ng_place_under_restore(app_context, depth, &parked);
+			return;
+		}
+		// SWF >= 6: refuse the newcomer. Flash's debug player prints this
+		// warning under ErrorReportingEnable (the corpus convention: FP32
+		// --log-warnings == avm1/placeobject_occupied_depth's golden; gnash
+		// goldens were captured without it and grade with log_warnings=false).
+		printf("Warning: Failed to place object at depth %zu.\n", depth);
 		g_pending_clip_actions = NULL;
 		g_pending_clip_action_count = 0;
 		g_pending_instance_name = NULL;
@@ -11232,6 +14238,8 @@ void tagPlaceObject2(SWFAppContext* app_context, size_t depth, size_t char_id, u
 	// tagSetFilter) re-links it. Clearing here stops a re-placed depth from
 	// inheriting the previous occupant's list.
 	display_list[depth].filter_chain = NULL;
+	display_list[depth].cm_live = 0;
+	display_list[depth].cm_folded = 0;
 	display_list[depth].depth_swapped = 0;
 	display_list[depth].attach_registration = 0;
 	// Restore persistent button state if the same character is being re-placed
@@ -11284,51 +14292,6 @@ void tagPlaceObject2(SWFAppContext* app_context, size_t depth, size_t char_id, u
 		g_pending_clip_action_count = 0;
 	}
 
-#if !defined(NO_GRAPHICS) && !defined(OFFSCREEN_RENDER)
-	// Browser-WASM: ng_on_place_object2 (which assigns auto-instance names
-	// to unnamed scriptable placements) is gated and doesn't fire here, so
-	// handle that subset inline so queue_clip_load_events can find the
-	// entry by name. Mirrors ng_on_place_object2 lines 705-720.
-	if (display_list[depth].instance_name == NULL
-	    && display_list[depth].char_id != 0) {
-		size_t _ainame_cid = display_list[depth].char_id;
-		int _ainame_is_sprite = (_ainame_cid < INITIAL_DICTIONARY_CAPACITY
-		                         && dictionary[_ainame_cid].type == CHAR_TYPE_SPRITE);
-		int _ainame_is_button = ng_find_button(_ainame_cid);
-		int _ainame_is_tf     = (ng_find_textfield(_ainame_cid) >= 0);
-		if (_ainame_is_sprite || _ainame_is_button || _ainame_is_tf) {
-			char _ainame_buf[32];
-			snprintf(_ainame_buf, sizeof(_ainame_buf), "instance%u",
-			         ng_increment_auto_instance_counter());
-			display_list[depth].instance_name = strdup(_ainame_buf);
-			display_list[depth].instance_name_owned = 1;
-		}
-	}
-	// Browser-WASM: mark sprite as initialized so dispatch_enterframe_clip_actions
-	// will start firing CLIP_EVENT_ENTER_FRAME on the next tick (after
-	// upgrade_sprite_initialized in tagShowFrame bumps 1→2). Without this,
-	// sprite_initialized stays at 0 (process_sprite_needs_init is a stub in
-	// browser-WASM) and EnterFrame handlers — including the hero's physics
-	// in Doodle Jump — never run.
-	if (display_list[depth].char_id != 0
-	    && display_list[depth].char_id < INITIAL_DICTIONARY_CAPACITY
-	    && dictionary[display_list[depth].char_id].type == CHAR_TYPE_SPRITE
-	    && display_list[depth].sprite_initialized == 0) {
-		display_list[depth].sprite_initialized = 1;
-	}
-	// Browser-WASM: queue LOAD clip-actions on AQ_KIND_LOAD so they
-	// drain AFTER tagShowFrame's advance_sprite_frames has populated
-	// sprite children. Without this deferral the LOAD handler runs
-	// during actionDrainAllInPriorityOrder (before tagShowFrame), and
-	// scripts like Doodle Jump's `this.button_txt.text = "scores"` see
-	// no `button_txt` child yet and silently no-op — buttons keep their
-	// static placeholder text. AQ_KIND_LOAD is NOT touched by the
-	// in-frame actionDrainAllInPriorityOrder so the entries persist
-	// until tagShowFrame's explicit drain.
-	queue_clip_load_events_kind(app_context, depth, AQ_KIND_LOAD);
-#endif
-
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
 	ng_on_place_object2(app_context, depth, char_id);
 
 	// Queue CLIP_EVENT_INITIALIZE / CLIP_EVENT_CONSTRUCT handlers and the
@@ -11475,17 +14438,14 @@ void tagPlaceObject2(SWFAppContext* app_context, size_t depth, size_t char_id, u
 	// then every REGISTER_CTOR), instead of the per-sprite serial pattern
 	// the per-placement drain produced.
 
-#else
-	(void)app_context;
-#endif
 }
 
 void tagPlaceObject2WithClipActions(SWFAppContext* app_context, size_t depth, size_t char_id,
     u32 transform_id, u32 cxform_id, u16 clip_depth, ClipAction* clip_actions, size_t clip_action_count, u8 is_replace)
 {
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
-	if (g_tag_skip_mode) return;
-#endif
+	// g_tag_skip_mode (a goto's scripts-only target replay): every build since s28
+	// browser-root-goto (the browser root gotos run ng_executeGotoCatchUp).
+	if (g_tag_skip_mode) { ng_goto_inline_place_hook(app_context, depth); return; }
 	// Set pending so tagPlaceObject2 attaches them before eager init
 	g_pending_clip_actions = clip_actions;
 	g_pending_clip_action_count = clip_action_count;
@@ -11509,8 +14469,10 @@ void tagSetClipActions(SWFAppContext* app_context, size_t depth, ClipAction* cli
 void tagPlaceObject2Ratio(SWFAppContext* app_context, size_t depth, size_t char_id,
     u32 transform_id, u32 cxform_id, u16 clip_depth, u16 ratio, u8 is_replace)
 {
+	// g_tag_skip_mode (a goto's scripts-only target replay): every build since s28
+	// browser-root-goto (the browser root gotos run ng_executeGotoCatchUp).
+	if (g_tag_skip_mode) { ng_goto_inline_place_hook(app_context, depth); return; }
 #if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
-	if (g_tag_skip_mode) return;
 	// Same Phase-2 contract as tagPlaceObject2: placement is already done.
 	// Without this a script-only replay RE-PLACED the child from scratch
 	// (tagSetInstanceName is a script-only no-op, so it lost its name, and its
@@ -11522,38 +14484,54 @@ void tagPlaceObject2Ratio(SWFAppContext* app_context, size_t depth, size_t char_
 #endif
 	ng_ensureDisplayListSize(app_context, depth);
 
-#if !defined(NO_GRAPHICS) && !defined(OFFSCREEN_RENDER)
-	// Browser-WASM: consume any deferred pending_remove from a same-tick
-	// tagRemoveObject(2) at this depth. Different (char_id, ratio) -> fire
-	// the deferred invalidate + clear now and fall through to fresh-place.
-	// Same (char_id, ratio) -> fall through; the existing modify-detect
-	// below reuses the cached MC, closing the leak for Doodle Jump
-	// gameplay frame_1 depth 2 'container' (the canonical case:
-	// tagRemoveObject2(2) + tagSetInstanceName(2, "container") +
-	// tagPlaceObject2Ratio(2, 25, ..., ratio=1, ...) repeated each tick
-	// while frame is stopped).
-	if (display_list[depth].pending_remove)
-	{
-		display_list[depth].pending_remove = 0;
-		if (display_list[depth].char_id != 0
-		    && (display_list[depth].char_id != char_id
-		        || display_list[depth].ratio != ratio))
-		{
-			invalidate_mc_for_dl_entry(app_context, &display_list[depth]);
-			clear_display_entry(app_context, depth);
-		}
-	}
-#endif
 
 	// Phase 3: Refuse Place (move=0, has_character=1) of a DIFFERENT character on
 	// an already-occupied depth. See tagPlaceObject2 for full rationale.
+	//
+	// s28 w2-occupied-depth: also the SAME character re-placed from a later
+	// frame's tag stream, mirroring tagPlaceObject2's
+	// ng_same_char_forward_replace (with its replay guards, which this gate
+	// otherwise lacks). gnash misc-ming place_object_test2 frame 4: a
+	// ratio-carrying Move=0 Place of the occupant's own char 4 as
+	// "static_mc4" at depth 3 — FP32 and Ruffle both refuse it (static_mc1
+	// survives, static_mc4 stays undefined); we used to fall through and
+	// rename the occupant.
 	extern int ng_depth_has_pending_finalize(size_t);
+	extern int g_loopback_replay;
+	extern int catch_up_backward;
+	int ng_ratio_same_char_forward =
+	    (display_list[depth].char_id == char_id
+	     && display_list[depth].place_gen != g_place_gen
+	     && display_list[depth].placed_at_frame < current_frame
+	     && !catch_up_mode && !g_loopback_replay && !catch_up_backward);
 	if (char_id != 0 && !is_replace
 	    && display_list[depth].char_id != 0
-	    && display_list[depth].char_id != char_id
+	    && (display_list[depth].char_id != char_id || ng_ratio_same_char_forward)
 	    && display_list[depth].placed_at_frame <= current_frame
 	    && !ng_depth_has_pending_finalize(depth))
 	{
+		// Browser-WASM natural sprite wrap: silent refusal, see tagPlaceObject2.
+		if (g_nested_loopback_quiet)
+		{
+			g_pending_clip_actions = NULL;
+			g_pending_clip_action_count = 0;
+			g_pending_instance_name = NULL;
+			return;
+		}
+		// SWF <= 5 keep-both (see ng_place_under_restore). This gate lacks
+		// tagPlaceObject2's replay guards, so keep-both additionally requires
+		// a forward (non-replay) execution; a replay keeps the old refusal.
+		if (ng_keep_both_applies() && !g_loopback_replay && !catch_up_backward)
+		{
+			// SWF <= 5 keeps both, but FP32 (ErrorReporting) still prints
+			// the warning (s28 coordinator capture, place_object_test.logwarn).
+			printf("Warning: Failed to place object at depth %zu.\n", depth);
+			DisplayObject parked;
+			ng_place_under_park(depth, &parked);
+			tagPlaceObject2Ratio(app_context, depth, char_id, transform_id, cxform_id, clip_depth, ratio, is_replace);
+			ng_place_under_restore(app_context, depth, &parked);
+			return;
+		}
 		printf("Warning: Failed to place object at depth %zu.\n", depth);
 		g_pending_clip_actions = NULL;
 		g_pending_clip_action_count = 0;
@@ -11608,7 +14586,15 @@ void tagPlaceObject2Ratio(SWFAppContext* app_context, size_t depth, size_t char_
 		extern int catch_up_backward;
 		extern int catch_up_mode;
 		extern size_t catch_up_target;
-		if (catch_up_backward && display_list[depth].char_id != 0)
+		// g_loopback_replay: the natural loop wrap of a nested/attached
+		// sprite (ng_advance_sprite_playhead raises it around the frame-0
+		// replay). Without it a Ratio re-place of a surviving same-char,
+		// same-ratio child fell through to a full fresh placement and the
+		// child's frame 1 ran a second time (s25 L4,
+		// regression/avm1_attached_clip_tagorder_ratio). Same rule as
+		// tagPlaceObject2's survives_rewind block.
+		extern int g_loopback_replay;
+		if ((catch_up_backward || g_loopback_replay) && display_list[depth].char_id != 0)
 		{
 			// Ruffle survives_rewind: for MovieClip, only ratio_equals is
 			// required; other types additionally need id_equals. See the
@@ -11823,6 +14809,8 @@ void tagPlaceObject2Ratio(SWFAppContext* app_context, size_t depth, size_t char_
 	// tagSetFilter) re-links it. Clearing here stops a re-placed depth from
 	// inheriting the previous occupant's list.
 	display_list[depth].filter_chain = NULL;
+	display_list[depth].cm_live = 0;
+	display_list[depth].cm_folded = 0;
 	display_list[depth].depth_swapped = 0;
 	display_list[depth].attach_registration = 0;
 	// Restore persistent button state if the same character is being re-placed
@@ -11869,37 +14857,6 @@ void tagPlaceObject2Ratio(SWFAppContext* app_context, size_t depth, size_t char_
 		g_pending_clip_action_count = 0;
 	}
 
-#if !defined(NO_GRAPHICS) && !defined(OFFSCREEN_RENDER)
-	// Browser-WASM: inline auto-instance-name for unnamed scriptable
-	// placements (mirrors ng_on_place_object2). See tagPlaceObject2 above.
-	if (display_list[depth].instance_name == NULL
-	    && display_list[depth].char_id != 0) {
-		size_t _ainame_cid = display_list[depth].char_id;
-		int _ainame_is_sprite = (_ainame_cid < INITIAL_DICTIONARY_CAPACITY
-		                         && dictionary[_ainame_cid].type == CHAR_TYPE_SPRITE);
-		int _ainame_is_button = ng_find_button(_ainame_cid);
-		int _ainame_is_tf     = (ng_find_textfield(_ainame_cid) >= 0);
-		if (_ainame_is_sprite || _ainame_is_button || _ainame_is_tf) {
-			char _ainame_buf[32];
-			snprintf(_ainame_buf, sizeof(_ainame_buf), "instance%u",
-			         ng_increment_auto_instance_counter());
-			display_list[depth].instance_name = strdup(_ainame_buf);
-			display_list[depth].instance_name_owned = 1;
-		}
-	}
-	// Mark sprite_initialized=1 so EnterFrame fires next tick. See tagPlaceObject2.
-	if (display_list[depth].char_id != 0
-	    && display_list[depth].char_id < INITIAL_DICTIONARY_CAPACITY
-	    && dictionary[display_list[depth].char_id].type == CHAR_TYPE_SPRITE
-	    && display_list[depth].sprite_initialized == 0) {
-		display_list[depth].sprite_initialized = 1;
-	}
-	// Browser-WASM: queue LOAD on AQ_KIND_LOAD so it drains after sprite
-	// children are populated. See tagPlaceObject2 above.
-	queue_clip_load_events_kind(app_context, depth, AQ_KIND_LOAD);
-#endif
-
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
 	ng_on_place_object2(app_context, depth, char_id);
 
 	// Queue INIT/CONSTRUCT/REGISTER_CTOR on the unified ActionQueue (same
@@ -12028,17 +14985,14 @@ void tagPlaceObject2Ratio(SWFAppContext* app_context, size_t depth, size_t char_
 	// Phase 2 of CLIP_EVENT_ROUND_DISPATCH: per-placement drain removed.
 	// See tagPlaceObject2 for the rationale.
 
-#else
-	(void)app_context;
-#endif
 }
 
 void tagPlaceObject2RatioWithClipActions(SWFAppContext* app_context, size_t depth, size_t char_id,
     u32 transform_id, u32 cxform_id, u16 clip_depth, u16 ratio, ClipAction* clip_actions, size_t clip_action_count, u8 is_replace)
 {
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
-	if (g_tag_skip_mode) return;
-#endif
+	// g_tag_skip_mode (a goto's scripts-only target replay): every build since s28
+	// browser-root-goto (the browser root gotos run ng_executeGotoCatchUp).
+	if (g_tag_skip_mode) { ng_goto_inline_place_hook(app_context, depth); return; }
 	// Set pending so tagPlaceObject2Ratio attaches them before eager init
 	g_pending_clip_actions = clip_actions;
 	g_pending_clip_action_count = clip_action_count;
@@ -12179,13 +15133,11 @@ void tagReplaceObject2RatioWithClipActions(SWFAppContext* app_context, size_t de
 //     by name (instance_name stays populated until finalize).
 // For MCs WITHOUT unload handlers, both run inline (no handler to wait for).
 //
-// The pending-finalize QUEUE functions below are NO_GRAPHICS/OFFSCREEN_RENDER
-// only (browser-WASM gets no-op stubs in the #else), but the state table and
-// the realloc/free funnel that scrubs it (ng_spriteDLRealloc / ng_freeSpriteDL
-// / ng_ensureDisplayListSize) compile in ALL modes: the funnel call sites in
-// tag.c/tag_stubs.c are shared with the browser build, which otherwise fails
-// to link (undefined ng_freeSpriteDL). In browser mode the table just stays
-// empty, so its scrub loops are no-ops.
+// The pending-finalize queue (state table, queue/mark/finalize functions, and
+// the realloc/free funnel that scrubs it) compiles in every build. Until s30
+// browser-pending-finalize the browser had no-op stubs here, so a
+// RemoveObject2'd clip with an unload handler got enterFrame on its removal
+// tick and was never cleared from the display list.
 #define NG_PENDING_FINALIZE_CAP 256
 typedef struct {
 	MovieClip* mc;
@@ -12209,7 +15161,14 @@ typedef struct {
 	size_t orig_char_id;
 	char orig_instance_name[64];
 } PendingFinalizeEntry;
-static PendingFinalizeEntry ng_pending_finalize_entries[NG_PENDING_FINALIZE_CAP];
+// s28 w1-leads: growable (was a fixed NG_PENDING_FINALIZE_CAP = 256: the 257th
+// handler-bearing removal of one tick was dropped, so its clip was never
+// cleared and survived as a ghost). The cap is now only the initial size.
+// run_pending_finalize takes ownership of the table before walking it, so an
+// enqueue during the walk lands in a fresh table instead of overwriting (or,
+// now, reallocating) the entries being walked.
+static PendingFinalizeEntry* ng_pending_finalize_entries = NULL;
+static size_t ng_pending_finalize_cap = 0;
 static int ng_pending_finalize_count = 0;
 
 // ===========================================================================
@@ -12241,6 +15200,9 @@ static int ng_pending_finalize_count = 0;
 
 static DisplayObject* g_dlr_old_base;
 static DisplayObject* g_dlr_new_base;
+// ng_displayListGrowKeepOld: rebase every tracked holder but leave the old
+// buffer allocated (see there).
+static int g_dlr_keep_old = 0;
 static size_t g_dlr_old_cap;
 static size_t g_dlr_new_cap;
 
@@ -12348,12 +15310,16 @@ void ng_spriteDLRealloc(SWFAppContext* app_context, DisplayObject** base_io,
 		display_list = new_base;
 		display_list_capacity = new_cap;
 	}
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
+	// Every build (s27 browser-parked-frame): both backups are compiled in
+	// every build since s27 browser-eager-init ungated the frame helpers.
 	if (g_root_dl_backup == old_base) {
 		g_root_dl_backup = new_base;
 		g_root_dl_cap_backup = new_cap;
 	}
-#endif
+	if (g_rootdl_stash == old_base) {
+		g_rootdl_stash = new_base;
+		g_rootdl_stash_cap = new_cap;
+	}
 	for (size_t j = 0; j < BTN_STATE_SNAP_MAX; j++) {
 		if (g_btn_state_old_sprite_dl[j] == old_base) {
 			g_btn_state_old_sprite_dl[j] = new_base;
@@ -12369,9 +15335,38 @@ void ng_spriteDLRealloc(SWFAppContext* app_context, DisplayObject** base_io,
 		MovieClip* m = child_mc_cache[i];
 		if (m != NULL && m->display_obj != NULL)
 			dlr_rebase_copies_recurse((DisplayObject*)m->display_obj, 0);
+		// s26 per-movie display list: a holder's shell owns a base copy too.
+		if (m != NULL && m->loaded_dl_shell != NULL) {
+			DisplayObject* sh = (DisplayObject*)m->loaded_dl_shell;
+			if (sh->sprite_display_list == old_base) {
+				sh->sprite_display_list = new_base;
+				sh->sprite_dl_capacity = new_cap;
+			}
+			dlr_rebase_copies_recurse(sh, 0);
+		}
 	}
 
-	FREE(old_base);
+	if (!g_dlr_keep_old)
+		FREE(old_base);
+}
+
+// Grow the ACTIVE display_list (root or a swapped-in sprite list) to new_cap
+// for swapDepths (ng_updateDisplayDepth), rebasing every holder
+// ng_spriteDLRealloc tracks, but WITHOUT freeing the old buffer. The old raw
+// calloc grow rebased nothing: a swapDepths to any AS depth >= 0 from a sprite
+// script (the sprite-init bump saves g_root_dl_backup) was undone when
+// ng_unbumpSpriteInitDepth restored the pre-grow base, and the moved clip
+// reappeared at its old timeline depth (fixture regression/
+// avm1_browser_parked_frame, `c.swapDepths(100)` from the ticker sprite;
+// Flash 32 golden). The old buffer stays allocated, as it always did here,
+// because ~40 C-stack `saved` copies of display_list are restored after
+// script calls: freed, they would be use-after-free; leaked, they read the
+// stale-but-valid pre-grow list (the pre-existing behaviour on those paths).
+void ng_displayListGrowKeepOld(SWFAppContext* app_context, size_t new_cap)
+{
+	g_dlr_keep_old = 1;
+	ng_spriteDLRealloc(app_context, &display_list, &display_list_capacity, new_cap);
+	g_dlr_keep_old = 0;
 }
 
 // Freed-buffer scrub: NULL every cached MC display_obj pointing into a
@@ -12498,7 +15493,6 @@ void ng_ensureDisplayListSize(SWFAppContext* app_context, size_t depth)
 	                   new_cap);
 }
 
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
 extern void actionMarkMCPendingRemovalDirect(MovieClip* mc, int swf_depth);
 static void clear_display_entry(SWFAppContext* app_context, size_t depth);
 
@@ -12518,10 +15512,13 @@ int ng_depth_has_pending_finalize(size_t depth)
 void queue_pending_finalize_mc(MovieClip* mc, int swf_depth, size_t depth)
 {
 	if (mc == NULL) return;
-	if (ng_pending_finalize_count >= NG_PENDING_FINALIZE_CAP) return;
 	for (int i = 0; i < ng_pending_finalize_count; i++) {
 		if (ng_pending_finalize_entries[i].mc == mc) return;
 	}
+	if ((size_t)ng_pending_finalize_count >= ng_pending_finalize_cap
+	    && !ng_table_grow((void**)&ng_pending_finalize_entries, &ng_pending_finalize_cap,
+	                      sizeof(PendingFinalizeEntry), NG_PENDING_FINALIZE_CAP))
+		return;
 	PendingFinalizeEntry* slot =
 		&ng_pending_finalize_entries[ng_pending_finalize_count];
 	slot->mc = mc;
@@ -12557,9 +15554,12 @@ void run_pending_finalize_mark_only(SWFAppContext* app_context)
 void run_pending_finalize(SWFAppContext* app_context)
 {
 	int n = ng_pending_finalize_count;
+	PendingFinalizeEntry* list = ng_pending_finalize_entries;
+	ng_pending_finalize_entries = NULL;
+	ng_pending_finalize_cap = 0;
 	ng_pending_finalize_count = 0;
 	for (int i = 0; i < n; i++) {
-		PendingFinalizeEntry* e = &ng_pending_finalize_entries[i];
+		PendingFinalizeEntry* e = &list[i];
 		actionMarkMCPendingRemovalDirect(e->mc, e->swf_depth);
 		// Skip clear_display_entry when the slot has been overwritten by a
 		// same-frame fresh placement under a *different* instance name (a
@@ -12641,21 +15641,8 @@ void run_pending_finalize(SWFAppContext* app_context)
 			}
 		}
 	}
+	free(list);
 }
-#else
-void queue_pending_finalize_mc(MovieClip* mc, int swf_depth, size_t depth) {
-	(void)mc; (void)swf_depth; (void)depth;
-}
-void run_pending_finalize_mark_only(SWFAppContext* app_context) { (void)app_context; }
-void run_pending_finalize(SWFAppContext* app_context) { (void)app_context; }
-// Stub for browser-WASM graphics build: there's no pending-finalize queue
-// in this path (run_pending_finalize / queue_pending_finalize_mc are no-ops
-// above), so no depth can ever have a pending finalize. Returning 0 lets
-// tagPlaceObject2 / tagPlaceObject2WithClipActions / tagPlaceObject2Ratio
-// link cleanly when called from this build mode — they reference the
-// function unconditionally via `extern int ng_depth_has_pending_finalize`.
-int ng_depth_has_pending_finalize(size_t depth) { (void)depth; return 0; }
-#endif
 
 // Forward decls — defined later in this file. Needed in clear_display_entry's
 // freed-DL invalidation walk below (all modes).
@@ -12681,8 +15668,7 @@ static void clear_display_entry(SWFAppContext* app_context, size_t depth)
 		// down-state → sprite_11) get MCs registered in child_mc_cache via
 		// process_sprite_needs_init's actionFindOrCreateMovieClip. The MC's
 		// `display_obj` is &sprite_display_list[child_depth]. When the button
-		// is removed (tagRemoveObject2 → pending_remove → finalize walk →
-		// clear_display_entry), this FREE invalidates that pointer — but the
+		// is removed (tagRemoveObject2 → clear_display_entry), this FREE invalidates that pointer — but the
 		// MC is still in child_mc_cache and would still be rendered by the
 		// root-attached-MC render pass in tagShowFrame (which reads
 		// d->sprite_display_list and walks the freed memory). Surfaces as
@@ -12713,6 +15699,22 @@ static void clear_display_entry(SWFAppContext* app_context, size_t depth)
 	{
 		display_list[depth].sticky_char_id = display_list[depth].char_id;
 		display_list[depth].sticky_button_state = display_list[depth].button_state;
+	}
+	// s28 w2-occupied-depth: removing the occupant removes the whole depth,
+	// including any SWF-5 keep-both entries chained behind it. Their MCs
+	// die with it (the heap entries are not freed: a dead MC's display_obj
+	// may still be read).
+	if (display_list[depth].ng_under != NULL)
+	{
+		extern MovieClip* child_mc_cache[];
+		extern int child_mc_count;
+		for (DisplayObject* u = display_list[depth].ng_under; u != NULL; u = u->ng_under)
+			for (int ci = 0; ci < child_mc_count; ci++) {
+				MovieClip* m = child_mc_cache[ci];
+				if (m != NULL && m->depth != INT_MIN && m->display_obj == (void*) u)
+					actionInvalidateCachedMovieClipDirect(app_context, m);
+			}
+		display_list[depth].ng_under = NULL;
 	}
 	display_list[depth].char_id = 0;
 	display_list[depth].transform_id = 0;
@@ -12889,7 +15891,6 @@ void tagRemoveObject(SWFAppContext* app_context, size_t depth)
 {
 	if (depth <= max_depth && display_list[depth].char_id != 0)
 	{
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
 		// Defer removal during catch_up_mode for entries with UNLOAD handlers
 		// (same rationale as tagRemoveObject2 — see comment there).
 		if (catch_up_mode)
@@ -12909,11 +15910,9 @@ void tagRemoveObject(SWFAppContext* app_context, size_t depth)
 			}
 			if (has_unload_cu) return;
 		}
-#endif
 		// Queue accumulated clip actions (from prior Remove+Replace cycle) first.
 		// Snapshot the action_fn pointer (recompiler-emitted static code) so
 		// dropping the accumulated_clip_actions array reference is safe.
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
 		MovieClip* _ro_parent_mc1 = NULL;
 		if (display_list[depth].instance_name != NULL) {
 			// Owner of the current display list (sprite MC inside a sprite frame,
@@ -12922,9 +15921,6 @@ void tagRemoveObject(SWFAppContext* app_context, size_t depth)
 			MovieClip* _ro_p1 = g_current_context ? g_current_context : &root_movieclip;
 			_ro_parent_mc1 = actionFindOrCreateMovieClip(app_context, display_list[depth].instance_name, _ro_p1);
 		}
-#else
-		MovieClip* _ro_parent_mc1 = NULL;
-#endif
 		if (display_list[depth].accumulated_clip_action_count > 0)
 		{
 			for (size_t a = 0; a < display_list[depth].accumulated_clip_action_count; a++)
@@ -12942,7 +15938,6 @@ void tagRemoveObject(SWFAppContext* app_context, size_t depth)
 					actionQueueClipActionUnload(display_list[depth].clip_actions[a].action, _ro_parent_mc1);
 			}
 		}
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
 		// See tagRemoveObject2 for the rationale.
 		int _ro1_has_unload = 0;
 		MovieClip* _ro1_mc = _ro_parent_mc1;
@@ -12962,11 +15957,6 @@ void tagRemoveObject(SWFAppContext* app_context, size_t depth)
 			}
 			clear_display_entry(app_context, depth);
 		}
-#else
-		// Browser-WASM: defer invalidate + clear to tagShowFrame fallback or
-		// same-tick Place reclaim. See tagRemoveObject2 for the full rationale.
-		display_list[depth].pending_remove = 1;
-#endif
 	}
 #ifndef NO_GRAPHICS
 	(void)app_context;
@@ -12975,12 +15965,9 @@ void tagRemoveObject(SWFAppContext* app_context, size_t depth)
 
 void tagRemoveObject2(SWFAppContext* app_context, size_t depth)
 {
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
 	if (g_tag_skip_mode) return;
-#endif
 	if (depth <= max_depth && display_list[depth].char_id != 0)
 	{
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
 		// During backward catch-up, the replay loop runs frames 0..target. PlaceObject2
 		// at frame X re-asserts entries; RemoveObject2 at frame Y > X must take effect
 		// so the post-replay display list reflects target's actual state. Only protect
@@ -13079,8 +16066,6 @@ void tagRemoveObject2(SWFAppContext* app_context, size_t depth)
 			}
 			if (has_child_unload_cu) return;
 		}
-#endif
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
 		MovieClip* _remove_parent_mc = NULL;
 		if (display_list[depth].instance_name != NULL) {
 			// Owner of the current display list (sprite MC inside a sprite frame,
@@ -13090,9 +16075,6 @@ void tagRemoveObject2(SWFAppContext* app_context, size_t depth)
 			MovieClip* _rm_p = g_current_context ? g_current_context : &root_movieclip;
 			_remove_parent_mc = actionFindOrCreateMovieClip(app_context, display_list[depth].instance_name, _rm_p);
 		}
-#else
-		MovieClip* _remove_parent_mc = NULL;
-#endif
 		// Queue accumulated clip actions (from prior Remove+Replace cycle) first.
 		if (display_list[depth].accumulated_clip_action_count > 0)
 		{
@@ -13103,7 +16085,6 @@ void tagRemoveObject2(SWFAppContext* app_context, size_t depth)
 			}
 		}
 		// Queue CLIP_EVENT_UNLOAD for children first (recursive, depth-first)
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
 		if (display_list[depth].sprite_display_list != NULL && display_list[depth].sprite_max_depth > 0)
 		{
 			fire_recursive_child_unloads(app_context,
@@ -13119,7 +16100,6 @@ void tagRemoveObject2(SWFAppContext* app_context, size_t depth)
 		// case1).
 		if (_remove_parent_mc != NULL)
 			actionQueueDynamicChildUnloads(_remove_parent_mc);
-#endif
 		// Queue current onUnload clip actions
 		if (display_list[depth].clip_action_count > 0)
 		{
@@ -13129,7 +16109,6 @@ void tagRemoveObject2(SWFAppContext* app_context, size_t depth)
 					actionQueueClipActionUnload(display_list[depth].clip_actions[a].action, _remove_parent_mc);
 			}
 		}
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
 		// Compute has_unload to decide finalization path:
 		//  - has_unload=1: queue AS-level handler (lookup at queue time);
 		//    defer Mark to post-drain finalize so the MC stays !pending_removal
@@ -13160,25 +16139,7 @@ void tagRemoveObject2(SWFAppContext* app_context, size_t depth)
 			}
 			clear_display_entry(app_context, depth);
 		}
-#else
-		// Browser-WASM frame_func re-run protection. The browser-WASM main
-		// loop re-runs frame_funcs every tick (no `is_playing` gate), so the
-		// recompiler-emitted tagRemoveObject2 + tagPlaceObject2(Ratio) pair
-		// for a stopped frame would invalidate + recreate the cached MC every
-		// tick — leaking ~1 MC/tick into child_mc_cache until
-		// MAX_CHILD_MOVIECLIPS=128 caps it (Doodle Jump gameplay frame_1
-		// depth 2 'container' via the same-(char,ratio) RemoveObject2 +
-		// PlaceObject2Ratio pair). Defer invalidate + clear by marking
-		// pending_remove=1; subsequent same-tick Place at the same depth
-		// reclaims via the modify-detect path in tagPlaceObject2 /
-		// tagPlaceObject2Ratio (consume_pending_remove). Unreclaimed
-		// entries are finalized at tagShowFrame's fallback walk. Preserves
-		// the orphan-text fix from c2147d58e because the deferred
-		// invalidate still fires before render (tagShowFrame → render).
-		display_list[depth].pending_remove = 1;
-#endif
 	}
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
 	else
 	{
 		// Display list slot is empty. A duplicateMovieClip clone swapped
@@ -13193,7 +16154,6 @@ void tagRemoveObject2(SWFAppContext* app_context, size_t depth)
 		extern void actionInvalidateMCAtASDepth(SWFAppContext*, int);
 		actionInvalidateMCAtASDepth(app_context, (int)depth - 16384);
 	}
-#endif
 #ifndef NO_GRAPHICS
 	(void)app_context;
 #endif
@@ -13268,33 +16228,195 @@ void tagDefineSpriteEx(SWFAppContext* app_context, size_t char_id, frame_func* f
 // (e.g. char_id=1 for both parent's and child's DoInitAction sprite)
 // don't shadow each other. Used by both the per-frame init prologue
 // (top-level DoInitAction) and the sprite-internal DoInitAction emission.
-#define MAX_INIT_ACTION_MOVIES 8
-#define MAX_INIT_ACTION_CHARS 512
-static u8 g_init_action_done[MAX_INIT_ACTION_MOVIES][MAX_INIT_ACTION_CHARS];
+// One bit per (movie, char_id) over the full u16 id space (was a fixed
+// [8][512] byte table: a DoInitAction on a sprite id >= 512 was never marked
+// done, so its once-only guard was off, and movies >= 8 aliased movie 0).
+// Rows are allocated lazily (8 KiB per movie that runs an init action).
+static u8* g_init_action_done[256];
 
 void tagDoInitActionGuarded(SWFAppContext* app_context, size_t char_id, frame_func action)
 {
 	u8 movie = g_current_movie_id;
-	if (movie >= MAX_INIT_ACTION_MOVIES) movie = 0;
-	if (char_id < MAX_INIT_ACTION_CHARS && g_init_action_done[movie][char_id])
-		return;
-	if (char_id < MAX_INIT_ACTION_CHARS)
-		g_init_action_done[movie][char_id] = 1;
+	size_t id = char_id & 0xFFFF;
+	u8* row = g_init_action_done[movie];
+	if (row == NULL) row = g_init_action_done[movie] = (u8*) calloc(65536 / 8, 1);
+	if (row != NULL) {
+		if (row[id >> 3] & (1u << (id & 7))) return;
+		row[id >> 3] |= (u8)(1u << (id & 7));
+	}
 	action(app_context);
 }
 
+// s27 w1-timers-robustness (landed w2-timers-land): DoInitAction blocks on frames a root
+// goto passes over. The recompiler used to gate every root-frame init call on
+// `!catch_up_mode || g_tag_skip_mode`, so a forward goto that skipped a frame
+// never ran its init actions (from a frame script AND from a timer). Flash
+// runs them (gnash misc-ming InitActionTest2 `mc6`, misc-swfc
+// movieclip_destruction_test1 `initaction mc3 in root frame4`,
+// gotoFrameFromInterval `x0xx1x234`). While a root goto catch-up is active
+// the call is queued (in frame order) and drained when the catch-up ends,
+// before the target frame's own scripts; inside a timer pass the drain waits
+// for the end of the batch of timers due at the same instant (Flash order in
+// gotoFrameFromInterval: both callbacks, then the init actions).
+// Other catch-up passes (loaded-movie / clone first passes) keep skipping.
+typedef struct { u8 movie; u16 id; frame_func fn; } PendingGotoInit;
+static PendingGotoInit* g_pending_goto_inits = NULL;
+static size_t g_pending_goto_inits_n = 0, g_pending_goto_inits_cap = 0;
+static int g_goto_init_capture = 0;
+static int g_goto_init_timer_pass = 0;
+
+void tagGotoInitCapture(int enter) { g_goto_init_capture += enter ? 1 : -1; }
+void tagGotoInitTimerPass(int enter) { g_goto_init_timer_pass += enter ? 1 : -1; }
+
+void tagDoInitActionFrame(SWFAppContext* app_context, size_t char_id, frame_func action)
+{
+	if (!catch_up_mode || g_tag_skip_mode) {
+		tagDoInitActionGuarded(app_context, char_id, action);
+		return;
+	}
+	if (g_goto_init_capture <= 0) return;
+	u8 movie = g_current_movie_id;
+	size_t id = char_id & 0xFFFF;
+	u8* row = g_init_action_done[movie];
+	if (row != NULL && (row[id >> 3] & (1u << (id & 7)))) return;
+	for (size_t i = 0; i < g_pending_goto_inits_n; i++)
+		if (g_pending_goto_inits[i].movie == movie && g_pending_goto_inits[i].id == id) return;
+	if (g_pending_goto_inits_n >= g_pending_goto_inits_cap
+	    && !ng_table_grow((void**)&g_pending_goto_inits, &g_pending_goto_inits_cap,
+	                      sizeof(*g_pending_goto_inits), 16)) return;
+	g_pending_goto_inits[g_pending_goto_inits_n].movie = movie;
+	g_pending_goto_inits[g_pending_goto_inits_n].id = (u16) id;
+	g_pending_goto_inits[g_pending_goto_inits_n].fn = action;
+	g_pending_goto_inits_n++;
+}
+
+// The init's sprite is defined later in the tag stream, in root frame
+// def_frame ((size_t)-1: never): run only once the playhead has shown that
+// frame (Flash ignores an init action whose character is not defined yet).
+void tagDoInitActionFrameLate(SWFAppContext* app_context, size_t char_id, frame_func action, size_t def_frame)
+{
+	extern size_t g_s27_root_frames_shown;
+	if (def_frame == (size_t) -1 || g_s27_root_frames_shown <= def_frame) return;
+	tagDoInitActionFrame(app_context, char_id, action);
+}
+
+// force=0: the end of a goto (deferred while a timer pass is running);
+// force=1: the timer pass's batch boundary / end.
+static int g_goto_init_aq_scheduled = 0;
+static void tagDrainGotoInitActionsAQ(SWFAppContext* app_context, void* user)
+{
+	(void) user;
+	g_goto_init_aq_scheduled = 0;
+	tagDrainGotoInitActions(app_context, 1);
+}
+
+static int g_goto_init_draining = 0;
+static void tagDrainGotoInitActionsNow(SWFAppContext* app_context);
+
+void tagDrainGotoInitActions(SWFAppContext* app_context, int force)
+{
+	if (force) {
+		// Not re-entrant: an init action's own function returns
+		// (tagFlushGotoInitsAtCallReturn) must not restart the drain.
+		if (g_goto_init_draining) return;
+		g_goto_init_draining = 1;
+		tagDrainGotoInitActionsNow(app_context);
+		g_goto_init_draining = 0;
+		return;
+	}
+	{
+		// End of a goto: Flash runs the init actions after the script that
+		// issued the goto, before the target frame's scripts (gnash
+		// action_execution_order_test12 `0+1+2+3+4+`): one SCRIPT-kind queue
+		// entry at the highest priority. Inside a timer pass processTimers
+		// drains them itself.
+		if (g_goto_init_timer_pass > 0 || g_pending_goto_inits_n == 0
+		    || g_goto_init_aq_scheduled) return;
+		g_goto_init_aq_scheduled = 1;
+		actionQueueCallbackEx(app_context, tagDrainGotoInitActionsAQ, NULL,
+		                      AQ_PRIORITY_INITIALIZE, NULL, 0, AQ_KIND_SCRIPT);
+		return;
+	}
+}
+
+// s27 w2b-timers-tail: Flash's flush point for goto-queued init actions is
+// the RETURN of the next user-function call inside the issuing script
+// (Flash Player 32, regression/avm1_goto_skipped_init_call:
+// `f1 / g f3 / init2 f3 / init3 f3 / f1 after g / f3`): the callee's body
+// runs first, the inits run when it returns, before the rest of the caller.
+// Without such a call they still run after the issuing script (the
+// AQ_PRIORITY_INITIALIZE entry above). Called from action.c
+// invokeFunctionValue for user-defined (DefineFunction/DefineFunction2)
+// callees only, so the native goto call itself never flushes. Inside a root
+// goto catch-up (capture) and inside a timer pass (processTimers drains at
+// its batch boundaries: gnash gotoFrameFromInterval `x0xx1x234`) it waits.
+void tagFlushGotoInitsAtCallReturn(SWFAppContext* app_context)
+{
+	if (g_pending_goto_inits_n == 0 || g_goto_init_capture > 0
+	    || g_goto_init_timer_pass > 0 || g_goto_init_draining) return;
+	tagDrainGotoInitActions(app_context, 1);
+}
+
+static void tagDrainGotoInitActionsNow(SWFAppContext* app_context)
+{
+	size_t i = 0;
+	while (i < g_pending_goto_inits_n) {
+		PendingGotoInit p = g_pending_goto_inits[i++];
+		// Init actions run in the root timeline's context, never in the
+		// (possibly just-removed) clip whose script issued the goto.
+		// Same context save/clear/restore as action_queue.c's sprite-script
+		// dispatch (SetTarget state must not leak in from the caller).
+		extern MovieClip root_movieclip;
+		extern void actionSetCurrentContext(MovieClip* mc);
+		extern void actionSetBaseClip(MovieClip* mc);
+		extern MovieClip* actionGetBaseClip(void);
+		extern int g_settarget_explicit_root, g_settarget_invalid, g_settarget_none,
+		           g_settarget_context_changed;
+		extern MovieClip* g_settarget_saved_context;
+		u8 saved_movie = g_current_movie_id;
+		MovieClip* saved_ctx = g_current_context;
+		MovieClip* saved_base = actionGetBaseClip();
+		DisplayObject* saved_obj = g_current_sprite_obj;
+		int s_er = g_settarget_explicit_root, s_inv = g_settarget_invalid,
+		    s_none = g_settarget_none, s_cc = g_settarget_context_changed;
+		MovieClip* s_sc = g_settarget_saved_context;
+		g_settarget_explicit_root = g_settarget_invalid = g_settarget_none =
+			g_settarget_context_changed = 0;
+		g_settarget_saved_context = NULL;
+		g_current_movie_id = p.movie;
+		if (p.movie == 0) {
+			actionSetCurrentContext(&root_movieclip);
+			actionSetBaseClip(&root_movieclip);
+			g_current_sprite_obj = NULL;
+		}
+		tagDoInitActionGuarded(app_context, p.id, p.fn);
+		actionSetCurrentContext(saved_ctx);
+		actionSetBaseClip(saved_base);
+		g_current_sprite_obj = saved_obj;
+		g_settarget_explicit_root = s_er; g_settarget_invalid = s_inv;
+		g_settarget_none = s_none; g_settarget_context_changed = s_cc;
+		g_settarget_saved_context = s_sc;
+		g_current_movie_id = saved_movie;
+	}
+	g_pending_goto_inits_n = 0;
+}
+
 // Per-sprite frame label storage (separate from Character union)
-#define MAX_SPRITE_LABEL_ENTRIES 256
-static struct {
+// Growable (was a fixed 256: gotoAndStop("label") on the 257th labelled
+// sprite found no label and stayed on frame 1).
+static struct sprite_label_ent {
 	size_t char_id;
 	FrameLabelEntry* labels;
 	size_t count;
-} sprite_label_store[MAX_SPRITE_LABEL_ENTRIES];
+} *sprite_label_store;
+static size_t sprite_label_store_cap = 0;
 static size_t sprite_label_store_count = 0;
 
 void tagSetSpriteLabels(size_t char_id, FrameLabelEntry* labels, size_t count)
 {
-	if (sprite_label_store_count >= MAX_SPRITE_LABEL_ENTRIES) return;
+	if (sprite_label_store_count >= sprite_label_store_cap
+	    && !ng_table_grow((void**)&sprite_label_store, &sprite_label_store_cap,
+	                      sizeof(*sprite_label_store), 256)) return;
 	sprite_label_store[sprite_label_store_count].char_id = char_id;
 	sprite_label_store[sprite_label_store_count].labels = labels;
 	sprite_label_store[sprite_label_store_count].count = count;
@@ -13397,9 +16519,12 @@ void tagDefineButton(SWFAppContext* app_context, size_t char_id, frame_func* sta
 	dictionary[char_id].button_actions = actions;
 	dictionary[char_id].button_action_count = action_count;
 
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
+	// Every build, browser-WASM included: ng_find_button feeds
+	// ng_isScriptableAtDepth (GetVariable's name lookup), the auto-instance
+	// "instanceN" naming and the browser tagPlaceObject2 arm. Gated to
+	// NG||OR, the browser resolved every named button to _root
+	// (s27 browser-arms-land: avm1/color "Pre-tinted button" read identity).
 	ng_record_button(char_id);
-#endif
 }
 
 // Public accessor: returns the hit-shape character ID for a button character,
@@ -13687,116 +16812,37 @@ void tagSetFilterHighlight(SWFAppContext* app_context, size_t depth,
 	}
 }
 
-// Extended filter data side table (for ColorMatrix, Convolution, Gradient filters)
-#define MAX_EXT_FILTERS 32
-static ExtFilterData g_ext_filters[MAX_EXT_FILTERS];
-static int g_ext_filter_count = 0;
-
-// Parallel depth array for the ext filter side table
-static size_t g_ext_filter_depths[MAX_EXT_FILTERS];
-
-static ExtFilterData* getOrCreateExtFilter(size_t depth)
-{
-	for (int i = 0; i < g_ext_filter_count; i++) {
-		if (g_ext_filter_depths[i] == depth) return &g_ext_filters[i];
-	}
-	if (g_ext_filter_count >= MAX_EXT_FILTERS) return NULL;
-	int idx = g_ext_filter_count++;
-	memset(&g_ext_filters[idx], 0, sizeof(ExtFilterData));
-	g_ext_filter_depths[idx] = depth;
-	return &g_ext_filters[idx];
-}
-
-void tagSetFilterColorMatrix(SWFAppContext* app_context, size_t depth, const float* matrix20)
-{
-	(void)app_context;
-	if (depth > max_depth) return;
-	ExtFilterData* ef = getOrCreateExtFilter(depth);
-	if (!ef) return;
-	ef->type = 6; // colormatrix
-	memcpy(ef->cm_matrix, matrix20, 20 * sizeof(float));
-}
-
-void tagSetFilterConvolution(SWFAppContext* app_context, size_t depth,
-    u8 matrixX, u8 matrixY, const float* matrix, float divisor, float bias,
-    u8 preserve_alpha, u8 clamp, u8 def_r, u8 def_g, u8 def_b, u8 def_a)
-{
-	(void)app_context;
-	if (depth > max_depth) return;
-	ExtFilterData* ef = getOrCreateExtFilter(depth);
-	if (!ef) return;
-	ef->type = 5; // convolution
-	ef->conv_mx = matrixX;
-	ef->conv_my = matrixY;
-	int n = matrixX * matrixY;
-	if (n > 25) n = 25;
-	memcpy(ef->conv_matrix, matrix, n * sizeof(float));
-	ef->conv_divisor = divisor;
-	ef->conv_bias = bias;
-	ef->conv_preserve_alpha = preserve_alpha;
-	ef->conv_clamp = clamp;
-	ef->conv_color_r = def_r;
-	ef->conv_color_g = def_g;
-	ef->conv_color_b = def_b;
-	ef->conv_color_a = def_a;
-}
-
-void tagSetFilterGradient(SWFAppContext* app_context, size_t depth,
-    u8 type, u8 count, const u32* colors, const float* alphas, const u8* ratios,
-    float blur_x, float blur_y, float angle, float distance, float strength,
-    u8 quality, u8 flags)
-{
-	(void)app_context;
-	if (depth > max_depth) return;
-	ExtFilterData* ef = getOrCreateExtFilter(depth);
-	if (!ef) return;
-	ef->type = type; // 7=gradientglow, 8=gradientbevel
-	if (count > 16) count = 16;
-	ef->grad_count = count;
-	memcpy(ef->grad_colors, colors, count * sizeof(u32));
-	memcpy(ef->grad_alphas, alphas, count * sizeof(float));
-	memcpy(ef->grad_ratios, ratios, count);
-	ef->blur_x = blur_x;
-	ef->blur_y = blur_y;
-	ef->angle = angle;
-	ef->distance = distance;
-	ef->strength = strength;
-	ef->quality = quality;
-	ef->flags = flags;
-}
-
-const ExtFilterData* ng_getExtFilterDataByDepth(size_t depth)
-{
-	if (depth == (size_t)-1) return NULL;
-	for (int i = 0; i < g_ext_filter_count; i++) {
-		if (g_ext_filter_depths[i] == depth) return &g_ext_filters[i];
-	}
-	return NULL;
-}
-
-
-// Multi-filter list storage
-#define MAX_FILTER_LISTS 32
-static FilterListData g_filter_lists[MAX_FILTER_LISTS];
+// Multi-filter list storage, keyed by root depth. Growable (s26
+// w2-robustness-land; was a fixed 32, so the 33rd+ filtered root depth lost its
+// filter list). Pointer-stable: display_list[depth].filter_chain and
+// g_current_filter_list point INTO entries, so each list is allocated on its
+// own and only the pointer table grows.
+static FilterListData** g_filter_lists;
+static size_t g_filter_list_cap;
 static int g_filter_list_count = 0;
-static int g_current_filter_list_idx = -1; // index of list being built
+static FilterListData* g_current_filter_list = NULL; // list being built
 
 static FilterListData* getOrCreateFilterList(size_t depth)
 {
 	for (int i = 0; i < g_filter_list_count; i++) {
-		if (g_filter_lists[i].depth == depth) return &g_filter_lists[i];
+		if (g_filter_lists[i]->depth == depth) return g_filter_lists[i];
 	}
-	if (g_filter_list_count >= MAX_FILTER_LISTS) return NULL;
+	if ((size_t) g_filter_list_count >= g_filter_list_cap
+		&& !ng_table_grow((void**) &g_filter_lists, &g_filter_list_cap, sizeof(*g_filter_lists), 32))
+		return NULL;
+	FilterListData* fl = (FilterListData*) calloc(1, sizeof(FilterListData));
+	if (fl == NULL) return NULL;
 	int idx = g_filter_list_count++;
-	memset(&g_filter_lists[idx], 0, sizeof(FilterListData));
-	g_filter_lists[idx].depth = depth;
-	return &g_filter_lists[idx];
+	g_filter_lists[idx] = fl;
+	fl->depth = depth;
+	return fl;
 }
 
 void tagBeginFilterList(SWFAppContext* app_context, size_t depth, u8 count)
 {
 	(void)app_context; (void)count;
 	FilterListData* fl = getOrCreateFilterList(depth);
+	g_current_filter_list = fl;
 	if (!fl) return;
 	fl->count = 0; // reset
 	// Link the list to the display entry so the RENDER path can walk the whole
@@ -13805,16 +16851,29 @@ void tagBeginFilterList(SWFAppContext* app_context, size_t depth, u8 count)
 	// (a depth swap copies the field with the rest of the struct).
 	if (depth <= max_depth)
 		display_list[depth].filter_chain = fl;
-	// Find index for subsequent tagAdd* calls
-	for (int i = 0; i < g_filter_list_count; i++) {
-		if (g_filter_lists[i].depth == depth) { g_current_filter_list_idx = i; return; }
-	}
+}
+
+// Begin a DefineSprite-nested PlaceObject3 filter list. The recompiler hands in a per-placement-site
+// STATIC list, so a nested depth never collides with the root-depth-keyed
+// table above (sprite frame code runs with display_list swapped to the
+// sprite's own list), nothing is heap-allocated per placement, and every
+// instance of the sprite shares the same immutable authored list. The
+// getter reads it through the entry's filter_chain.
+void tagBeginFilterListAt(SWFAppContext* app_context, size_t depth, FilterListData* fl)
+{
+	(void)app_context;
+	g_current_filter_list = fl;
+	if (!fl) return;
+	fl->count = 0;
+	fl->depth = depth;
+	if (depth <= max_depth)
+		display_list[depth].filter_chain = fl;
 }
 
 static FilterListEntry* filterListAppend(size_t depth)
 {
-	if (g_current_filter_list_idx < 0) return NULL;
-	FilterListData* fl = &g_filter_lists[g_current_filter_list_idx];
+	FilterListData* fl = g_current_filter_list;
+	if (fl == NULL) return NULL;
 	if (fl->depth != depth || fl->count >= MAX_FILTER_LIST_SIZE) return NULL;
 	FilterListEntry* e = &fl->entries[fl->count];
 	memset(e, 0, sizeof(FilterListEntry));
@@ -13841,9 +16900,8 @@ void tagAddSimpleFilterHighlight(SWFAppContext* app_context, size_t depth,
     double hr, double hg, double hb, double ha)
 {
 	(void)app_context;
-	if (g_current_filter_list_idx < 0) return;
-	FilterListData* fl = &g_filter_lists[g_current_filter_list_idx];
-	if (fl->depth != depth || fl->count == 0) return;
+	FilterListData* fl = g_current_filter_list;
+	if (fl == NULL || fl->depth != depth || fl->count == 0) return;
 	FilterListEntry* e = &fl->entries[fl->count - 1]; // last added
 	e->highlight_r = hr; e->highlight_g = hg; e->highlight_b = hb; e->highlight_a = ha;
 }
@@ -13898,15 +16956,53 @@ void tagAddGradientFilter(SWFAppContext* app_context, size_t depth,
 void tagEndFilterList(SWFAppContext* app_context, size_t depth)
 {
 	(void)app_context; (void)depth;
-	g_current_filter_list_idx = -1;
+	g_current_filter_list = NULL;
+}
+
+// s26 w2-cm-chain-cab-edge: the recompiler emits this right after the filter
+// list of a placement whose ColorMatrixFilters it did NOT fold into the
+// placement cxform (swf.cpp PlaceCmCompose::live). The list's type-6 members
+// then render as filter passes (obj_filter_routed / build_filter_chain).
+// `depth` addresses the current display_list, so a sprite frame (which runs
+// with the sprite's own list swapped in) marks its own entry, exactly like
+// tagBeginFilterListAt.
+void tagSetColorMatrixLive(SWFAppContext* app_context, size_t depth)
+{
+	(void)app_context;
+	if (g_tag_skip_mode) return;  // every build (s28 browser-root-goto)
+#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
+	if (g_script_only_mode) return;
+#endif
+	if (depth <= max_depth)
+		display_list[depth].cm_live = 1;
+}
+
+// s27 w2-applyfilter-cm: emitted after the filter list of a placement whose
+// ColorMatrixFilters the recompiler FOLDED into its cxform; `plain_cxform_id`
+// is the placement's cxform without them (0 = none). Flash/Ruffle
+// `filters = []` drops the authored CMs, so the entry must fall back to it
+// (action.c avm1ApplyRuntimeFiltersToEntry; FP32 capture of
+// regression/avm1_po3_cm_folded_clear).
+void tagSetColorMatrixFolded(SWFAppContext* app_context, size_t depth, u32 plain_cxform_id)
+{
+	(void)app_context;
+	if (g_tag_skip_mode) return;  // every build (s28 browser-root-goto)
+#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
+	if (g_script_only_mode) return;
+#endif
+	if (depth <= max_depth)
+	{
+		display_list[depth].cm_folded = 1;
+		display_list[depth].cm_plain_cxform_id = ng_rebaseCxformId(plain_cxform_id);
+	}
 }
 
 const FilterListData* ng_getFilterListDataByDepth(size_t depth)
 {
 	if (depth == (size_t)-1) return NULL;
 	for (int i = 0; i < g_filter_list_count; i++) {
-		if (g_filter_lists[i].depth == depth && g_filter_lists[i].count > 0)
-			return &g_filter_lists[i];
+		if (g_filter_lists[i]->depth == depth && g_filter_lists[i]->count > 0)
+			return g_filter_lists[i];
 	}
 	return NULL;
 }
@@ -13918,12 +17014,13 @@ void tagSetInstanceName(SWFAppContext* app_context, size_t depth, const char* na
 #if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
 	// In script_only_mode (Phase 2), display list is already set up from Phase 1 — skip.
 	if (g_script_only_mode) return;
+#endif
 	// In tag_skip mode (deferred goto target-script replay), tags are no-ops.
 	// Matches the gate other tag functions use (tagPlaceObject2, tagRemoveObject2,
 	// etc). Without this, the deferred replay of a target frame's tagSetInstanceName
 	// re-renames display entries that survived the rewind, clobbering their name.
+	// Every build since s28 browser-root-goto.
 	if (g_tag_skip_mode) return;
-#endif
 
 	// If the display entry doesn't exist yet (tagSetInstanceName called before tagPlaceObject2),
 	// store as pending so the next PlaceObject at this depth uses it.
@@ -14150,6 +17247,18 @@ void tagDefineFontMetrics(SWFAppContext* app_context, u16 font_id,
 	    code_table, advance_table, glyph_count);
 }
 
+void tagDefineFontKerning(u16 font_id, const s32* pairs, size_t count)
+{
+	ng_record_font_kerning(font_id, pairs, count);
+}
+
+// s30 w2-rm-avm1-gnash-land: emitted by the recompiler only for a
+// DefineFont2/3 with the SmallText flag (0x20).
+void tagDefineFontSmallText(u16 font_id)
+{
+	ng_record_font_small_text(font_id);
+}
+
 void tagDefineFontGlyphBase(u16 font_id, size_t glyph_base)
 {
 	// Movie-local index into glyph_data, baked at define time exactly like
@@ -14249,7 +17358,7 @@ int hasPlayingSprites(void)
 		MovieClip* mc = child_mc_cache[i];
 		if (mc == NULL || mc->attached_playable == 0 || mc->avm1_removed || mc->depth == INT_MIN) continue;
 		DisplayObject* d = (DisplayObject*)mc->display_obj;
-		if (d == NULL || d->char_id == 0 || d->natural_oneshot) continue;
+		if (d == NULL || d->char_id == 0) continue;
 		Character* ch = &dictionary[d->char_id];
 		if (ch->type != CHAR_TYPE_SPRITE) continue;
 		if (ch->sprite_frame_count > 1 && (d->sprite_is_playing || d->sprite_manual_next_frame)) return 1;
@@ -14296,7 +17405,8 @@ int hasClipEnterFrameHandlers(void)
 	return 0;
 }
 
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
+// Every build since s28 browser-root-goto (ng_executeGotoCatchUp calls the
+// _before / _on_or_after pair, and the browser runs that catch-up now).
 // Run deferred sprite-init with optional frame filter.
 // filter_mode: 0=all, 1=only placed_at_frame < target, 2=only placed_at_frame >= target
 static void ng_run_deferred_sprite_init_impl(SWFAppContext* app_context, int filter_mode, size_t target_frame)
@@ -14339,10 +17449,7 @@ static void ng_run_deferred_sprite_init_impl(SWFAppContext* app_context, int fil
 // Called after attachMovie fires the parent's constructor so that child
 // constructors (e.g. "box" inside an attached "a" clip) fire immediately
 // during the attachMovie call, before any goto catch-up places new sprites.
-// Compiled in all three builds (attachMovie runs everywhere now) — temporarily
-// close + reopen the surrounding NO_GRAPHICS/OFFSCREEN_RENDER block so this
-// symbol exists in browser-WASM where attachMovie now references it.
-#endif // NO_GRAPHICS — opens at line 8163, reopen below
+// Compiled in all three builds (attachMovie runs everywhere now).
 void ng_fire_child_constructors(SWFAppContext* app_context, MovieClip* mc)
 {
 	if (mc == NULL || mc->display_obj == NULL) return;
@@ -14350,7 +17457,6 @@ void ng_fire_child_constructors(SWFAppContext* app_context, MovieClip* mc)
 	if (dobj->sprite_display_list == NULL || dobj->sprite_max_depth == 0) return;
 	fire_eager_constructors(app_context, dobj->sprite_display_list, dobj->sprite_max_depth, mc);
 }
-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER) // reopen the block
 
 // Fire registered class constructors for ALL pending sprites (root + children),
 // without running Phase 2 scripts. Uses process_sprite_needs_init in constructor_only
@@ -14372,6 +17478,42 @@ void ng_run_deferred_sprite_init(SWFAppContext* app_context)
 	ng_run_deferred_sprite_init_impl(app_context, 0, 0);
 }
 
+// s29 w2-timers-goto-land: goto target frame queues child frame-1
+// scripts in TAG order (Flash, gnash misc-swfc.all/gotoFrameFromInterval{,2}:
+// DoAction A / PlaceObject c1..c3 / DoAction B runs A, c1, c2, c3, B — the same
+// order as a natural advance into that frame). Set by ng_executeGotoCatchUp
+// around the inline funcs[target] replay; tagPlaceObject2's g_tag_skip_mode
+// arm runs the deferred init of the child placed at that depth on the target
+// frame, so its script lands in the SCRIPT FIFO between A and B (FP32
+// regression/avm1_goto_target_child_order_{gotoscript,interval}). The
+// PlaceObject2 variants (clip actions / ratio) call it from their own
+// g_tag_skip_mode arms; PlaceObject3 delegates to tagPlaceObject2.
+int g_goto_inline_tagorder = 0;
+size_t g_goto_inline_target = 0;
+void ng_goto_inline_place_hook(SWFAppContext* app_context, size_t depth)
+{
+	if (!g_goto_inline_tagorder) return;
+	if (depth > max_depth) return;
+	DisplayObject* obj = &display_list[depth];
+	if (obj->char_id == 0 || !obj->sprite_needs_init) return;
+	if (obj->placed_at_frame != g_goto_inline_target) return;
+	extern void ng_sync_root_display_obj(void);
+	ng_sync_root_display_obj();
+	int saved_cu = catch_up_mode;
+	int saved_skip = g_tag_skip_mode;
+	g_tag_skip_mode = 0;
+	g_sprite_init_filter_active = 1;
+	g_sprite_init_before_target = 0;
+	g_sprite_init_target_frame = g_goto_inline_target;
+	catch_up_mode = 0;
+	actionDeferredSpriteInitEnter();
+	process_sprite_init_at_depth(app_context, &root_movieclip, depth);
+	actionDeferredSpriteInitLeave();
+	g_sprite_init_filter_active = 0;
+	catch_up_mode = saved_cu;
+	g_tag_skip_mode = saved_skip;
+}
+
 // Run deferred sprite inits only for sprites placed BEFORE target_frame.
 // Ruffle phase 1: children placed before target frame init before target DoAction.
 void ng_run_deferred_sprite_init_before(SWFAppContext* app_context, size_t target_frame)
@@ -14386,12 +17528,8 @@ void ng_run_deferred_sprite_init_on_or_after(SWFAppContext* app_context, size_t 
 	ng_run_deferred_sprite_init_impl(app_context, 2, target_frame);
 }
 
-#endif // NO_GRAPHICS — close of the block opened at line 6968. The
-       // post-catch-up cleanup below is referenced from action_queue.c via
-       // extern, so it must be visible to graphics builds too. The call
-       // site there is gated on `catch_up_backward && g_natural_wrap_cleanup_pending`,
-       // both 0 in graphics mode, so this function is inert at runtime —
-       // but the linker still needs the symbol.
+// The post-catch-up cleanup below is referenced from action_queue.c via
+// extern, so it must be visible to every build.
 
 // Clear display entries whose placed_at_frame is after target_frame.
 // Used by swf_core.c when seeking backward on the main timeline, and by
@@ -14461,11 +17599,13 @@ void ng_display_cleanup_unplaced_after(SWFAppContext* app_context, size_t target
 }
 
 // Bitmap metadata registry (shared across all build modes)
-#define MAX_BITMAP_DEFS 128
+// Growable (was a fixed 128: BitmapData.loadBitmap of the 129th bitmap
+// returned undefined; Bloxorz defines 516 bitmaps).
 // `pixels` is an absolute pointer into the DEFINING movie's bitmap_data, not an
 // offset: a loaded child SWF owns a separate array, so an offset on its own
 // names nothing (see defineBitmap in tag.h).
-static struct { u16 char_id; const u8* pixels; size_t size; u32 width; u32 height; } g_bitmap_defs[MAX_BITMAP_DEFS];
+static struct bitmap_def_ent { u16 char_id; const u8* pixels; size_t size; u32 width; u32 height; } *g_bitmap_defs;
+static size_t g_bitmap_defs_cap = 0;
 static int g_bitmap_def_count = 0;
 
 int ng_getBitmapMetadata(u16 char_id, const u8** out_pixels, size_t* out_size, u32* out_width, u32* out_height)
@@ -14482,9 +17622,22 @@ int ng_getBitmapMetadata(u16 char_id, const u8** out_pixels, size_t* out_size, u
 	return 0;
 }
 
+// CPU access to a timeline bitmap by its registration (= renderer upload /
+// shape style id) index, for the CPU bitmap-fill arm in avm2_cpu_raster.c
+// (s26 w2-tail-bitmap-draw). Root movie only (no child re-basing).
+int ng_getBitmapByIndex(u32 idx, const u8** out_pixels, u32* out_width, u32* out_height)
+{
+	if ((int) idx >= g_bitmap_def_count || g_bitmap_defs[idx].pixels == NULL) return 0;
+	*out_pixels = g_bitmap_defs[idx].pixels;
+	*out_width = g_bitmap_defs[idx].width;
+	*out_height = g_bitmap_defs[idx].height;
+	return 1;
+}
+
 void ng_registerBitmapMetadata(u16 char_id, const u8* pixels, size_t size, u32 width, u32 height)
 {
-	if (g_bitmap_def_count < MAX_BITMAP_DEFS) {
+	if ((size_t)g_bitmap_def_count < g_bitmap_defs_cap
+	    || ng_table_grow((void**)&g_bitmap_defs, &g_bitmap_defs_cap, sizeof(*g_bitmap_defs), 128)) {
 		g_bitmap_defs[g_bitmap_def_count].char_id = char_id;
 		g_bitmap_defs[g_bitmap_def_count].pixels = pixels;
 		g_bitmap_defs[g_bitmap_def_count].size = size;

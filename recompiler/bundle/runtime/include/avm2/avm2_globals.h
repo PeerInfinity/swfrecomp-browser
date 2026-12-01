@@ -373,9 +373,12 @@ void avm2_vector_set_index(Avm2Context* ctx, Avm2Object* obj, uint32_t idx, Avm2
 // by falling back (returns 0) for negative indices on SWF10.
 int avm2_vector_name_access(Avm2Context* ctx, Avm2Object* obj, const char* name,
                             uint32_t name_len, Avm2Value* out, Avm2Value set_value);
+int avm2_vector_name_access_rt(Avm2Context* ctx, Avm2Object* obj, const char* name,
+                               uint32_t name_len, Avm2Value* out, Avm2Value set_value,
+                               int numeric_src);
 
 // The avmplus QuickSort shared by Array.sort/sortOn and Vector.sort
-// (Ruffle globals/array.rs qsort).
+// (Ruffle core/src/avm2/globals/array.rs qsort).
 typedef struct Avm2SortItem { uint32_t idx; Avm2Value v; } Avm2SortItem;
 typedef int (*Avm2SortCmp)(void* ud, const Avm2SortItem* a, const Avm2SortItem* b);
 void avm2_avmplus_qsort(void* ud, Avm2SortCmp cmp, Avm2SortItem* s, uint32_t n);
@@ -502,10 +505,10 @@ typedef struct Avm2DisplayObjectExt
 	// (apply_place_object, Ruffle display_object.rs:2514).
 	uint8_t transformed_by_script;
 	uint16_t char_id;            // 0 = script-created (or root)
-	// Renderable shape geometry (solid/stroke/gradient fills), resolved from
-	// char_id at place-time (avm2_generated_shape_geom). shape_vert_count == 0
-	// means "no renderable shape to draw" (script-created, sprite, bitmap-fill
-	// shape, or unresolved) — the render walk then draws nothing for this node.
+	// Renderable shape geometry (solid/stroke/gradient/bitmap fills), resolved
+	// from char_id at place-time (avm2_generated_shape_geom). shape_vert_count
+	// == 0 means "no renderable shape to draw" (script-created, sprite, a loaded
+	// child's bitmap-fill shape, or unresolved) — the walk then draws nothing.
 	uint32_t shape_vert_offset;
 	uint32_t shape_vert_count;
 	// T6 morph (DefineMorphShape): is_morph_shape routes this node through the
@@ -716,6 +719,12 @@ typedef struct Avm2DisplayObjectExt
 	// those three methods throws Error #2094 instead of recursing. The
 	// implicit removal inside addChild/addChildAt neither sets nor checks it.
 	uint8_t being_removed_by_avm2;
+
+	// s26 w2-blendshader-cpu-pbj: 1 while this object blends through its
+	// blendShader (blendMode "shader" with a usable Shader stored in the
+	// `__blendShader` dyn slot). blend_mode_id stays 0 for it; the render walk
+	// takes the CPU PixelBender arm (avm2_render_blend_shader) instead.
+	uint8_t blend_shader_on;
 } Avm2DisplayObjectExt;
 
 // Compatibility alias: MovieClip state is the shared display ext.
@@ -935,7 +944,15 @@ typedef struct Avm2TextLineExt
 	// validity = "static" hides the block from SCRIPT while the line stays in
 	// the block's chain (still walkable, still releasable) — see avm2_text.c.
 	uint8_t hide_block_from_script;
+	// Logical line box (twips, line-local, baseline at y=0) from an
+	// EMBEDDED_CFF face's advances + typo metrics; contributes to the
+	// TextLine's display bounds when box_valid (avm2_text_textline_box).
+	uint8_t box_valid;
+	double box_w, box_asc, box_desc;
 } Avm2TextLineExt;
+// TextLine self bounds (twips); returns 0 when the line has no laid-out box.
+int avm2_text_textline_box(Avm2Object* line, double* xmin, double* xmax,
+                           double* ymin, double* ymax);
 // Wire the FTE surface onto the TextLine class shell (created by
 // avm2_register_display so it gets the concrete display alloc hook).
 void avm2_text_init_textline_class(Avm2Context* ctx, Avm2Class* textline);
@@ -985,6 +1002,13 @@ int avm2_pixelbender_run_filter(Avm2Context* ctx, Avm2Value shader,
                                 const Avm2BitmapDataExt* src, Avm2BitmapDataExt* dst,
                                 int32_t off_x, int32_t off_y);
 uint64_t avm2_pixelbender_filter_stamp(Avm2Context* ctx, Avm2Value shader);
+// blendShader (s26 w2-blendshader-cpu-pbj): run_filter with input 0 := bg
+// (backdrop) and input 1 := fg (the object's layer), all premultiplied ARGB
+// at one origin, output over all of dst. Never throws; 0 if unusable.
+int avm2_pixelbender_run_blend(Avm2Context* ctx, Avm2Value shader,
+                               const Avm2BitmapDataExt* bg,
+                               const Avm2BitmapDataExt* fg,
+                               Avm2BitmapDataExt* dst);
 // NULL when the value is not a BitmapData (subclasses included).
 Avm2BitmapDataExt* avm2_bitmapdata_ext_of(Avm2Context* ctx, Avm2Value v);
 // Bitmap self-bounds hook for avm2_display.c: 1 + w/h (pixels) if obj is a

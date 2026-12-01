@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include <avm2/avm2_class.h>
+#include <avm2/avm2_e4x.h>
 #include <avm2/avm2_error.h>
 #include <avm2/avm2_globals.h>
 #include <avm2/avm2_main.h>
@@ -391,22 +392,11 @@ static JVal* jp_value(JParser* p)
 			if (p->i >= p->len || p->s[p->i] < '0' || p->s[p->i] > '9') return NULL;
 			while (p->i < p->len && p->s[p->i] >= '0' && p->s[p->i] <= '9') p->i++;
 		}
-		char buf[64];
 		uint32_t nl = p->i - start;
-		if (nl >= sizeof(buf))
-		{
-			// Very long numbers still parse (strtod handles the precision).
-			char* big = jscratch_alloc(p->scratch, nl + 1);
-			memcpy(big, p->s + start, nl);
-			big[nl] = '\0';
-			JVal* v = jv_new(p, 2);
-			v->num = strtod(big, NULL);
-			return v;
-		}
-		memcpy(buf, p->s + start, nl);
-		buf[nl] = '\0';
+		// Any length parses. Flash's reader (avmplus convertStringToDouble), not strtod: it is
+		// not correctly rounded, and json_parse_numbers' FP golden shows it.
 		JVal* v = jv_new(p, 2);
-		v->num = strtod(buf, NULL);
+		v->num = avm2_avmplus_json_number(p->s + start, nl);
 		return v;
 	}
 	if (c == '{')
@@ -539,6 +529,15 @@ static Avm2Value j_deserialize(Avm2Context* ctx, const JVal* v, Avm2Value revive
 					args[0] = avm2_uint_value(i);
 					args[1] = val;
 					val = avm2_call_value(ctx, reviver, avm2_null(), args, 2);
+					// ES5 15.12.2 Walk: an undefined result DELETES the
+					// element, leaving a hole (ecma3/JSON/adhoc, FP32).
+					if (val.kind == AVM2_VALUE_UNDEFINED)
+					{
+						Avm2Value hole;
+						memset(&hole, 0, sizeof(hole));
+						hole.kind = AVM2_VALUE_HOLE;
+						val = hole;
+					}
 				}
 				avm2_array_push(ctx, arr, val);
 			}
@@ -691,6 +690,14 @@ static void sb_json_number(StrBuf* b, double n)
 {
 	char buf[48];
 	int len = avm2_format_number(buf, sizeof(buf), n);
+	// FP serializes a Number with its own ECMA ToString (JSON.stringify of
+	// -1.75e12 is "-1750000000000", ecma3/JSON/adhoc FP32 golden); the
+	// ".0" / "e21" spellings below are Ruffle's serde/ryu text.
+	if (1)
+	{
+		sb_put(b, buf, (uint32_t) len);
+		return;
+	}
 	int has_frac = 0;
 	int epos = -1;
 	for (int i = 0; i < len; i++)
@@ -762,12 +769,26 @@ static void js_newline_indent(JSer* js, StrBuf* b)
 
 static void js_serialize_value(JSer* js, StrBuf* b, Avm2Value v);
 
+static int js_value_is_function(Avm2Value f)
+{
+	return f.kind == AVM2_VALUE_OBJECT && f.u.obj != NULL
+	       && f.u.obj->kind == AVM2_OBJ_FUNCTION;
+}
+
 // toJSON + replacer-function mapping (Ruffle map_value).
 static Avm2Value js_map_value(JSer* js, const char* key, uint32_t key_len, Avm2Value v)
 {
 	Avm2Context* ctx = js->ctx;
+	// ES5 15.12.3 Str step 2b: only a CALLABLE toJSON is invoked; a
+	// non-function value is ignored (ecma3/JSON/Classes `toJSON=true`, FP32).
 	if (v.kind == AVM2_VALUE_OBJECT
-	    && avm2_has_public_property(ctx, v, "toJSON", 6))
+	    && avm2_has_public_property(ctx, v, "toJSON", 6)
+	    // XML/XMLList: a get of "toJSON" is an E4X child lookup (an empty
+	    // XMLList), not the prototype method, so the callable test cannot
+	    // see XML.prototype.toJSON; call it as before (ecma3/JSON/AS3Types
+	    // "stringify XML object" -> "XML", FP32; regressed by 558c5a8cf).
+	    && (avm2_value_is_xmlish(v)
+	        || js_value_is_function(avm2_get_public_property(ctx, v, "toJSON", 6, NULL))))
 	{
 		Avm2Value args[1];
 		args[0] = avm2_string(avm2_string_new(ctx, key, key_len));

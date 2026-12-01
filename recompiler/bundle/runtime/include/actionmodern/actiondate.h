@@ -7,7 +7,7 @@
 // include/actionmodern/ search path.
 //
 // Carved out of action.c per
-// SWFRecompDocs/plans/split-action-c-math-first.md (Date is the "what
+// SWFRecomp-CC-history:SWFRecompDocs/plans/split-action-c-math-first.md (Date is the "what
 // comes next" entry after Math). All Date state lives in date.c; this
 // header exposes only the accessors action.c needs.
 
@@ -34,6 +34,7 @@ ActionVar actionDateToString(SWFAppContext* app_context, ASObject* date_obj);
 ASFunction* actionDateGetConstructor(SWFAppContext* app_context);
 
 // Look up a Date method by ASnative index (class 103). Returns NULL
-// for unmapped indices. Index scheme follows Ruffle's date.rs method
+// for unmapped indices. Index scheme follows Ruffle's
+// core/src/avm1/globals/date.rs method
 // table (see date.c for the full mapping).
 ASFunction* actionDateGetASnativeMethod(SWFAppContext* app_context, u16 index);

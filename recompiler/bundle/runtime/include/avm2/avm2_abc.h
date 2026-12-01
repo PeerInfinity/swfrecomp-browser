@@ -396,10 +396,11 @@ typedef struct Avm2CharInfo
 typedef struct Avm2ShapeGeom
 {
 	uint16_t char_id;
-	// 1 iff every triangle of this shape uses a fill class the AVM2 walk +
-	// WGSL shader render today: solid (T1), stroke (T2), gradient (T3). The
-	// render walk skips shapes with renderable == 0 — after T3 the only such
-	// class is BITMAP fills (0x40-0x43), deferred to a later tranche.
+	// 1 = solid (T1) / stroke (T2) / gradient (T3) fills only; 2 = also has a
+	// BITMAP fill (0x40-0x43, s26). Bitmap style ids are movie-local, so
+	// resolve_shape_geom draws a renderable == 2 shape for the ROOT movie only
+	// (a loaded child has no static bitmap slots yet). 0 = never drawn (a
+	// bitmap-fill MORPH shape: the morph path shades solids only).
 	uint8_t  renderable;
 	uint32_t vert_offset;
 	uint32_t vert_count;
@@ -505,8 +506,8 @@ typedef struct Avm2FontData
 
 // A DefineFont4 (tag 91, EMBEDDED_CFF) face, as far as flash.text.engine
 // TextLine metrics need it: the OpenType OS/2 typo ascender/descender and the
-// head unitsPerEm (font units; descender is negative). Glyph outlines are not
-// carried. Main movie only (avm2_generated_cff4_fonts below).
+// head unitsPerEm (font units; descender is negative). Glyph outlines ride the
+// trailing `outlines` field. Main movie only (avm2_generated_cff4_fonts below).
 typedef struct Avm2Cff4FontData
 {
 	const char* name;   // DefineFont4 FontName (UTF-8)
@@ -515,6 +516,18 @@ typedef struct Avm2Cff4FontData
 	int16_t typo_ascender;
 	int16_t typo_descender;
 	uint16_t units_per_em;
+	// cmap -> hmtx advance widths (font units), sorted by code point:
+	// adv[2*i] = Unicode code point, adv[2*i+1] = advance. NULL/0 when the
+	// face carries no usable cmap/hmtx (TextLine bounds then stay empty).
+	const uint32_t* adv;
+	uint32_t adv_count;
+	// Trailing (s27 w2-avm2-text-tail): the face's CFF glyph outlines, decoded
+	// from the FontData blob at recompile time (abc_devicefont.cpp
+	// emitCff4OutlineFont) in the standard Avm2FontData outline layout (codes,
+	// advances, flattened contours; font units, y down). It is NOT a row of
+	// any font table, so no lookup sees it. NULL when the face has no
+	// FontData or no ink. Consumer: the FTE TextLine glyph draw (arc).
+	const Avm2FontData* outlines;
 } Avm2Cff4FontData;
 
 // One rendered glyph of a TextField, as collected by
@@ -555,6 +568,15 @@ typedef struct Avm2StaticTextData
 	uint16_t char_id;
 	uint32_t glyph_start;   // index into avm2_generated_static_glyphs
 	uint32_t glyph_count;
+	// Trailing (s27 w2-avm2-text-tail): the DefineText TextMatrix, emitted only
+	// when its linear part is non-identity. has_matrix == 0 (zero-initialised,
+	// the translation-only case) keeps the legacy contract: the glyphs' x/y
+	// already include T.t. has_matrix == 1: the glyphs' x/y are the pen in TEXT
+	// space and the renderer composes world * T (Ruffle text.rs render_self
+	// pushes text_transform before each glyph's {height/em, pen} matrix).
+	uint32_t has_matrix;
+	float m_a, m_b, m_c, m_d;
+	int32_t m_tx, m_ty;     // twips
 } Avm2StaticTextData;
 
 // DefineSceneAndFrameLabelData (root timeline only).
