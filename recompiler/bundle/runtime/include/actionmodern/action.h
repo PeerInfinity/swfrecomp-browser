@@ -527,6 +527,11 @@ void actionResetRegisters(void);
 // Super context for OOP constructor/method chains
 void actionGetCurrentSuperInfo(u64* out_this, u32* out_depth);
 
+// DefineFunction2 preload accessors (generated code; never `extern` data, see action.c)
+MovieClip* actionTakeEventThisMC(void);
+MovieClip* actionPreloadContextMC(void);
+struct ASObject* actionGetGlobalObject(void);
+
 // Returns nearest lockroot ancestor MC (for preload_root in DefineFunction2)
 MovieClip* actionGetLockRoot(void);
 

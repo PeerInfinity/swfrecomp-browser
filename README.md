@@ -144,15 +144,16 @@ deliberately and never as part of a routine release.
 [`7819368b1`](https://github.com/PeerInfinity/SWFRecomp-CC/commit/7819368b16aacddc4895aa8dcfa2018439f309ef):
 SWFRecomp and SWFModernRuntime (Copyright (c) 2024 LittleCube) and the SWFRecomp-CC fork's
 additions (Copyright (c) 2025-2026 PeerInfinity). `LICENSE` is byte-identical at the build
-commit `a82ae9151`. The table below follows that commit's
-[`THIRD_PARTY_NOTICES.md`](https://github.com/PeerInfinity/SWFRecomp-CC/blob/a82ae91518487662b27253beb1a2ab0b47995f38/THIRD_PARTY_NOTICES.md),
+commit `5e885dc74`. The table below follows that commit's
+[`THIRD_PARTY_NOTICES.md`](https://github.com/PeerInfinity/SWFRecomp-CC/blob/5e885dc74f222c3a31c3f4210bf6460b2331ab69/THIRD_PARTY_NOTICES.md),
 which credits the code **ported from Ruffle** and two ruffle-rs crates (h263-rs, rust-flash-lso)
 with a per-function attribution table,
-[`SWFModernRuntime/third_party/ruffle/README.md`](https://github.com/PeerInfinity/SWFRecomp-CC/blob/a82ae91518487662b27253beb1a2ab0b47995f38/SWFModernRuntime/third_party/ruffle/README.md).
-Release 5 adds three rows for pieces that earlier releases already shipped but did not
+[`SWFModernRuntime/third_party/ruffle/README.md`](https://github.com/PeerInfinity/SWFRecomp-CC/blob/5e885dc74f222c3a31c3f4210bf6460b2331ab69/SWFModernRuntime/third_party/ruffle/README.md).
+Release 5 added three rows for pieces that earlier releases already shipped but did not
 credit: the W3C feTurbulence reference code and lyon_geom (both named in that attribution
 table) and Emscripten's Dawn WebGPU bindings (emdawnwebgpu, linked by `--use-port=emdawnwebgpu`).
-No third-party piece was added or removed between release 4 (`746c39489`) and release 5. The
+No third-party piece was added or removed between release 4 (`746c39489`) and release 6
+(`5e885dc74`); release 6 changes only project code (the AVM1 event-handler `this` fix). The
 JPEG-XR decoder's jxrlib is behind `SWF_HAVE_LIBJXR`, which no shipped build defines.
 
 Third-party pieces compiled into the `.wasm` files or shipped as source in

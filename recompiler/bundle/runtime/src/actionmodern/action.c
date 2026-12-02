@@ -37543,6 +37543,28 @@ MovieClip* g_current_context = NULL;
 // DefineFunction2 with this_obj=NULL. Consumed by generated code.
 MovieClip* g_event_this_mc = NULL;
 
+// Accessors for generated DefineFunction2 preloads. Generated code calls these
+// instead of declaring the runtime globals `extern`: the in-browser
+// recompiler's guest module imports runtime FUNCTIONS from the host, but an
+// unbridged extern DATA symbol links to address 0 there (bridge_globals.h
+// covers only a fixed few), so `this` / `_parent` / `_global` read garbage.
+MovieClip* actionTakeEventThisMC(void)
+{
+	MovieClip* mc = g_event_this_mc;
+	g_event_this_mc = NULL;
+	return mc;
+}
+
+MovieClip* actionPreloadContextMC(void)
+{
+	return g_current_context ? g_current_context : &root_movieclip;
+}
+
+ASObject* actionGetGlobalObject(void)
+{
+	return global_object;
+}
+
 // Type of 'this' argument passed to Function.prototype.call/apply.
 // Set before calling advanced_func so builtin wrappers can distinguish
 // ASArray* from ASObject*. Reset after use. 0 = not set.

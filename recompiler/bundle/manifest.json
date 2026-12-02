@@ -13,7 +13,7 @@
 },
 {
 "path": "runtime/include/actionmodern/action.h",
-"size": 64621
+"size": 64838
 },
 {
 "path": "runtime/include/actionmodern/action_internal.h",
@@ -257,7 +257,7 @@
 },
 {
 "path": "runtime/src/actionmodern/action.c",
-"size": 3809744
+"size": 3810413
 },
 {
 "path": "runtime/src/actionmodern/action_queue.c",

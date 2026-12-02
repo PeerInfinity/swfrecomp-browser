@@ -2,13 +2,13 @@
  "$comment": "The release manifest. This repository carries ONE release of the in-browser recompiler page of PeerInfinity/SWFRecomp-CC. `source.commit` is the commit whose build inputs (SWFRecomp/, SWFModernRuntime/) produced every BUILT file (`build.files`, sha256 each); `source.page.commit` is the commit the page files (docs/recompiler/) come from. `source.buildInputsUnchanged` is the measured `git diff --name-only` of the build inputs between the two, which may name only paths that are not build inputs. Written by SWFRecomp-CC tools/browser-release/make_release.py; nothing here is hand-edited except README.md, the root index.html redirect, LICENSE, licenses/, catalog.json and examples/. `runtime` names what the page fetches at run time; those bytes are NOT in this repository.",
  "source": {
   "repo": "PeerInfinity/SWFRecomp-CC",
-  "commit": "a82ae91518487662b27253beb1a2ab0b47995f38",
+  "commit": "5e885dc74f222c3a31c3f4210bf6460b2331ab69",
   "trees": {
-   "SWFRecomp": "58aba4cbfdd5b8ef521fb549600f027ef530d6a0",
-   "SWFModernRuntime": "2acabd505327c8cd4a64614de792234a96055def"
+   "SWFRecomp": "077e2860fba6a18a7c44b30e682616d50cb35665",
+   "SWFModernRuntime": "ef2f8ae537ec8eda7e145c5661ee9641e5bbf0e3"
   },
   "page": {
-   "commit": "a82ae91518487662b27253beb1a2ab0b47995f38",
+   "commit": "5e885dc74f222c3a31c3f4210bf6460b2331ab69",
    "tree": "8fcc810c2cdf1ab240ee72cd0678e96619d71d81",
    "files": [
     "WALK_API.md",
@@ -28,8 +28,8 @@
    ]
   },
   "buildInputsUnchanged": {
-   "from": "a82ae91518487662b27253beb1a2ab0b47995f38",
-   "to": "a82ae91518487662b27253beb1a2ab0b47995f38",
+   "from": "5e885dc74f222c3a31c3f4210bf6460b2331ab69",
+   "to": "5e885dc74f222c3a31c3f4210bf6460b2331ab69",
    "paths": [
     "SWFRecomp",
     "SWFModernRuntime"
@@ -56,7 +56,7 @@
    "emsdk": "5.0.0",
    "EMCC_CFLAGS": "-ffile-prefix-map=$HOME=~"
   },
-  "builtAt": "2026-12-01T02:00:59Z"
+  "builtAt": "2026-12-02T19:50:26Z"
  },
  "page": "recompiler/index.html",
  "walkApi": {
@@ -66,7 +66,7 @@
   "defaultChannel": "swfrecomp-walk"
  },
  "build": {
-  "commit": "a82ae91518487662b27253beb1a2ab0b47995f38",
+  "commit": "5e885dc74f222c3a31c3f4210bf6460b2331ab69",
   "files": [
    {
     "path": "SWFRecomp.js",
@@ -75,13 +75,13 @@
    },
    {
     "path": "SWFRecomp.wasm",
-    "bytes": 2457351,
-    "sha256": "c9fdd3ab558f2d6ba818498e019e6eb692bb330c106c339414fc225c3e55d988"
+    "bytes": 2452290,
+    "sha256": "5b5e53834169be040870193f295a2a4ee1afa8fd0fdcb004d01d7f09e2c36f5b"
    },
    {
     "path": "build_info.json",
     "bytes": 102,
-    "sha256": "db4d47b775752625472de796874d300f85b38f9f8cd16cf9385b54815908f6a0"
+    "sha256": "d8cb6b520a98896ef612d480a8bbb1437433c9b95b570217a894c758160405ad"
    },
    {
     "path": "bundle/README.md",
@@ -96,7 +96,7 @@
    {
     "path": "bundle/manifest.json",
     "bytes": 10616,
-    "sha256": "5b65cde88a123093d48e8864fe2b6474b6e6f0624f5785e96a42125442baa727"
+    "sha256": "e97d2cd8fd1848def2d8758d6545d1bfc674d20270da5d06b528a8dc419b10e1"
    },
    {
     "path": "bundle/runtime/display_bridge.c",
@@ -105,8 +105,8 @@
    },
    {
     "path": "bundle/runtime/include/actionmodern/action.h",
-    "bytes": 64621,
-    "sha256": "992822ed634a2cf25a1dd349c8f44c0488e8ee2c7c52bb84228532441aff9e76"
+    "bytes": 64838,
+    "sha256": "61359c96ee9166f69953433fbba5a8ae85777f4cf7e950439145395f50fb3f9d"
    },
    {
     "path": "bundle/runtime/include/actionmodern/action_internal.h",
@@ -410,8 +410,8 @@
    },
    {
     "path": "bundle/runtime/src/actionmodern/action.c",
-    "bytes": 3809744,
-    "sha256": "a42d8c1ff63f56e0db511c0b0afd1996fd826c654e01f8e66bfe4748f5272366"
+    "bytes": 3810413,
+    "sha256": "f92e923d491c9398c8e4539b2ae204bcaddb12a8df9bc3234315cbb331170d5c"
    },
    {
     "path": "bundle/runtime/src/actionmodern/action_queue.c",
@@ -925,23 +925,23 @@
    },
    {
     "path": "host/graphics_host.js",
-    "bytes": 294792,
-    "sha256": "fb24d1d9b7f33de2d082b5248d54d1504fb0d88915eddb1e868e35857cf775e2"
+    "bytes": 295144,
+    "sha256": "de0d197e04de297e7c6e6de48e0457350a572cd1452c635591354f222f3e4fbd"
    },
    {
     "path": "host/graphics_host.wasm",
-    "bytes": 1967382,
-    "sha256": "e1307c63d245645e3df910b65544f9bb101d11d06e73775f16db0c0aa17c9819"
+    "bytes": 1967595,
+    "sha256": "a51c58361a1914e641243c6eab575afe24c78e311a57aaf8f4f6b7cab5d15485"
    },
    {
     "path": "host/graphics_host_avm2.js",
-    "bytes": 389116,
-    "sha256": "16bac8182bffd357442dff2fc54868a5f5fc8ab0d94ed098c8d28eaf47b858c7"
+    "bytes": 389468,
+    "sha256": "9b79ba3fc4ea872b81470b030238a81d554e2ea18176f7f81508b059c32ca5df"
    },
    {
     "path": "host/graphics_host_avm2.wasm",
-    "bytes": 3701232,
-    "sha256": "6bd608f3da17ad8caf6ab207deb778619eeb566122651f8b7091cae3f4e03085"
+    "bytes": 3701445,
+    "sha256": "3405fb74fed45ebf330ee54b6e9c401897458e8f0ad1e4eb0186180f5636661a"
    },
    {
     "path": "host/guest_main_graphics.c",
@@ -1003,9 +1003,9 @@
   },
   {
    "path": "README.md",
-   "bytes": 12361,
-   "md5": "c174e89f5d7a52afcce97dda752995d0",
-   "sha256": "7c75b27fc9fd644a21e8f2564e199df63a3f63842fcb42702473cc82c8909869"
+   "bytes": 12449,
+   "md5": "4dff5eb4ecae9cefcf6b9a52234a85a2",
+   "sha256": "9751d9ea24b0e8472e7d64c9b085af0c248a4ff2270d649f3092f1fbbf936cb4"
   },
   {
    "path": "catalog.json",
@@ -1165,9 +1165,9 @@
   },
   {
    "path": "recompiler/SWFRecomp.wasm",
-   "bytes": 2457351,
-   "md5": "da8341b7575f9dab035c9ba0e791ff27",
-   "sha256": "c9fdd3ab558f2d6ba818498e019e6eb692bb330c106c339414fc225c3e55d988"
+   "bytes": 2452290,
+   "md5": "3d2262dbddda73cc5559e0f9b57e4acb",
+   "sha256": "5b5e53834169be040870193f295a2a4ee1afa8fd0fdcb004d01d7f09e2c36f5b"
   },
   {
    "path": "recompiler/WALK_API.md",
@@ -1178,8 +1178,8 @@
   {
    "path": "recompiler/build_info.json",
    "bytes": 102,
-   "md5": "74022a4dabd9f3d5c0342a65260c6aa7",
-   "sha256": "db4d47b775752625472de796874d300f85b38f9f8cd16cf9385b54815908f6a0"
+   "md5": "0443b0451e09184c4cac0fa86f7ec063",
+   "sha256": "d8cb6b520a98896ef612d480a8bbb1437433c9b95b570217a894c758160405ad"
   },
   {
    "path": "recompiler/coi-serviceworker.js",
@@ -1238,8 +1238,8 @@
   {
    "path": "recompiler/bundle/manifest.json",
    "bytes": 10616,
-   "md5": "53e172ab0eab464dd6a7d9ca6e8b50f9",
-   "sha256": "5b65cde88a123093d48e8864fe2b6474b6e6f0624f5785e96a42125442baa727"
+   "md5": "8fd192859a97c65d92a3cbcd4b2f9eab",
+   "sha256": "e97d2cd8fd1848def2d8758d6545d1bfc674d20270da5d06b528a8dc419b10e1"
   },
   {
    "path": "recompiler/bundle/runtime/display_bridge.c",
@@ -1321,9 +1321,9 @@
   },
   {
    "path": "recompiler/bundle/runtime/include/actionmodern/action.h",
-   "bytes": 64621,
-   "md5": "3d8f14f27691346ce93623e1dd899a2b",
-   "sha256": "992822ed634a2cf25a1dd349c8f44c0488e8ee2c7c52bb84228532441aff9e76"
+   "bytes": 64838,
+   "md5": "eccdbe1fd40a8f5ef790bacfd0f3bb0d",
+   "sha256": "61359c96ee9166f69953433fbba5a8ae85777f4cf7e950439145395f50fb3f9d"
   },
   {
    "path": "recompiler/bundle/runtime/include/actionmodern/action_internal.h",
@@ -1633,9 +1633,9 @@
   },
   {
    "path": "recompiler/bundle/runtime/src/actionmodern/action.c",
-   "bytes": 3809744,
-   "md5": "67472fc527bcb1fb46f5b0aa70dc8674",
-   "sha256": "a42d8c1ff63f56e0db511c0b0afd1996fd826c654e01f8e66bfe4748f5272366"
+   "bytes": 3810413,
+   "md5": "b9b9dad66f625997a0daca29712e4bfb",
+   "sha256": "f92e923d491c9398c8e4539b2ae204bcaddb12a8df9bc3234315cbb331170d5c"
   },
   {
    "path": "recompiler/bundle/runtime/src/actionmodern/action_queue.c",
@@ -2233,27 +2233,27 @@
   },
   {
    "path": "recompiler/host/graphics_host.js",
-   "bytes": 294792,
-   "md5": "6eb8a5a60f44df944c9336a80470fd11",
-   "sha256": "fb24d1d9b7f33de2d082b5248d54d1504fb0d88915eddb1e868e35857cf775e2"
+   "bytes": 295144,
+   "md5": "851c0fbff47636a5c975eee0d8d2563c",
+   "sha256": "de0d197e04de297e7c6e6de48e0457350a572cd1452c635591354f222f3e4fbd"
   },
   {
    "path": "recompiler/host/graphics_host.wasm",
-   "bytes": 1967382,
-   "md5": "8a01bd2cd00747162d8f890a0e95a9cb",
-   "sha256": "e1307c63d245645e3df910b65544f9bb101d11d06e73775f16db0c0aa17c9819"
+   "bytes": 1967595,
+   "md5": "8d1bba0757cff3c43a373fd3ad85b825",
+   "sha256": "a51c58361a1914e641243c6eab575afe24c78e311a57aaf8f4f6b7cab5d15485"
   },
   {
    "path": "recompiler/host/graphics_host_avm2.js",
-   "bytes": 389116,
-   "md5": "3daf790f638dab7ea3b266bc120f1e87",
-   "sha256": "16bac8182bffd357442dff2fc54868a5f5fc8ab0d94ed098c8d28eaf47b858c7"
+   "bytes": 389468,
+   "md5": "4675807480a31e27fb4422c3c05e8a98",
+   "sha256": "9b79ba3fc4ea872b81470b030238a81d554e2ea18176f7f81508b059c32ca5df"
   },
   {
    "path": "recompiler/host/graphics_host_avm2.wasm",
-   "bytes": 3701232,
-   "md5": "abbe299f8b7ff9daf2b4ad8e941d6f18",
-   "sha256": "6bd608f3da17ad8caf6ab207deb778619eeb566122651f8b7091cae3f4e03085"
+   "bytes": 3701445,
+   "md5": "1448dea9b30dc70cc9b9adc97256dda2",
+   "sha256": "3405fb74fed45ebf330ee54b6e9c401897458e8f0ad1e4eb0186180f5636661a"
   },
   {
    "path": "recompiler/host/guest_main_graphics.c",
@@ -2304,5 +2304,5 @@
    "sha256": "e6a68badcff806ed82bcd8de033058fda6835583c51a115c2d9213839791d61b"
   }
  ],
- "totalBytes": 26823506
+ "totalBytes": 26820549
 }
